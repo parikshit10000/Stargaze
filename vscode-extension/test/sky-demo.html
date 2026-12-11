@@ -1,0 +1,190 @@
+<!doctype html>
+<!--
+  A fake Claude Code panel for looking at the sky (inject/sky.js) without VS Code.
+  Pick a state with the hash, for example:
+    sky-demo.html#ctx=70&phase=working&helpers=run,run,done&event=tasks-done&typing=1&mood=bad&dim=0
+  A fake fetch plays the companion server. Screenshots (Chromium, 420x820):
+    chrome --headless --disable-gpu --hide-scrollbars --window-size=420,820
+           --virtual-time-budget=2400 --screenshot=out.png "file:///.../sky-demo.html#ctx=70"
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Sky demo</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1f1f1f; color: #cccccc;
+    font: 13px/1.55 "Segoe UI", system-ui, -apple-system, sans-serif; overflow: hidden; }
+  #root { display: flex; flex-direction: column; height: 100vh; }
+  .top { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid #2b2b2b;
+    color: #e6e6e6; font-weight: 600; }
+  .top .pill { margin-left: auto; font-weight: 400; font-size: 12px; color: #9da0a6; border: 1px solid #3a3a3a;
+    border-radius: 6px; padding: 1px 8px; }
+  .messages { flex: 1; overflow: hidden; padding: 14px 16px 6px; display: flex; flex-direction: column; gap: 10px; }
+  .user { align-self: flex-end; background: #2a2b2d; border: 1px solid #3a3b3e; border-radius: 10px;
+    padding: 6px 11px; max-width: 82%; color: #e8e8e8; }
+  .msg p { margin: 0 0 8px; }
+  .msg code { font: 12px Consolas, monospace; background: #2b2b2b; border-radius: 4px; padding: 1px 4px; color: #d7ba7d; }
+  .tool { display: flex; gap: 8px; align-items: center; border: 1px solid #333538; background: #232427;
+    border-radius: 7px; padding: 5px 10px; color: #c2c2c2; font-size: 12.5px; }
+  .tool .add { color: #4cb782; } .tool .del { color: #e5484d; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #4cb782; flex: none; }
+  pre { margin: 0; font: 12px/1.5 Consolas, monospace; background: #181818; border: 1px solid #2c2c2c;
+    border-radius: 6px; padding: 8px 10px; color: #9cdcfe; }
+  .band { padding: 0 12px 8px; }
+  .band img { display: block; width: 100%; }
+  form { padding: 0 12px 12px; margin: 0; }
+  fieldset { margin: 0; border: 1px solid #3c3c3c; border-radius: 9px; background: #252526; padding: 10px 10px 8px; }
+  [role="textbox"] { min-height: 38px; outline: none; color: #d4d4d4; white-space: pre-wrap; }
+  [role="textbox"]:empty::before { content: attr(data-placeholder); color: #6f7378; }
+  .foot { display: flex; align-items: center; gap: 6px; color: #8b8e93; font-size: 12px; }
+  .foot .grow { flex: 1; }
+  .foot button { width: 28px; height: 28px; border-radius: 6px; border: 0; background: transparent; color: #a9acb1; }
+  .foot .send { background: #d97757; color: #1f1f1f; }
+</style>
+</head>
+<body class="vscode-dark">
+<script>
+  // Chromium's headless window is never narrower than ~500 px. To show a real
+  // 420 px panel the page puts itself in a 420x820 frame (top-left, where the
+  // screenshot crops).
+  if (window.top === window && innerWidth > 440 && location.hash.indexOf('frame=0') < 0) {
+    window.__framed = true;
+    document.documentElement.style.background = '#111';
+    var f = document.createElement('iframe');
+    f.src = location.href.split('#')[0] + '#frame=0&' + location.hash.replace(/^#/, '');
+    f.style.cssText = 'position:fixed;left:0;top:0;width:420px;height:820px;border:0';
+    document.body.appendChild(f);
+  }
+</script>
+<div id="root">
+  <div class="top">Claude Code <span class="pill">Opus 5.5</span></div>
+  <div class="messages">
+    <div class="user">Add a pause button to the read-aloud player</div>
+    <div class="msg" data-testid="assistant-message">
+      <p>I'll add the button, then test it. The player lives in <code>extension.js</code>; the
+         pause state already exists, so this is mostly wiring.</p>
+    </div>
+    <div class="tool"><span class="dot"></span>Read speak.py</div>
+    <div class="tool"><span class="dot"></span>Edit extension.js <span class="add">+24</span> <span class="del">-3</span></div>
+    <div class="msg" data-testid="assistant-message">
+      <p>The button now pauses and resumes the voice. Next I'll run the tests:</p>
+      <pre>node vscode-extension/test/buttons.test.js
+all passed (42)</pre>
+      <p>Everything passes. Try it: press the speaker, then press it again to pause.</p>
+    </div>
+  </div>
+  <div class="band"><img id="strip" alt="Claude status: Working · 2:14"></div>
+  <form>
+    <fieldset class="inputContainer_demo">
+      <div role="textbox" aria-label="Message input" contenteditable="true" id="input" data-placeholder="Reply to Claude…"></div>
+      <div class="foot"><span>⏵ Ask before edits</span><span class="grow"></span>
+        <button type="button" aria-label="Voice dictation">🎙</button>
+        <button type="submit" class="send" aria-label="Send">➤</button></div>
+    </fieldset>
+  </form>
+</div>
+<script>
+(function () {
+  if (window.__framed) { document.getElementById('root').style.display = 'none'; return; }
+  var q = {};
+  location.hash.replace(/^#/, '').split('&').forEach(function (kv) {
+    if (!kv) return; var p = kv.split('='); q[decodeURIComponent(p[0])] = decodeURIComponent(p[1] || '');
+  });
+  var phase = q.phase || 'working';
+  var COL = { idle: '#8A8F98', thinking: '#B7A4F5', working: '#D97757', waiting: '#E0A23A', done: '#4CB782', error: '#E5484D' };
+  var TEXT = { idle: 'Idle', thinking: 'Thinking', working: 'Working · 2:14', waiting: 'Needs you · approve a step',
+    done: 'Done · took 2:14 · 3 files changed', error: 'Something went wrong' };
+
+  // A stand-in for the mod's status strip (the real one comes from art.ts).
+  function strip(w) {
+    var c = COL[phase] || COL.working, h = 66, segs = 7, done = phase === 'done' ? 7 : 3, x0 = 16, bw = w - 32, gap = 3;
+    var sw = (bw - gap * (segs - 1)) / segs, bars = '';
+    for (var i = 0; i < segs; i++) {
+      var fill = i < done ? c : i === done && phase === 'working' ? c : '#3a3d44';
+      var op = i < done ? 1 : i === done && phase === 'working' ? 0.55 : 1;
+      bars += '<rect x="' + (x0 + i * (sw + gap)).toFixed(1) + '" y="32" width="' + sw.toFixed(1) +
+        '" height="6" rx="3" fill="' + fill + '" fill-opacity="' + op + '"/>';
+    }
+    var helpers = q.helpers ? q.helpers.split(',').length : 0;
+    var svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + w + ' ' + h + '">' +
+      '<rect x=".5" y=".5" width="' + (w - 1) + '" height="' + (h - 1) + '" rx="10" fill="rgba(20,22,30,.82)" stroke="' + c +
+      '" stroke-opacity=".6"/>' +
+      '<text x="16" y="22" font-family="Segoe UI, sans-serif" font-size="13.5" fill="#EDEDED" font-weight="600">' +
+      TEXT[phase] + '</text>' +
+      (helpers ? '<text x="' + (w - 16) + '" y="22" text-anchor="end" font-family="Segoe UI, sans-serif" font-size="12" fill="#B9BCC2">' +
+        helpers + ' helpers</text>' : '') +
+      bars +
+      '<text x="16" y="56" font-family="Segoe UI, sans-serif" font-size="13" fill="#A9ADB4">Task 4 of 7 · Writing tests</text></svg>';
+    return 'data:image/svg+xml,' + encodeURIComponent(svg);
+  }
+  document.getElementById('strip').src = strip(396);
+
+  // The fake companion server.
+  var ROLES = ['explorer', 'reviewer', 'tester', 'developer', 'designer', 'planner'];
+  var STATUS = { run: 'running', done: 'done', fail: 'failed' };
+  var helpers = (q.helpers ? q.helpers.split(',') : []).map(function (s, i) {
+    return { id: 'helper-' + (i + 1), role: ROLES[i % ROLES.length], status: STATUS[s] || 'running', tokens: 1200 * (i + 1) };
+  });
+  var events = [], nextId = 1, t0 = Date.now();
+  var state = {
+    v: 1, session: 'demo', cwd: 'C:/demo', seq: 1, phase: phase, mood: q.mood || 'neutral',
+    contextPct: q.ctx === undefined ? 46 : q.ctx === 'null' ? null : +q.ctx,
+    tasks: { done: 3, total: 7 }, helpers: helpers, filesChanged: 3, turnStartedAt: t0 - 134000
+  };
+  if (q.event) {
+    q.event.split(',').forEach(function (kind) {
+      setTimeout(function () { events.push({ id: nextId++, kind: kind, at: Date.now(), session: 'demo' }); }, +(q.eventAt || 0));
+    });
+  }
+  window.fetch = function (url) {
+    var since = +String(url).split('since=')[1] || 0;
+    var reply = {
+      state: state, events: events.filter(function (e) { return e.id > since; }), lastId: nextId - 1,
+      config: { enabled: q.enabled !== '0', animations: q.anim !== '0', dim: +(q.dim || 0), flash: true }, now: Date.now()
+    };
+    return Promise.resolve({ ok: true, json: function () { return Promise.resolve(reply); } });
+  };
+
+  if (q.typing) {
+    var box = document.getElementById('input'), words = 'Can you also make the stop button a bit bigger'.split(' '), k = 0;
+    var tick = function () {
+      box.textContent = words.slice(0, ++k).join(' ');
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      if (k < words.length) setTimeout(tick, 220);
+    };
+    setTimeout(tick, 400);
+  }
+
+  // Headless screenshots with --virtual-time-budget do not advance CSS
+  // animations. With `shot=<ms>` the page seeks every animation of the sky to
+  // where it would be at that moment, then holds it, just before the capture.
+  if (q.shot) {
+    var born = new Map(), start = performance.now();
+    new MutationObserver(function (list) {
+      list.forEach(function (m) {
+        m.addedNodes.forEach(function (n) {
+          if (n.nodeType !== 1) return;
+          born.set(n, performance.now());
+          if (n.querySelectorAll) n.querySelectorAll('*').forEach(function (k) { born.set(k, performance.now()); });
+        });
+      });
+    }).observe(document.body, { childList: true, subtree: true });
+    setTimeout(function () {
+      var t = performance.now();
+      document.getAnimations().forEach(function (a) {
+        var el = a.effect && a.effect.target;
+        if (a.transitionProperty) { a.finish(); return; }
+        a.pause();
+        a.currentTime = Math.max(0, t - (born.get(el) || start));
+      });
+    }, +q.shot);
+  }
+
+  // sky.js is appended to the panel's own bundle in real life; here it is loaded after the fakes.
+  var s = document.createElement('script');
+  s.src = '../inject/sky.js';
+  document.body.appendChild(s);
+})();
+</script>
+</body>
+</html>

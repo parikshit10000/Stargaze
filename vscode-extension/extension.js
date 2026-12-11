@@ -4,13 +4,15 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { createLive, createHandler, STALE_MS } = require('./live-server');
 
 // The composer button injected into Claude Code's webview (an opt-in patch —
 // see patch-composer-button.py) can only reach us over HTTP: a webview cannot
 // spawn processes. This extension therefore hosts a tiny localhost server.
 // The port is fixed because the patched CSP names it literally.
-const PORT = 48777;
-const MARKER = 'claude-read-aloud composer v5';
+// (CRA_TEST_PORT exists only so tests do not fight a real editor for it.)
+const PORT = Number(process.env.CRA_TEST_PORT) || 48777;
+const MARKER = 'claude-read-aloud composer v6';
 // The one place that says whether a reading is in progress. speak.py claims
 // this file when a run starts and drops it when the audio ends — whichever
 // entry point started it: this button, the hotkey, a slash command, the hook.
@@ -297,60 +299,33 @@ function speakSelection() {
 
 function ensureServer() {
   if (server) return;
-  server = http.createServer((req, res) => {
-    const cors = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-    };
-    if (req.method === 'OPTIONS') { res.writeHead(204, cors); res.end(); return; }
-
-    const route = (req.url || '').split('?')[0];
-    const body = [];
-    let size = 0;
-    req.on('data', c => { size += c.length; if (size <= 60_000) body.push(c); });
-    req.on('end', () => {
-      const text = Buffer.concat(body).toString('utf8').trim();
-      if (route === '/status') {
-        res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
-        const st = (isPlaying() && readState()) || {};
-        res.end(JSON.stringify({
-          playing: isPlaying(), phase: phase(), pid: st.pid, seq: st.seq,
-          chunk: st.chunk, chunks: st.chunks, pos: st.pos, t0: st.t0,
-          now: Date.now() / 1000,
-        }));
-        return;
-      }
-      if (route === '/words') {
-        // Word timings for one chunk of the reading in progress.
-        const st = readState();
-        const n = parseInt(((req.url || '').match(/[?&]chunk=(\d+)/) || [])[1], 10);
-        let body = null;
-        if (st && st.pid && n >= 0) {
-          try {
-            body = fs.readFileSync(
-              path.join(os.tmpdir(), `claude-read-aloud-${st.pid}-${n}.json`), 'utf8');
-          } catch { /* not synthesised yet */ }
-        }
-        if (body === null) { res.writeHead(404, cors); res.end(); return; }
-        res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
-        res.end(body);
-        return;
-      }
-      if (route === '/speak' && req.method === 'POST' && text) speakText(text);
-      else if (route === '/speak') speakTranscript();
-      else if (route === '/stop') stop();
-      else if (['/pause', '/resume', '/toggle', '/back', '/forward'].includes(route)) tell(route.slice(1));
-      else if (route === '/selection' && req.method === 'POST') {
-        selection = { text, at: Date.now() };
-      } else if (route === '/speak-selection') {
-        if (selection.text && Date.now() - selection.at < 60_000) speakText(selection.text);
-        else { res.writeHead(410, cors); res.end(); return; }
-      } else { res.writeHead(404, cors); res.end(); return; }
-      res.writeHead(204, cors);
-      res.end();
-    });
-  });
+  server = http.createServer(createHandler({
+    status: () => {
+      const st = (isPlaying() && readState()) || {};
+      return {
+        playing: isPlaying(), phase: phase(), pid: st.pid, seq: st.seq,
+        chunk: st.chunk, chunks: st.chunks, pos: st.pos, t0: st.t0,
+        now: Date.now() / 1000,
+      };
+    },
+    words: n => {
+      // Word timings for one chunk of the reading in progress.
+      const st = readState();
+      if (!(st && st.pid && n >= 0)) return null;
+      try {
+        return fs.readFileSync(path.join(os.tmpdir(), `claude-read-aloud-${st.pid}-${n}.json`), 'utf8');
+      } catch { return null; }                 // not synthesised yet
+    },
+    speakText,
+    speakTranscript,
+    stop,
+    tell,
+    setSelection: text => { selection = { text, at: Date.now() }; },
+    selectionText: () => (selection.text && Date.now() - selection.at < 60_000 ? selection.text : ''),
+    live,
+    liveConfig,
+    onLive,
+  }));
   server.on('error', e => {
     // A second VS Code window finds the port taken by the first. That window
     // hosts the reading for both, and every click carries its own text, so
@@ -361,6 +336,256 @@ function ensureServer() {
     server = null;
   });
   server.listen(PORT, '127.0.0.1');
+}
+
+// ------------------------------------------- live feedback: status bar + taskbar
+//
+// The live-feedback mod posts Claude's state to /live; the sky in the panel
+// reads it back. Here the same posts drive two plain cues outside the panel:
+// a status bar item ("Needs you" / "Done · 2:14") and, on Windows, one gentle
+// taskbar flash when Claude starts waiting while you are in another app.
+
+const live = createLive();
+const FOCUS_COMMANDS = [
+  'claude-vscode.focus',          // Claude Code: Focus Input (opens the panel if needed)
+  'claude-vscode.sidebar.open',   // Claude Code: Open in Side Bar
+  'claude-vscode.editor.openLast',
+];
+let liveItem = null;
+let liveTimer = null;        // hides "Done" after 10 s
+let staleTimer = null;       // hides anything after 30 min without a post
+// Several Claude Code sessions (tabs, and other windows) post to one server,
+// so the cues keep each session apart: session -> { phase, at, flashed, p }.
+const liveSessions = new Map();
+const MAX_LIVE_SESSIONS = 64;
+let liveShown = null;        // { kind: 'needs' | 'done', session } while the item shows
+let flashBusy = false;       // one PowerShell flasher at a time
+let flashBusyTimer = null;
+let flasher = flashTaskbar;  // swapped out by tests
+
+function setting(key, fallback) {
+  const v = vscode.workspace.getConfiguration('claudeReadAloud').get(key);
+  return v === undefined || v === null ? fallback : v;
+}
+
+function skySettings() {
+  const dim = Number(setting('sky.dim', 0));
+  return {
+    enabled: setting('sky.enabled', true) !== false,
+    animations: setting('sky.animations', true) !== false,
+    dim: Number.isFinite(dim) ? Math.max(0, Math.min(80, Math.round(dim))) : 0,
+  };
+}
+
+// The `config` part of GET /live: what the sky inside the panel obeys.
+function liveConfig() {
+  return { ...skySettings(), flash: setting('notify.flashTaskbar', true) !== false };
+}
+
+function fmtClock(ms) {
+  const t = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
+  const ss = String(s).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+}
+
+function folderName(cwd) {
+  if (typeof cwd !== 'string' || !cwd) return '';
+  return path.basename(cwd.replace(/[\\/]+$/, '')) || '';
+}
+
+// Is this payload's session in THIS window? (Several windows share the port;
+// only the first one runs the server and hears every session.)
+function isThisWindow(cwd) {
+  const ws = vscode.workspace.workspaceFolders || [];
+  if (!cwd || !ws.length) return true;
+  const norm = x => path.resolve(x).toLowerCase();
+  return ws.some(f => norm(cwd).startsWith(norm(f.uri.fsPath)));
+}
+
+function hideLive() {
+  if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  liveShown = null;
+  if (liveItem) liveItem.hide();
+}
+
+function showNeedsYou(p) {
+  if (!liveItem) return;
+  if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  const why = p.waitingFor === 'permission' ? 'Claude needs you to approve a step.'
+    : p.waitingFor === 'question' ? 'Claude has a question for you.'
+    : 'Claude is waiting for you.';
+  const where = folderName(p.cwd);
+  liveItem.text = '$(bell) Needs you';
+  liveItem.tooltip = `${why}${where ? ` (${where})` : ''} Click to open Claude Code.`;
+  liveItem.accessibilityInformation = { label: `Claude needs you. ${why}`, role: 'button' };
+  liveItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+  liveItem.show();
+  liveShown = { kind: 'needs', session: p.session };
+}
+
+function showDone(p) {
+  if (!liveItem) return;
+  const took = typeof p.turnStartedAt === 'number' && p.turnStartedAt > 0
+    ? fmtClock(Date.now() - p.turnStartedAt) : '';
+  liveItem.text = took ? `$(check) Done \u00b7 ${took}` : '$(check) Done';
+  liveItem.tooltip = took ? `Claude finished. It took ${took}. Click to open Claude Code.`
+    : 'Claude finished. Click to open Claude Code.';
+  liveItem.accessibilityInformation = { label: took ? `Claude is done. It took ${took}.` : 'Claude is done.', role: 'button' };
+  liveItem.backgroundColor = undefined;
+  liveItem.show();
+  liveShown = { kind: 'done', session: p.session };
+  if (liveTimer) clearTimeout(liveTimer);
+  liveTimer = setTimeout(() => { liveTimer = null; liveShown = null; if (liveItem) liveItem.hide(); }, 10_000);
+}
+
+// Forget sessions that have not posted for STALE_MS (closed or crashed).
+function sweepLive(now) {
+  for (const [k, v] of liveSessions) if (now - v.at > STALE_MS) liveSessions.delete(k);
+}
+
+// The freshest session that is waiting on you, or null.
+function waitingSession() {
+  let best = null;
+  for (const v of liveSessions.values()) if (v.phase === 'waiting' && (!best || v.at > best.at)) best = v;
+  return best;
+}
+
+// Show what the sessions together say: "Needs you" while ANY session waits;
+// otherwise "Done" for 10 s after a session finishes; otherwise nothing.
+function paintLive(p, was) {
+  const bar = setting('notify.statusBar', true) !== false;
+  if (!bar) { hideLive(); return; }
+  const w = waitingSession();
+  if (w) { showNeedsYou(w.p); return; }
+  if (p && p.phase === 'done' && was !== 'done') { showDone(p); return; }
+  if (!liveShown) return;
+  // Nobody waits any more, or the session whose Done shows has moved on.
+  if (liveShown.kind === 'needs' || !p || (liveShown.session === p.session && p.phase !== 'done')) hideLive();
+}
+
+// Called by the server after every accepted POST /live.
+function onLive(p) {
+  const now = Date.now();
+  const key = typeof p.session === 'string' ? p.session : '';
+  sweepLive(now);
+  const prev = liveSessions.get(key);
+  const was = prev ? prev.phase : null;
+  // A waiting spell lasts until that session posts another phase.
+  const entry = { phase: p.phase, at: now, flashed: !!(prev && prev.phase === 'waiting' && p.phase === 'waiting' && prev.flashed), p };
+  liveSessions.delete(key);
+  liveSessions.set(key, entry);
+  if (liveSessions.size > MAX_LIVE_SESSIONS) liveSessions.delete(liveSessions.keys().next().value);
+
+  if (staleTimer) clearTimeout(staleTimer);
+  staleTimer = setTimeout(() => {
+    staleTimer = null;
+    sweepLive(Date.now());
+    paintLive(null, null);
+  }, STALE_MS + 1000);
+
+  paintLive(p, was);
+  if (p.phase === 'waiting') maybeFlash(entry);
+}
+
+function maybeFlash(entry) {
+  const p = entry.p;
+  if (process.platform !== 'win32' || entry.flashed) return;
+  if (setting('notify.flashTaskbar', true) === false) return;
+  // This window has focus and the session is ours: you are already looking.
+  const mine = isThisWindow(p.cwd);
+  if (mine && vscode.window.state && vscode.window.state.focused) return;
+  entry.flashed = true;
+  // One flasher at a time: a flash already on its way covers this spell too.
+  if (flashBusy) return;
+  flashBusy = true;
+  const free = () => {
+    flashBusy = false;
+    if (flashBusyTimer) { clearTimeout(flashBusyTimer); flashBusyTimer = null; }
+  };
+  flashBusyTimer = setTimeout(free, 25_000);   // the flasher's own limit is 20 s
+  try { flasher({ hint: folderName(p.cwd) }, free); } catch { free(); /* a cue, never an error */ }
+}
+
+// FlashWindowEx through PowerShell. The window is found by walking up from
+// this extension host to the first ancestor process that owns a window (the
+// editor's main process), then picking its window whose title names the
+// session's folder. Flashes the taskbar button only (FLASHW_TRAY) a few
+// times, then Windows keeps it highlighted until you come back. It never
+// activates or raises anything, and skips a window that is already in front.
+const FLASH_PS = String.raw`
+$ErrorActionPreference = 'Stop'
+# Progress output ("Preparing modules...") breaks the CIM lookups in a hidden host.
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class CraFlash {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint dwFlags; public uint uCount; public uint dwTimeout; }
+  [DllImport("user32.dll")] static extern bool FlashWindowEx(ref FLASHWINFO f);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  public static string Title(IntPtr h) { StringBuilder sb = new StringBuilder(512); GetWindowText(h, sb, 512); return sb.ToString(); }
+  public static IntPtr Pick(uint pid, string hint, IntPtr fallback) {
+    IntPtr found = IntPtr.Zero;
+    if (hint.Length == 0) return fallback;
+    EnumWindows(delegate (IntPtr h, IntPtr l) {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p != pid || !IsWindowVisible(h) || GetWindow(h, 4) != IntPtr.Zero) return true;
+      if (Title(h).IndexOf(hint, StringComparison.OrdinalIgnoreCase) >= 0) { found = h; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found != IntPtr.Zero ? found : fallback;
+  }
+  public static bool Flash(IntPtr h) {
+    FLASHWINFO f = new FLASHWINFO();
+    f.cbSize = (uint)Marshal.SizeOf(typeof(FLASHWINFO));
+    f.hwnd = h; f.dwFlags = 2 | 12; f.uCount = 3; f.dwTimeout = 0;   // TRAY | TIMERNOFG
+    return FlashWindowEx(ref f);
+  }
+}
+'@
+$procId = [int]$env:CRA_PID
+$owner = $null
+for ($i = 0; $i -lt 10 -and $procId -gt 0; $i++) {
+  $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+  if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) { $owner = $p; break }
+  $procId = [int](Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue).ParentProcessId
+}
+if (-not $owner) { 'no-window'; exit 3 }
+$h = [CraFlash]::Pick([uint32]$owner.Id, [string]$env:CRA_HINT, $owner.MainWindowHandle)
+if ($h -eq [CraFlash]::GetForegroundWindow()) { 'in-front'; exit 0 }
+if ($env:CRA_DRY -eq '1') { 'would-flash ' + $owner.ProcessName + ' | ' + [CraFlash]::Title($h); exit 0 }
+[void][CraFlash]::Flash($h)
+'flashed'
+`;
+
+function flashTaskbar({ hint = '', dry = false, pid = process.pid } = {}, done) {
+  if (process.platform !== 'win32') { if (done) done(1, 'not windows'); return; }
+  const encoded = Buffer.from(FLASH_PS, 'utf16le').toString('base64');
+  const p = spawn('powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+    { windowsHide: true,
+      env: { ...process.env, CRA_PID: String(pid), CRA_HINT: hint, CRA_DRY: dry ? '1' : '0' } });
+  let out = '';
+  p.stdout.on('data', d => { out += d.toString(); });
+  p.stderr.on('data', d => { out += d.toString(); });
+  const kill = setTimeout(() => { try { p.kill(); } catch { /* gone */ } }, 20_000);
+  p.on('error', () => { clearTimeout(kill); if (done) done(1, 'powershell not found'); });
+  p.on('exit', code => { clearTimeout(kill); if (done) done(code, out.trim()); });
+}
+
+async function focusClaude() {
+  for (const id of FOCUS_COMMANDS) {
+    try { await vscode.commands.executeCommand(id); return; } catch { /* try the next */ }
+  }
 }
 
 // --------------------------------------------------- composer-button patch upkeep
@@ -497,11 +722,22 @@ async function offerComposerButton(context) {
 // Contributed INTO Claude Code's own sidebar container, so read-aloud settings
 // live where the user already is. VS Code lets users drag the view elsewhere.
 class ReadAloudViewProvider {
+  constructor() { this.views = new Set(); }
+
   resolveWebviewView(view) {
     this.view = view;
+    this.views.add(view);
+    view.onDidDispose?.(() => this.views.delete(view));
     view.webview.options = { enableScripts: true };
     view.webview.html = panelHtml();
     view.webview.onDidReceiveMessage(m => this.onMessage(m));
+  }
+
+  // The Background section reads the settings, not speak.py: it must work
+  // even when the read-aloud plugin cannot be found.
+  sendSky() {
+    const sky = skySettings();
+    for (const v of this.views) v.webview.postMessage({ type: 'sky', sky });
   }
 
   async sendConfig() {
@@ -518,7 +754,16 @@ class ReadAloudViewProvider {
   async onMessage(m) {
     const err = e => vscode.window.showErrorMessage(`Read aloud: ${e.message}`);
     switch (m.type) {
-      case 'init': this.sendConfig(); break;
+      case 'init': this.sendConfig(); this.sendSky(); break;
+      case 'setSky': {
+        const keys = { enabled: 'sky.enabled', animations: 'sky.animations', dim: 'sky.dim' };
+        if (!keys[m.key]) break;
+        const value = m.key === 'dim'
+          ? Math.max(0, Math.min(80, Math.round(Number(m.value) || 0))) : !!m.value;
+        await vscode.workspace.getConfiguration('claudeReadAloud')
+          .update(keys[m.key], value, vscode.ConfigurationTarget.Global).then(undefined, err);
+        break;
+      }
       case 'speak': speakTranscript(); break;
       case 'stop': stop(); break;
       case 'test': speakText('This is your current reading voice.'); break;
@@ -567,6 +812,51 @@ color:var(--vscode-foreground);padding:4px 2px">
   .row{margin:6px 0}
   .voice{font-weight:600}
   .hint{opacity:.7;font-size:.85em;margin-top:2px}
+  /* Background (the sky). Calm: large plain text, one idea per line. */
+  .bg{margin:18px 0 6px;padding-top:12px;
+    border-top:1px solid var(--vscode-widget-border,rgba(128,128,128,.25))}
+  .bg h3{margin:0 0 10px;font-size:13px;font-weight:600;letter-spacing:.02em}
+  .sky{position:relative;height:84px;border-radius:10px;overflow:hidden;margin-bottom:12px;
+    background:radial-gradient(120% 90% at 50% 120%,#3a2a4a 0%,rgba(58,42,74,0) 60%),
+      linear-gradient(180deg,#070a16 0%,#0e1430 55%,#1b1d3a 100%);
+    box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
+  .sky .layer{position:absolute;inset:0;transition:opacity .35s ease}
+  .sky .stars{position:absolute;inset:0}
+  .sky .band{position:absolute;inset:-40% -10%;transform:rotate(-18deg);opacity:.22;
+    background:linear-gradient(90deg,transparent 20%,rgba(190,200,255,.35) 50%,transparent 80%);
+    filter:blur(10px)}
+  .sky .floor{position:absolute;left:12%;right:12%;bottom:-14px;height:28px;border-radius:50%;
+    background:radial-gradient(closest-side,rgba(255,214,170,.55),rgba(255,214,170,0));}
+  .sky .meteor{position:absolute;top:14px;left:78%;width:70px;height:1.5px;border-radius:2px;opacity:0;
+    background:linear-gradient(90deg,#fff,rgba(255,255,255,0));transform:rotate(215deg) translateX(0)}
+  .sky.moving .meteor{animation:cra-meteor 7s ease-out 1.2s infinite}
+  @keyframes cra-meteor{0%{opacity:0;transform:rotate(215deg) translateX(0)}
+    4%{opacity:1}18%{opacity:0;transform:rotate(215deg) translateX(-170px)}
+    100%{opacity:0;transform:rotate(215deg) translateX(-170px)}}
+  @media (prefers-reduced-motion:reduce){.sky.moving .meteor{animation:none}}
+  .sky .off{position:absolute;inset:0;display:none;align-items:center;justify-content:center;
+    font-size:13px;color:#c9cbd6;letter-spacing:.02em}
+  .sky.is-off .layer{opacity:.18 !important}
+  .sky.is-off .off{display:flex}
+  .bg label.sw{display:flex;align-items:flex-start;gap:10px;margin:0 0 12px;opacity:1;
+    font-size:13px;cursor:pointer;line-height:1.35}
+  .sw input{position:absolute;opacity:0;width:1px;height:1px}
+  .sw .track{flex:none;width:34px;height:20px;border-radius:10px;margin-top:1px;position:relative;
+    background:var(--vscode-input-background,#3c3c3c);
+    box-shadow:inset 0 0 0 1px var(--vscode-input-border,rgba(128,128,128,.45));transition:background .2s}
+  .sw .knob{position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;
+    background:var(--vscode-foreground);opacity:.75;transition:transform .2s ease,opacity .2s}
+  .sw input:checked + .track{background:var(--vscode-button-background,#0e639c);box-shadow:none}
+  .sw input:checked + .track .knob{transform:translateX(14px);opacity:1;
+    background:var(--vscode-button-foreground,#fff)}
+  .sw input:focus-visible + .track{outline:2px solid var(--vscode-focusBorder);outline-offset:2px}
+  .sw b{display:block;font-weight:600}
+  .bg label.sw:has(input:disabled){opacity:.45;cursor:default}
+  .sw small{display:block;opacity:.72;font-size:12px;margin-top:1px}
+  .bg label.dimlbl{display:flex;justify-content:space-between;margin:2px 0 4px;opacity:1;font-size:13px;font-weight:600}
+  .bg output{font-weight:400;opacity:.8;font-variant-numeric:tabular-nums}
+  .bg .dimrow small{display:block;opacity:.72;font-size:12px;margin-top:-4px}
+  @media (prefers-reduced-motion:reduce){.sw .track,.sw .knob,.sky .layer{transition:none}}
 </style>
 <div class="row">
   <button class="primary" id="speak">🔊 Read last reply</button>
@@ -600,6 +890,27 @@ color:var(--vscode-foreground);padding:4px 2px">
  Pause reading when I start dictating</label></div>
 <div class="row"><label style="display:inline"><input type="checkbox" id="composer">
  Speaker button inside the chat box</label></div>
+<section class="bg" aria-labelledby="bgTitle">
+  <h3 id="bgTitle">Background</h3>
+  <div class="sky moving" id="skyPreview" aria-hidden="true">
+    <div class="layer" id="skyLayer">
+      <div class="band"></div><div class="stars" id="skyStars"></div>
+      <div class="floor"></div><div class="meteor"></div>
+    </div>
+    <div class="off">Sky is off</div>
+  </div>
+  <label class="sw"><input type="checkbox" role="switch" id="skyOn">
+    <span class="track"><span class="knob"></span></span>
+    <span><b>Sky</b><small>Calm stars behind the chat that show what Claude is doing.</small></span></label>
+  <label class="sw"><input type="checkbox" role="switch" id="skyAnim">
+    <span class="track"><span class="knob"></span></span>
+    <span><b>Animations</b><small>Shooting stars and soft breathing light. Off keeps the stars still.</small></span></label>
+  <div class="dimrow">
+    <label class="dimlbl" for="skyDim">Dim <output id="skyDimV" for="skyDim">0%</output></label>
+    <input type="range" id="skyDim" min="0" max="80" step="5" aria-describedby="skyDimHint">
+    <small id="skyDimHint">Slide right to make the sky fainter.</small>
+  </div>
+</section>
 <script>
 const vs = acquireVsCodeApi();
 const $ = id => document.getElementById(id);
@@ -613,8 +924,41 @@ $('speed').onchange = e => vs.postMessage({type:'speed', value:parseFloat(e.targ
 $('auto').onchange = e => vs.postMessage({type:'auto', value:e.target.value});
 $('dictation').onchange = e => vs.postMessage({type:'dictation', value:e.target.checked});
 $('composer').onchange = e => vs.postMessage({type:'composer', value:e.target.checked});
+// ---- Background (sky) preview: the same seeded stars every time, never moving.
+(function () {
+  let a = 0xC1A0DE;
+  const rnd = () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  const g = [];
+  for (let i = 0; i < 46; i++) {
+    const x = (rnd() * 100).toFixed(1), y = (rnd() * 92).toFixed(1), r = rnd();
+    const size = r < .7 ? 1 : r < .94 ? 1.5 : 2.2, alpha = (.35 + rnd() * .55).toFixed(2);
+    g.push('radial-gradient(circle at ' + x + '% ' + y + '%, rgba(255,255,255,' + alpha + ') 0 ' +
+      size / 2 + 'px, transparent ' + (size / 2 + .8) + 'px)');
+  }
+  $('skyStars').style.backgroundImage = g.join(',');
+})();
+function paintSky(s) {
+  $('skyOn').checked = s.enabled;
+  $('skyAnim').checked = s.animations;
+  $('skyAnim').disabled = !s.enabled;
+  $('skyDim').value = s.dim;
+  $('skyDimV').textContent = s.dim + '%';
+  $('skyLayer').style.opacity = String(1 - s.dim / 100);
+  $('skyPreview').classList.toggle('is-off', !s.enabled);
+  $('skyPreview').classList.toggle('moving', s.enabled && s.animations);
+}
+let sky = { enabled: true, animations: true, dim: 0 };
+$('skyOn').onchange = e => { sky.enabled = e.target.checked; paintSky(sky);
+  vs.postMessage({type:'setSky', key:'enabled', value:sky.enabled}); };
+$('skyAnim').onchange = e => { sky.animations = e.target.checked; paintSky(sky);
+  vs.postMessage({type:'setSky', key:'animations', value:sky.animations}); };
+$('skyDim').oninput = e => { sky.dim = +e.target.value; paintSky(sky); };
+$('skyDim').onchange = e => vs.postMessage({type:'setSky', key:'dim', value:+e.target.value});
+paintSky(sky);
 window.addEventListener('message', ev => {
   const m = ev.data;
+  if (m.type === 'sky') { sky = m.sky; paintSky(sky); return; }
   if (m.type !== 'config') return;
   const c = m.cfg;
   $('voice').textContent = c.voice || '(provider default)';
@@ -654,10 +998,24 @@ function activate(context) {
   paintStatus(phase());
   status.show();
   followReader();
+  // Claude's live state ("Needs you" / "Done · 2:14"); hidden until a post says so.
+  liveItem = vscode.window.createStatusBarItem('claudeReadAloud.live',
+    vscode.StatusBarAlignment.Left, 100001);
+  liveItem.name = 'Claude live status';
+  liveItem.command = 'claudeReadAloud.focusClaude';
 
   context.subscriptions.push(
-    status, backItem, stopItem,
+    status, backItem, stopItem, liveItem,
     { dispose: () => { if (phaseTimer) clearInterval(phaseTimer); phaseTimer = null; } },
+    { dispose: () => {
+      if (liveTimer) clearTimeout(liveTimer);
+      if (staleTimer) clearTimeout(staleTimer);
+      if (flashBusyTimer) clearTimeout(flashBusyTimer);
+      liveTimer = staleTimer = flashBusyTimer = null;
+      liveSessions.clear();
+      liveItem = null;
+    } },
+    vscode.commands.registerCommand('claudeReadAloud.focusClaude', focusClaude),
     vscode.commands.registerCommand('claudeReadAloud.speak', speakTranscript),
     vscode.commands.registerCommand('claudeReadAloud.stop', stop),
     vscode.commands.registerCommand('claudeReadAloud.togglePause', () => tell('toggle')),
@@ -676,12 +1034,28 @@ function activate(context) {
       vscode.window.registerWebviewViewProvider(id, panelProvider));
   }
 
+  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
+    if (e.affectsConfiguration('claudeReadAloud.sky')) panelProvider.sendSky();
+    if (e.affectsConfiguration('claudeReadAloud.notify.statusBar') &&
+        setting('notify.statusBar', true) === false) hideLive();
+    if (e.affectsConfiguration('claudeReadAloud.notify') && wantsServer()) ensureServer();
+  }));
+
   if (vscode.workspace.getConfiguration('claudeReadAloud').get('composerButton')) {
     ensureServer();
     ensurePatched();
   } else {
+    // The status bar and taskbar cues need the server even without the patch.
+    if (wantsServer()) ensureServer();
     offerComposerButton(context);
   }
+}
+
+// The server carries the in-chat buttons (opt-in patch) and the live cues.
+function wantsServer() {
+  return !!setting('composerButton', false) ||
+    setting('notify.statusBar', true) !== false ||
+    (process.platform === 'win32' && setting('notify.flashTaskbar', true) !== false);
 }
 
 function deactivate() {
@@ -691,4 +1065,14 @@ function deactivate() {
   if (server) { server.close(); server = null; }
 }
 
-module.exports = { activate, deactivate };
+module.exports = {
+  activate, deactivate,
+  // For test/server.test.js only.
+  __test: {
+    live, onLive, liveConfig, fmtClock, flashTaskbar, panelHtml,
+    setFlasher: f => { flasher = f; },
+    liveSessions: () => liveSessions,
+    liveItem: () => liveItem,
+    port: () => PORT,
+  },
+};

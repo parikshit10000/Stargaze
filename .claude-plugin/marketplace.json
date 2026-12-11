@@ -1,14 +1,33 @@
 {
   "name": "claude-read-aloud",
   "owner": {
-    "name": "Michael Gifford"
+    "name": "parikshit10000"
   },
+  "description": "Claude Read Aloud + Live Feedback: hear Claude's replies, and see at a glance what Claude is doing.",
   "plugins": [
     {
       "name": "read-aloud",
       "source": "./",
-      "description": "Read Claude's replies aloud \u2014 free system voices out of the box, premium voices (Speechify, ElevenLabs, OpenAI) with your own API key."
+      "description": "Reads Claude's replies aloud, with free system voices or your own voice service key.",
+      "author": {
+        "name": "Michael Gifford"
+      }
+    },
+    {
+      "name": "live-feedback",
+      "source": "./mods/live-feedback",
+      "description": "A calm status strip above the prompt that shows what Claude is doing, plus cards for its helpers.",
+      "author": {
+        "name": "parikshit10000"
+      }
+    },
+    {
+      "name": "read-aloud-controls",
+      "source": "./mods/read-aloud-controls",
+      "description": "Read-aloud buttons above the prompt in the terminal: read reply, read draft, pause, skip, stop.",
+      "author": {
+        "name": "parikshit10000"
+      }
     }
-  ],
-  "description": "Read Claude's replies aloud \u2014 free system and local neural voices, or premium voices with your own API key."
+  ]
 }

@@ -1,0 +1,181 @@
+#!/usr/bin/env node
+// Renders every strip state and the helper cards to docs/preview/index.html
+// and takes PNG screenshots with Chromium (headless), for people to judge.
+//
+//   node mods/live-feedback/tools/preview.mjs            (HTML + PNGs)
+//   node mods/live-feedback/tools/preview.mjs --no-png   (HTML only)
+//
+// Chromium: CHROME_PATH, else Playwright's Chrome for Testing build below.
+// Never Chrome or Edge.
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+process.removeAllListeners('warning') // quiet the "module type" note for art.ts
+const here = dirname(fileURLToPath(import.meta.url))
+const art = await import(pathToFileURL(join(here, '..', 'hooks', 'art.ts')).href)
+const { stripSvg, helperCardSvg, helpersHeaderSvg, crabSheetSvg } = art
+
+const root = resolve(here, '..', '..', '..')
+const out = join(root, 'docs', 'preview')
+mkdirSync(out, { recursive: true })
+const WIDTHS = [320, 480, 800]
+const SCALE = Number(process.env.PREVIEW_SCALE || 2)
+const CHROME = process.env.CHROME_PATH ||
+  join(process.env.LOCALAPPDATA || 'C:/Users/ASUS/AppData/Local', 'ms-playwright', 'chromium-1252', 'chrome-win64', 'chrome.exe')
+const wantPng = !process.argv.includes('--no-png')
+
+// ---------------------------------------------------------------- sample data
+const NOW = 1765500000000
+const T = (label, status) => ({ label, status })
+const seven = [
+  T('Read the player code', 'completed'), T('Add the pause button', 'completed'), T('Wire the button up', 'completed'),
+  T('Writing tests', 'in_progress'), T('Run the tests', 'pending'), T('Fix what fails', 'pending'), T('Write the notes', 'pending'),
+]
+const many = Array.from({ length: 14 }, (_, i) =>
+  T(`Step ${i + 1} of the migration`, i < 9 ? 'completed' : i === 9 ? 'in_progress' : 'pending'))
+many[9].label = 'Move the settings file'
+const base = {
+  phase: 'idle', mood: 'neutral', turnStartedAt: NOW - 134000, now: NOW, tasks: null, step: null, stepsSeen: [],
+  helpers: { running: 0, total: 0 }, filesChanged: 0,
+}
+const S = (o) => ({ ...base, ...o })
+
+const STATES = [
+  ['idle', 'Idle (quiet, one line, crab asleep)', S({ turnStartedAt: null })],
+  ['thinking', 'Thinking', S({ phase: 'thinking', turnStartedAt: NOW - 12000, step: 'think', stepsSeen: ['think'] })],
+  ['working-7', 'Working, 7 tasks, 3 done, 2 helpers', S({ phase: 'working', tasks: seven, helpers: { running: 2, total: 3 }, step: 'edit', stepsSeen: ['think', 'read', 'edit'] })],
+  ['working-14', 'Working, 14 tasks (one bar with ticks)', S({ phase: 'working', turnStartedAt: NOW - 754000, tasks: many, helpers: { running: 1, total: 1 } })],
+  ['working-trail', 'Working, no task list: step trail at Edit', S({ phase: 'working', turnStartedAt: NOW - 41000, step: 'edit', stepsSeen: ['think', 'read', 'edit'] })],
+  ['waiting-permission', 'Needs you: approve a step', S({ phase: 'waiting', waitingFor: 'permission', tasks: seven, helpers: { running: 1, total: 1 } })],
+  ['waiting-question', 'Needs you: answer a question', S({ phase: 'waiting', waitingFor: 'question', step: 'think', stepsSeen: ['think', 'read'] })],
+  ['done', 'Done, 3 files changed', S({ phase: 'done', lastTurnMs: 134000, filesChanged: 3, tasks: seven.map((t) => ({ ...t, status: 'completed' })), helpers: { running: 0, total: 3 } })],
+  ['done-trail', 'Done, no task list', S({ phase: 'done', lastTurnMs: 48000, filesChanged: 1, step: 'reply', stepsSeen: ['think', 'read', 'edit', 'reply'] })],
+  ['error', 'Something went wrong', S({ phase: 'error', errorText: 'A step failed: Bash', step: 'run', stepsSeen: ['think', 'read', 'edit', 'run'] })],
+  ['mood-bad', 'Mood bad (cooler colour, crab droops)', S({ phase: 'working', mood: 'bad', tasks: seven, helpers: { running: 0, total: 0 } })],
+  ['long-text', 'Long words are cut with an ellipsis', S({ phase: 'error', errorText: 'The command "npm run build -- --watch --verbose" exited with code 1 after printing a very long message <and> some "quotes" & marks', tasks: [T('A task with a really very long name that goes on and on past the edge of any strip', 'in_progress'), T('Short', 'pending')], helpers: { running: 12, total: 12 } })],
+]
+
+const H = (o) => ({ startedAt: NOW - 42000, tokens: 12345, cost: 0.03, samples: [0, 800, 1900, 2600, 4100, 5200, 7400, 9100, 10300, 12345], ...o })
+const HELPERS = [
+  H({ id: 'a1', title: 'Explore the codebase', role: 'explorer', type: 'Explore', model: 'claude-haiku-4-5', status: 'running', activity: 'Reading src/player.ts' }),
+  H({ id: 'a2', title: 'Review the change', role: 'reviewer', model: 'claude-sonnet-4-5', status: 'running', startedAt: NOW - 65000, tokens: 31000, cost: 0.11, samples: [0, 3000, 9000, 12000, 18000, 21000, 26000, 31000] }),
+  H({ id: 'a3', title: 'Run the tests', role: 'tester', model: 'claude-sonnet-4-5', status: 'done', startedAt: NOW - 120000, endedAt: NOW - 62000, tokens: 8200, cost: 0.02 }),
+  H({ id: 'a4', title: 'Fix the parser bug in the settings loader', role: 'developer', model: 'claude-opus-5-5', status: 'running', startedAt: NOW - 754000, tokens: 152000, cost: 1.24 }),
+  H({ id: 'a5', title: 'Design the pause icon', role: 'designer', model: 'claude-sonnet-4-5', status: 'failed', startedAt: NOW - 90000, endedAt: NOW - 60000, tokens: 2100, cost: 0.004, samples: [0, 900, 2100] }),
+  H({ id: 'a6', title: 'Plan the migration', role: 'planner', model: 'claude-opus-5-5', status: 'done', startedAt: NOW - 300000, endedAt: NOW - 100000, tokens: 46000, cost: 0.38 }),
+  H({ id: 'a7', title: 'General helper with no model and no samples', role: 'general', status: 'stopped', startedAt: NOW - 30000, endedAt: NOW - 20000, tokens: 0, samples: [] }),
+]
+
+// ---------------------------------------------------------------- html
+const img = (r, w) =>
+  `<img width="${w}" height="${Math.round((r.height * w) / w)}" alt="${r.alt.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')}" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(r.svg)}">`
+
+const css = `body{margin:0;background:#1f1f1f;color:#ccc;font:14px "Segoe UI",system-ui,sans-serif}
+main{padding:20px 24px}h1{font-size:20px;color:#eee;margin:0 0 4px}h2{font-size:15px;color:#ddd;margin:22px 0 8px;font-weight:600}
+.row{display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap}.w{color:#888;font-size:12px;margin:2px 0 4px}
+img{display:block}.stack img{margin-bottom:8px}.note{color:#999;max-width:820px}
+nav{position:sticky;top:0;z-index:2;background:#1f1f1fee;padding:8px 0 10px;display:flex;flex-wrap:wrap;gap:6px 14px;border-bottom:1px solid #333}
+nav a{color:#cfd3da;text-decoration:none;font-size:14px;border:1px solid #3a3a3a;border-radius:7px;padding:3px 10px}nav a:hover{border-color:#777}
+.shots{display:flex;flex-wrap:wrap;gap:18px}.shots figure{margin:0;width:300px}.shots img{width:300px;height:auto;border:1px solid #333;border-radius:8px}
+.shots figcaption{font-size:14px;color:#cfd3da;margin-top:6px;line-height:1.4}`
+
+function stripBlock(name, label, model) {
+  let s = `<section id="${name}"><h2>${label}</h2><div class="stack">`
+  for (const w of WIDTHS) s += `<div class="w">${w} px</div>${img(stripSvg(model, { width: w }), w)}`
+  return s + '</div></section>'
+}
+function cardsBlock(w, list) {
+  let s = `<div class="stack"><div class="w">${w} px</div>${img(helpersHeaderSvg(list, { width: w }), w)}`
+  for (const x of list) s += img(helperCardSvg(x, { width: w, now: NOW }), w)
+  return s + '</div>'
+}
+
+// Screenshots made by the other tools; shown only when the file exists.
+const SKY_SHOTS = [
+  ['sky-ctx05.png', 'Chat 5% full: a few still stars'], ['sky-ctx40.png', 'Chat 40% full: more stars'],
+  ['sky-ctx70.png', 'Chat 70% full: a faint Milky Way'], ['sky-ctx90.png', 'Chat 90% full: a warm glow'],
+  ['sky-ctx97.png', 'Chat 97% full: a red glow, time to start fresh'], ['sky-thinking.png', 'Thinking: lilac light at the strip, the sky breathes'],
+  ['sky-waiting.png', 'Needs you: amber light at the message box'], ['sky-helpers.png', 'Helpers: one small star group each'],
+  ['sky-reply-done.png', 'Reply done: one shooting star'], ['sky-shower.png', 'All tasks done: meteor shower and aurora'],
+  ['sky-mood-bad.png', 'Mood bad: cooler and a little dimmer'], ['sky-typing.png', 'You are typing: everything holds still'],
+]
+const LIVE_SHOTS = [
+  ['live-thinking.png', '1. Thinking'], ['live-working.png', '2. Working, task 4 of 7 (event task-done)'],
+  ['live-helpers.png', '3. Two helpers start (event helper-start)'], ['live-waiting.png', '4. Needs you: approve a step (event needs-you)'],
+  ['live-done.png', '5. Done, all 7 tasks (event tasks-done: shower and aurora)'],
+]
+function shotsBlock(id, title, list) {
+  const have = list.filter(([f]) => existsSync(join(out, f)))
+  if (!have.length) return `<section id="${id}"><h2>${title}</h2><p class="note">No screenshots yet.</p></section>`
+  return `<section id="${id}"><h2>${title}</h2><div class="shots">${have.map(([f, c]) => `<figure><img src="${f}" alt="${c}"><figcaption>${c}</figcaption></figure>`).join('')}</div></section>`
+}
+
+const sections = STATES.map(([n, l, m]) => stripBlock(n, l, m)).join('')
+const cards = WIDTHS.map((w) => cardsBlock(w, HELPERS)).join('')
+const five = HELPERS.slice(0, 5)
+const index = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Live feedback preview</title><style>${css}</style></head><body><main>
+<h1>Live feedback: every state</h1><nav><a href="#idle">Strip states</a><a href="#helpers">Helper cards</a><a href="#headers">Helpers header</a><a href="#crabs">Crabs</a><a href="#sky">Sky</a><a href="#live">End to end</a></nav><p class="note">Made by mods/live-feedback/tools/preview.mjs from hooks/art.ts. Each picture is the real SVG drawn as an image, as VS Code draws it. Background #1f1f1f like the panel.</p>
+${sections}
+<section id="helpers"><h2>Helper cards: every role, running / done / failed / stopped</h2><div class="row">${cards}</div></section>
+<section id="headers"><h2>Helpers header: 0 and 5 helpers</h2><div class="stack">${WIDTHS.map((w) => `<div class="w">${w} px</div>${img(helpersHeaderSvg([], { width: w }), w)}${img(helpersHeaderSvg(five, { width: w }), w)}`).join('')}</div></section>
+<section id="crabs"><h2>Crab poses and costumes</h2>${img(crabSheetSvg({ width: 800 }), 800)}</section>
+${shotsBlock('sky', 'The sky behind the chat (vscode-extension/test/sky-demo.html)', SKY_SHOTS)}
+${shotsBlock('live', 'End to end: real server, real sky, real strip (vscode-extension/test/live-smoke.mjs)', LIVE_SHOTS)}
+</main></body></html>`
+writeFileSync(join(out, 'index.html'), index)
+console.log('wrote', join(out, 'index.html'))
+
+// ---------------------------------------------------------------- screenshots
+if (!wantPng) process.exit(0)
+if (!existsSync(CHROME)) {
+  console.log('Chromium not found at', CHROME, '- skipped PNGs (set CHROME_PATH)')
+  process.exit(0)
+}
+const tmp = join(tmpdir(), 'live-feedback-preview')
+rmSync(tmp, { recursive: true, force: true })
+mkdirSync(tmp, { recursive: true })
+
+function shoot(name, html, width, height, extra = []) {
+  const page = join(tmp, `${name}.html`)
+  writeFileSync(page, `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${css}body{padding:14px}</style></head><body>${html}</body></html>`)
+  const png = join(out, `${name}.png`)
+  execFileSync(CHROME, [
+    '--headless', '--disable-gpu', '--hide-scrollbars', `--force-device-scale-factor=${SCALE}`,
+    `--window-size=${width},${height}`, '--virtual-time-budget=900', `--user-data-dir=${join(tmp, 'profile')}`,
+    ...extra, `--screenshot=${png}`, pathToFileURL(page).href,
+  ], { stdio: 'ignore', timeout: 60000 })
+  console.log('png', png)
+}
+
+for (const [n, l, m] of STATES) {
+  let html = `<h2 style="margin-top:0">${l}</h2>`
+  let h = 60
+  for (const w of WIDTHS) {
+    const r = stripSvg(m, { width: w })
+    html += `<div class="w">${w} px</div>${img(r, w)}<div style="height:8px"></div>`
+    h += r.height + 30
+  }
+  shoot(`strip-${n}`, html, 860, h)
+}
+// still picture under reduced motion (the timer must still read 2:14)
+{
+  const m = STATES.find((s) => s[0] === 'working-7')[2]
+  const r = stripSvg(m, { width: 480 })
+  shoot('strip-reduced-motion', `<h2 style="margin-top:0">Reduced motion: still, timer reads 2:14</h2>${img(r, 480)}`, 540, r.height + 200, ['--force-prefers-reduced-motion'])
+}
+for (const w of WIDTHS) {
+  const list = HELPERS
+  let h = 140 + 30 + list.length * 96
+  shoot(`cards-${w}`, `<h2 style="margin-top:0">Helper cards at ${w} px</h2>${cardsBlock(w, list)}`, w + 40, h)
+}
+{
+  let html = '<h2 style="margin-top:0">Helpers header: 0 and 5 helpers</h2>'
+  for (const w of WIDTHS) html += `<div class="w">${w} px</div>${img(helpersHeaderSvg([], { width: w }), w)}${img(helpersHeaderSvg(five, { width: w }), w)}`
+  shoot('cards-header', html, 860, 60 + WIDTHS.length * 100)
+  const sheet = crabSheetSvg({ width: 800 })
+  shoot('cards-crabs', `<h2 style="margin-top:0">Crab poses and costumes</h2>${img(sheet, 800)}`, 840, sheet.height + 80)
+}
+rmSync(tmp, { recursive: true, force: true })

@@ -1,8 +1,8 @@
 {
   "name": "claude-read-aloud-button",
   "displayName": "Claude Read Aloud — Buttons",
-  "description": "Buttons and hotkeys for the claude-read-aloud plugin: status bar, Claude Code toolbar, right-click \"Read aloud\", and an optional in-chat composer button.",
-  "version": "0.2.0",
+  "description": "Buttons and hotkeys for the claude-read-aloud plugin: status bar, Claude Code toolbar, right-click \"Read aloud\", an optional in-chat composer button, a calm sky behind the chat, and a \"Needs you\" cue when Claude is waiting.",
+  "version": "0.3.0",
   "publisher": "MichaelGifford",
   "icon": "icon.png",
   "license": "MIT",
@@ -155,6 +155,38 @@
           "type": "boolean",
           "default": false,
           "description": "Keep the in-chat composer button patched into Claude Code (re-applies automatically after Claude Code updates). Enable via the 'Install in-chat button' command, which explains what gets patched."
+        },
+        "claudeReadAloud.sky.enabled": {
+          "type": "boolean",
+          "default": true,
+          "order": 10,
+          "description": "Show the sky: calm stars behind the Claude Code chat that show what Claude is doing. Needs the in-chat button patch."
+        },
+        "claudeReadAloud.sky.animations": {
+          "type": "boolean",
+          "default": true,
+          "order": 11,
+          "description": "Let the sky move: shooting stars, soft breathing light and slow streaks. Off keeps the stars and colours still."
+        },
+        "claudeReadAloud.sky.dim": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 80,
+          "order": 12,
+          "description": "How much to dim the sky, in percent. 0 is full brightness. 80 is very faint."
+        },
+        "claudeReadAloud.notify.statusBar": {
+          "type": "boolean",
+          "default": true,
+          "order": 20,
+          "description": "Show \"Needs you\" in the status bar while Claude waits for you, and \"Done\" with the time it took for 10 seconds when it finishes. Click it to go to Claude Code."
+        },
+        "claudeReadAloud.notify.flashTaskbar": {
+          "type": "boolean",
+          "default": true,
+          "order": 21,
+          "description": "Windows only: gently flash this window's taskbar button once when Claude starts waiting for you and you are in another app. It never takes focus."
         }
       }
     }

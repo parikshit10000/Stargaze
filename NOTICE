@@ -1,0 +1,46 @@
+Claude Read Aloud + Live Feedback
+Copyright (c) 2026 Michael Gifford
+Copyright (c) 2026 parikshit10000
+
+This project is MIT licensed (see LICENSE). It is a fork of
+claude-read-aloud by Michael Gifford (MIT):
+https://github.com/MichaelPGifford/claude-read-aloud
+
+Third-party recipes and ideas
+=============================
+
+Recipes adapted (with their licence)
+------------------------------------
+
+Magic UI "Meteors" recipe - MIT License
+  https://magicui.design
+  Used for: the shooting star and meteor shower in the sky
+  (vscode-extension/inject/sky.js). The recipe is a CSS motion: a thin
+  streak turned rotate(215deg) and moved translateX(-500px) over about
+  1.2 s. Written again for this project in plain CSS and JS.
+
+Ideas only (no code copied)
+---------------------------
+
+Savvy Progress (in ssc1999/claude-mods)
+  https://github.com/ssc1999/claude-mods
+  Idea credited: a progress bar above the prompt drawn from Claude's task
+  list, and a panel of helper agents drawn as pixel crabs. That repository
+  has no licence file, so no code, art or text was taken from it. Our crab,
+  bar and cards are our own design.
+
+Claude Skins
+  Inspiration for giving the Claude Code panel a look of its own.
+  Inspiration only; no code was taken.
+
+Anthropic claude-code-playground mods - Apache License 2.0
+  https://github.com/anthropics/claude-code-playground
+  Used as a reference for how Claude Code mods are built. No code is
+  adapted from it. If code is ever adapted from it, its Apache-2.0
+  licence text and notice must be added here.
+
+Not bundled, only linked
+------------------------
+
+Kokoro (kokoro-onnx), Piper: optional voice engines the person installs
+themselves; their own licences apply.

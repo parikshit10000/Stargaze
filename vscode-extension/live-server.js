@@ -1,0 +1,188 @@
+'use strict';
+// The companion's localhost routes (127.0.0.1:48777), with no `vscode` import,
+// so tests can drive them without an editor. extension.js hands in what each
+// route needs (speak, stop, status, ...); this file owns only the /live state.
+//
+//   POST /live          a LivePayload from the live-feedback mod (see
+//                       docs/DESIGN.md and mods/live-feedback/hooks/model.ts)
+//   GET  /live?since=N  the latest state, the events after N, and the sky's
+//                       settings, for the sky drawn inside the Claude Code panel
+
+const MAX_BODY = 60_000;              // bytes; the same cap every route has always had
+const RING_SIZE = 50;                 // events kept for pollers that fell behind
+const STALE_MS = 30 * 60_000;         // no post for this long: there is no live state
+const MAX_SESSIONS = 64;              // sessions remembered by the duplicate guard
+const PHASES = ['idle', 'thinking', 'working', 'waiting', 'done', 'error'];
+
+function createLive({ now = Date.now } = {}) {
+  let state = null;                   // the last accepted payload (last writer wins)
+  let stateAt = 0;
+  let lastId = 0;                     // event ids rise from 1 for this process's life
+  const ring = [];
+  const lastSeq = new Map();          // session -> highest seq accepted
+
+  // Returns { code, payload?, prev? }. Only code 204 changes anything.
+  function post(text, size) {
+    if (size > MAX_BODY) return { code: 413 };
+    let p;
+    try { p = JSON.parse(text); } catch { return { code: 400 }; }
+    if (!p || typeof p !== 'object' || Array.isArray(p) || p.v !== 1) return { code: 400 };
+    if (typeof p.session !== 'string' || !p.session || p.session.length > 200) return { code: 400 };
+    if (typeof p.seq !== 'number' || !Number.isFinite(p.seq)) return { code: 400 };
+    if (!PHASES.includes(p.phase)) return { code: 400 };
+
+    // Duplicate guard: a post at or below the last seq seen for its session is
+    // a repeat or arrived out of order. One exception: seq 1 (or 0) after a
+    // higher seq is the same session id starting over (a resumed session in a
+    // new Claude Code process), not a repeat; without it that session would be
+    // ignored until it out-counted its old self.
+    const seen = lastSeq.get(p.session);
+    if (seen !== undefined && p.seq <= seen && !(p.seq <= 1 && seen > 1)) {
+      return { code: 204, duplicate: true };
+    }
+    lastSeq.delete(p.session);
+    lastSeq.set(p.session, p.seq);
+    if (lastSeq.size > MAX_SESSIONS) lastSeq.delete(lastSeq.keys().next().value);
+
+    const prev = fresh();
+    state = p;
+    stateAt = now();
+    if (typeof p.event === 'string' && p.event && p.event.length <= 40) {
+      ring.push({ id: ++lastId, kind: p.event, at: stateAt, session: p.session });
+      if (ring.length > RING_SIZE) ring.shift();
+    }
+    return { code: 204, payload: p, prev };
+  }
+
+  function fresh() {
+    return state && now() - stateAt <= STALE_MS ? state : null;
+  }
+
+  function get(since, config) {
+    const n = Number.isFinite(since) ? since : 0;
+    return {
+      state: fresh(),
+      events: ring.filter(e => e.id > n),
+      lastId,
+      config,
+      now: now(),
+    };
+  }
+
+  return { post, get, fresh };
+}
+
+// /live is for the sky inside the Claude Code panel (a vscode-webview://
+// page) and for the mod, which posts from Claude Code's own process with no
+// Origin. A web page open in a browser must not read it (it names the project
+// folder) or write it (a fake "Needs you" flashes the taskbar).
+const WEBVIEW_ORIGIN = /^vscode-webview:\/\//i;
+const WEB_ORIGIN = /^(https?:|file:|null$)/i;
+
+function liveCors(req) {
+  const origin = req.headers.origin;
+  const h = { 'Vary': 'Origin' };
+  if (typeof origin === 'string' && WEBVIEW_ORIGIN.test(origin)) {
+    h['Access-Control-Allow-Origin'] = origin;
+    h['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    h['Access-Control-Allow-Headers'] = 'Content-Type';
+  }
+  return h;
+}
+
+// A POST to /live must say it is JSON (so a browser has to ask first, and is
+// refused) and must not come from a web page.
+function livePostAllowed(req) {
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin && WEB_ORIGIN.test(origin)) return false;
+  const type = String(req.headers['content-type'] || '').toLowerCase();
+  return /^application\/json\s*(;|$)/.test(type);
+}
+
+// One request handler for every route. `d` (deps) comes from extension.js:
+//   status()            -> object for GET /status
+//   words(n)            -> JSON text of chunk n's word timings, or null
+//   speakText(text), speakTranscript(), stop(), tell(word)
+//   setSelection(text), selectionText() -> fresh selection text or ''
+//   live                -> createLive() instance
+//   liveConfig()        -> { enabled, animations, dim, flash }
+//   onLive(payload, prev) called after a post is accepted (status bar, flash)
+function createHandler(d) {
+  return function handle(req, res) {
+    const cors = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+    };
+    const url = req.url || '';
+    const route = url.split('?')[0];
+    if (req.method === 'OPTIONS') { res.writeHead(204, route === '/live' ? liveCors(req) : cors); res.end(); return; }
+
+    const body = [];
+    let size = 0;
+    req.on('data', c => { size += c.length; if (size <= MAX_BODY) body.push(c); });
+    req.on('end', () => {
+      const text = Buffer.concat(body).toString('utf8').trim();
+      if (route === '/live') { live(req, res, liveCors(req), url, text, size); return; }
+      if (route === '/status') {
+        res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(d.status()));
+        return;
+      }
+      if (route === '/words') {
+        // Word timings for one chunk of the reading in progress.
+        const n = parseInt((url.match(/[?&]chunk=(\d+)/) || [])[1], 10);
+        const out = n >= 0 ? d.words(n) : null;
+        if (out === null || out === undefined) { res.writeHead(404, cors); res.end(); return; }
+        res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
+        res.end(out);
+        return;
+      }
+      if (route === '/speak' && req.method === 'POST' && text) d.speakText(text);
+      else if (route === '/speak') d.speakTranscript();
+      else if (route === '/stop') d.stop();
+      else if (['/pause', '/resume', '/toggle', '/back', '/forward'].includes(route)) d.tell(route.slice(1));
+      else if (route === '/selection' && req.method === 'POST') {
+        d.setSelection(text);
+      } else if (route === '/speak-selection') {
+        const s = d.selectionText();
+        if (s) d.speakText(s);
+        else { res.writeHead(410, cors); res.end(); return; }
+      } else { res.writeHead(404, cors); res.end(); return; }
+      res.writeHead(204, cors);
+      res.end();
+    });
+  };
+
+  function live(req, res, cors, url, text, size) {
+    // A bad post changes nothing and never throws out of here: the mod and
+    // the sky must not be able to upset the rest of the server.
+    try {
+      if (req.method === 'POST') {
+        if (!livePostAllowed(req)) { res.writeHead(403, cors); res.end(); return; }
+        const r = d.live.post(text, size);
+        if (r.code === 204 && r.payload && d.onLive) {
+          try { d.onLive(r.payload, r.prev); } catch { /* notifications are extras */ }
+        }
+        res.writeHead(r.code, cors);
+        res.end();
+        return;
+      }
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        const m = url.match(/[?&]since=(-?\d+)/);
+        let config;
+        try { config = d.liveConfig(); } catch { config = null; }
+        const out = JSON.stringify(d.live.get(m ? parseInt(m[1], 10) : 0, config));
+        res.writeHead(200, { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(req.method === 'HEAD' ? undefined : out);
+        return;
+      }
+      res.writeHead(405, cors);
+      res.end();
+    } catch {
+      try { res.writeHead(500, cors); res.end(); } catch { /* already answered */ }
+    }
+  }
+}
+
+module.exports = { createLive, createHandler, MAX_BODY, RING_SIZE, STALE_MS, PHASES };

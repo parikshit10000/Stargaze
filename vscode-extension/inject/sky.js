@@ -1,0 +1,946 @@
+/* claude-read-aloud: the sky.
+ *
+ * A quiet night sky behind the Claude Code chat, in dark themes only. It
+ * says how full the chat is (more stars, then the Milky Way, then a warm and
+ * a red tint) and whose turn it is (a soft floor light), and it marks a few
+ * moments (a shooting star when a reply is done, a shower and an aurora when
+ * the whole task list is done). See docs/DESIGN.md, "Part 4: the sky".
+ *
+ * Rules it keeps:
+ * - Add, never replace. One layer of our own, `pointer-events: none` and
+ *   `mix-blend-mode: screen` (screen only lightens, so text stays readable).
+ *   It only READS the panel: positions, theme classes, the textbox's input
+ *   events (passive listeners).
+ * - Fail quiet and stock: any error removes the layer and stops everything.
+ * - Calm: stars never move or twinkle; only `transform` and `opacity` animate
+ *   (plus the stroke of a finished helper's constellation); nothing flashes.
+ *
+ * Meteor motion follows the idea of Magic UI's "Meteors" component
+ * (MIT, https://magicui.design): rotate(215deg) translateX(-500px).
+ */
+(function () {
+  'use strict';
+  if (window.__craSky) return;              // one sky per page, even if injected twice
+  window.__craSky = 1;
+
+  var SERVER = '__SERVER__';
+  var LAYER_ID = 'cra-sky';
+  var SEED = 0xC1A0DE;
+  var STAR_TOTAL = 320;
+  var STALE_MS = 10000;                     // an event older than this is history, not a moment
+  var MAX_HELPERS = 6;
+
+  // ------------------------------------------------------------- plumbing
+
+  var dead = false;
+  var timers = {};                          // timeout id -> scope name
+  var offs = [];                            // functions that remove our listeners
+  var watchers = [];                        // observers to disconnect
+
+  function run(fn) {
+    if (dead) return;
+    try { fn(); } catch (err) { die(err); }
+  }
+
+  function later(fn, ms, scope) {
+    var id = setTimeout(function () { delete timers[id]; run(fn); }, ms);
+    timers[id] = scope || 'core';
+    return id;
+  }
+
+  function cancel(id) {
+    if (id != null && timers[id]) { clearTimeout(id); delete timers[id]; }
+    return null;
+  }
+
+  function cancelScope(scope) {
+    for (var k in timers) {
+      if (timers[k] === scope) { clearTimeout(Number(k)); delete timers[k]; }
+    }
+  }
+
+  function listen(target, type, fn, opts) {
+    if (!target || !target.addEventListener) return;
+    var g = function (e) { run(function () { fn(e); }); };
+    target.addEventListener(type, g, opts);
+    offs.push(function () { target.removeEventListener(type, g, opts); });
+  }
+
+  // On any error: take the layer away, stop polling, leave the panel stock.
+  function die(err) {
+    if (dead) return;
+    dead = true;
+    for (var k in timers) clearTimeout(Number(k));
+    timers = {};
+    for (var i = 0; i < offs.length; i++) { try { offs[i](); } catch (e) {} }
+    offs = [];
+    for (var j = 0; j < watchers.length; j++) { try { watchers[j].disconnect(); } catch (e) {} }
+    watchers = [];
+    try { var el = document.getElementById(LAYER_ID); if (el) el.remove(); } catch (e) {}
+    root = null;
+    parts = {};
+    try { if (window.console && console.debug) console.debug('[claude-read-aloud] sky switched itself off:', err && err.message); } catch (e) {}
+  }
+
+  function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+  function num(v, dflt) { return typeof v === 'number' && isFinite(v) ? v : dflt; }
+  function toggle(el, cls, on) { if (el.classList.contains(cls) !== !!on) el.classList.toggle(cls, !!on); }
+  function setStyle(el, prop, value) { if (el.style[prop] !== value) el.style[prop] = value; }
+  function now() { return Date.now(); }
+
+  // mulberry32: a tiny seeded random number generator (public domain).
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      var t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  function hash(str) {
+    var h = 2166136261;
+    str = String(str);
+    for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return h >>> 0;
+  }
+
+  // ------------------------------------------------------------- the stars
+
+  // 320 stars, made once from a fixed seed: the same sky every time.
+  var STARS = (function () {
+    var r = mulberry32(SEED), out = [];
+    for (var i = 0; i < STAR_TOTAL; i++) {
+      var x = r(), y = r(), k = r(), b = 0.35 + r() * 0.55, c = r();
+      out.push({
+        x: x, y: y,
+        d: k < 0.70 ? 1 : k < 0.94 ? 1.5 : 2.2,
+        b: b,
+        c: c < 0.76 ? '#EEF2FF' : c < 0.91 ? '#C8D5FF' : '#FFE7C9'
+      });
+    }
+    return out;
+  })();
+
+  function starCount(pct) { return 14 + Math.round(pct * 2.6); }
+
+  // The Milky Way: a soft band rising to the right. Its dust stars are drawn in
+  // pixels along the same line the CSS band is rotated to.
+  var BAND = { cx: 0.5, cy: 0.36, deg: -24 };
+  var DUST = (function () {
+    var r = mulberry32(SEED + 1), out = [];
+    for (var i = 0; i < 170; i++) {
+      // Box-Muller: most dust near the middle of the band, a little outside it.
+      var u = Math.max(1e-6, r()), v = r();
+      var g = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+      out.push({ t: r() * 2 - 1, p: g, b: 0.18 + r() * 0.34, d: r() < 0.85 ? 0.8 : 1.2 });
+    }
+    return out;
+  })();
+
+  function dustCount(pct) { return pct < 65 ? 0 : Math.round(170 * clamp((pct - 65) / 35, 0, 1)); }
+
+  function starSvg(n, dust, w, h) {
+    var out = ['<svg xmlns="http://www.w3.org/2000/svg" width="', w, '" height="', h,
+      '" viewBox="0 0 ', w, ' ', h, '"><g id="s">'];
+    for (var i = 0; i < n && i < STAR_TOTAL; i++) {
+      var s = STARS[i];
+      out.push('<circle cx="', (s.x * w).toFixed(1), '" cy="', (s.y * h).toFixed(1), '" r="', s.d / 2,
+        '" fill="', s.c, '" fill-opacity="', s.b.toFixed(2), '"',
+        s.d > 2 ? ' stroke="' + s.c + '" stroke-opacity=".10" stroke-width="2.6"' : '', '/>');
+    }
+    out.push('</g><g id="d">');
+    var a = BAND.deg * Math.PI / 180, ca = Math.cos(a), sa = Math.sin(a);
+    var cx = BAND.cx * w, cy = BAND.cy * h, half = 0.95 * Math.max(w, h), sig = 0.065 * h;
+    for (var j = 0; j < dust; j++) {
+      var d = DUST[j], t = d.t * half, p = d.p * sig;
+      var x = cx + t * ca - p * sa, y = cy + t * sa + p * ca;
+      if (x < 0 || y < 0 || x > w || y > h) continue;
+      out.push('<circle cx="', x.toFixed(1), '" cy="', y.toFixed(1), '" r="', d.d / 2,
+        '" fill="#DCE3FF" fill-opacity="', d.b.toFixed(2), '"/>');
+    }
+    out.push('</g></svg>');
+    return 'url("data:image/svg+xml,' + encodeURIComponent(out.join('')) + '")';
+  }
+
+  // ------------------------------------------------------------- the look
+
+  var GLOWS = {
+    warm: '255,232,204',      // his turn: warm white
+    think: '183,164,245',     // #B7A4F5
+    work: '217,119,87',       // #D97757
+    wait: '224,162,58'        // #E0A23A
+  };
+
+  function glowCss(name, k) {
+    var c = GLOWS[name];
+    k = k || 1;
+    return '#cra-sky .cra-g-' + name + '{background:radial-gradient(closest-side,rgba(' + c + ',' + (0.34 * k).toFixed(2) +
+      '),rgba(' + c + ',' + (0.13 * k).toFixed(2) + ') 48%,rgba(' + c + ',' + (0.04 * k).toFixed(2) + ') 74%,rgba(' + c + ',0))}' +
+      '#cra-sky[data-glow="' + name + '"] .cra-g-' + name + '{opacity:1}';
+  }
+
+  var CSS_TEXT =
+    '#cra-sky{position:fixed;left:0;right:0;top:0;bottom:0;pointer-events:none;z-index:2147483000;' +
+      'mix-blend-mode:screen;contain:strict;overflow:hidden;transition:opacity .4s ease}' +
+    '#cra-sky *{pointer-events:none;box-sizing:border-box}' +
+    '#cra-sky .cra-l{position:absolute;left:0;top:0;right:0;bottom:0}' +
+    '#cra-sky .cra-mood{transition:opacity .4s ease}' +
+    // Stars over the text column are dimmed to 40% so none reads as a dot or
+    // an accent inside a word; the side gutters keep their full brightness.
+    '#cra-sky .cra-stars{background-repeat:no-repeat;background-size:100% 100%;' +
+      '-webkit-mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.4) 9%,rgba(0,0,0,.4) 91%,#000 95%,#000 100%);' +
+      'mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.4) 9%,rgba(0,0,0,.4) 91%,#000 95%,#000 100%)}' +
+    '#cra-sky .cra-stars.cra-in{animation:cra-in 1.2s ease-out 1 both}' +
+    '#cra-sky .cra-stars.cra-out{animation:cra-out 1.2s ease-in 1 both}' +
+    '@keyframes cra-in{from{opacity:0}to{opacity:1}}' +
+    '@keyframes cra-out{from{opacity:1}to{opacity:0}}' +
+    // The Milky Way: a soft, uneven band. Screen blending cannot darken, so
+    // there is no dust lane: the unevenness comes from a few soft clouds.
+    '#cra-sky .cra-milky{position:absolute;left:50%;top:' + (BAND.cy * 100) + '%;width:190%;height:42%;' +
+      'transform:translate(-50%,-50%) rotate(' + BAND.deg + 'deg);opacity:0;transition:opacity 1.2s ease;' +
+      'background:' +
+        'radial-gradient(ellipse 16% 34% at 36% 47%,rgba(236,222,255,.42),rgba(236,222,255,0) 70%),' +
+        'radial-gradient(ellipse 12% 26% at 58% 55%,rgba(214,230,255,.38),rgba(214,230,255,0) 70%),' +
+        'radial-gradient(ellipse 10% 22% at 47% 42%,rgba(255,240,226,.30),rgba(255,240,226,0) 70%),' +
+        'radial-gradient(ellipse 50% 46% at 50% 50%,rgba(196,206,255,.50),rgba(170,182,240,.18) 46%,rgba(170,182,240,0) 72%);' +
+      'filter:blur(6px)}' +
+    '#cra-sky .cra-warm{opacity:0;transition:opacity 1.2s ease;background:' +
+      'radial-gradient(ellipse 120% 62% at 50% 104%,rgba(232,150,64,.20),rgba(232,150,64,.07) 52%,rgba(232,150,64,0) 78%)}' +
+    '#cra-sky .cra-red{opacity:0;transition:opacity 1.2s ease;background:' +
+      'radial-gradient(ellipse 130% 58% at 50% 106%,rgba(229,72,77,.22),rgba(229,72,77,.06) 55%,rgba(229,72,77,0) 80%),' +
+      'radial-gradient(ellipse 140% 120% at 50% 40%,rgba(229,72,77,0) 62%,rgba(229,72,77,.07) 100%)}' +
+    '#cra-sky .cra-cool{opacity:0;transition:opacity .4s ease;background:' +
+      'linear-gradient(180deg,rgba(110,134,184,.24),rgba(110,134,184,.08) 60%,rgba(110,134,184,.13))}' +
+    '#cra-sky .cra-errwash{opacity:0;background:' +
+      'radial-gradient(ellipse 120% 90% at 50% 60%,rgba(229,72,77,.10),rgba(229,72,77,.03) 70%,rgba(229,72,77,0))}' +
+    '#cra-sky .cra-errwash.cra-on{animation:cra-errw .6s ease-in-out 1 both}' +
+    '#cra-sky .cra-flash.cra-err{animation:cra-dim .6s ease-in-out 1 both}' +
+    '@keyframes cra-errw{0%{opacity:0}30%{opacity:1}70%{opacity:1}100%{opacity:0}}' +
+    '@keyframes cra-dim{0%{opacity:1}30%{opacity:.6}70%{opacity:.6}100%{opacity:1}}' +
+    // Breathing while Claude thinks: 4 s, eased like a sine.
+    '#cra-sky.cra-breathe .cra-breath{animation:cra-breathe 4s ease-in-out infinite}' +
+    '@keyframes cra-breathe{0%,100%{opacity:.85}50%{opacity:1}}' +
+    // The floor light: a soft ellipse whose centre sits on the composer's top
+    // edge (his turn) or just above the status strip (Claude's turn).
+    '#cra-sky .cra-floor{position:absolute;left:4%;right:4%;bottom:-48px;height:96px;transform:translateY(0);' +
+      'transition:transform .4s cubic-bezier(.25,.8,.3,1)}' +
+    '#cra-sky .cra-g{position:absolute;left:0;top:0;right:0;bottom:0;opacity:0;transition:opacity .4s ease}' +
+    glowCss('warm') + glowCss('think') + glowCss('work') + glowCss('wait', 1.35) +
+    '#cra-sky[data-glow="wait"] .cra-g-wait{animation:cra-amber 3.6s ease-in-out infinite}' +
+    '@keyframes cra-amber{0%,100%{opacity:.5}50%{opacity:1}}' +
+    // Moments.
+    '#cra-sky .cra-met{position:absolute;width:2px;height:2px;border-radius:50%;background:#fff;opacity:0;' +
+      'box-shadow:0 0 0 1px rgba(255,255,255,.06),0 0 6px 1px rgba(255,255,255,.32);' +
+      'transform:rotate(215deg);animation:cra-met 1.2s linear 1 both}' +
+    '#cra-sky .cra-met::before{content:"";position:absolute;top:50%;left:1px;width:86px;height:1px;' +
+      'transform:translateY(-50%);background:linear-gradient(90deg,rgba(255,255,255,.7),rgba(255,255,255,0))}' +
+    '@keyframes cra-met{0%{transform:rotate(215deg) translateX(0);opacity:0}' +
+      '8%{opacity:1}70%{opacity:1}100%{transform:rotate(215deg) translateX(-500px);opacity:0}}' +
+    '#cra-sky .cra-met.cra-spark{width:1.5px;height:1.5px;box-shadow:0 0 4px 1px rgba(255,236,214,.22);' +
+      'animation-name:cra-spark;animation-duration:.8s}' +
+    '#cra-sky .cra-met.cra-spark::before{width:34px;background:linear-gradient(90deg,rgba(255,236,214,.5),rgba(255,236,214,0))}' +
+    '@keyframes cra-spark{0%{transform:rotate(215deg) translateX(0);opacity:0}' +
+      '15%{opacity:.6}65%{opacity:.6}100%{transform:rotate(215deg) translateX(-170px);opacity:0}}' +
+    '#cra-sky .cra-met.cra-shower::before{width:70px}' +
+    '#cra-sky .cra-met.cra-shoot{box-shadow:0 0 0 1px rgba(255,255,255,.08),0 0 8px 2px rgba(255,255,255,.34)}' +
+    '#cra-sky .cra-met.cra-shoot::before{width:120px}' +
+    '#cra-sky .cra-aurora{position:absolute;left:-40%;width:180%;top:-8%;height:40%;opacity:0;filter:blur(12px);' +
+      'background:' +
+        'radial-gradient(ellipse 26% 48% at 28% 42%,rgba(76,183,130,.55),rgba(76,183,130,0) 70%),' +
+        'radial-gradient(ellipse 24% 40% at 52% 36%,rgba(62,198,186,.45),rgba(62,198,186,0) 70%),' +
+        'radial-gradient(ellipse 22% 44% at 74% 46%,rgba(120,220,168,.38),rgba(120,220,168,0) 70%),' +
+        'linear-gradient(180deg,rgba(76,183,130,0) 20%,rgba(76,183,130,.10) 55%,rgba(76,183,130,0) 90%);' +
+      'animation:cra-aurora 4s ease-in-out 1 both}' +
+    '@keyframes cra-aurora{0%{opacity:0;transform:translateX(-10%) scaleY(.85)}' +
+      '35%{opacity:.75}70%{opacity:.6}100%{opacity:0;transform:translateX(10%) scaleY(1.05)}}' +
+    '#cra-sky .cra-streak{position:absolute;left:0;width:150px;height:1px;opacity:0;' +
+      'background:linear-gradient(90deg,rgba(255,224,206,0),rgba(255,224,206,.42),rgba(255,224,206,0));' +
+      'animation:cra-streak 2.8s ease-in-out 1 both}' +
+    '@keyframes cra-streak{0%{transform:rotate(-7deg) translateX(-160px);opacity:0}' +
+      '20%{opacity:1}80%{opacity:1}100%{transform:rotate(-7deg) translateX(var(--cra-w,600px));opacity:0}}' +
+    // Helper constellations.
+    '#cra-sky .cra-con{position:absolute;width:124px;height:76px;overflow:visible;opacity:.6;transition:opacity 1.2s ease}' +
+    '#cra-sky .cra-con circle{fill:#E4EBFF}' +
+    '#cra-sky .cra-con circle.cra-halo{fill:none;stroke:#E4EBFF;stroke-opacity:.08;stroke-width:2.2}' +
+    '#cra-sky .cra-con path{fill:none;stroke:#D2E0FF;stroke-opacity:.22;stroke-width:.75;stroke-linecap:round;' +
+      'stroke-linejoin:round;transition:stroke-dashoffset 1.8s ease-in-out}' +
+    '#cra-sky .cra-con.cra-run{animation:cra-pulse 5s ease-in-out infinite}' +
+    '@keyframes cra-pulse{0%,100%{opacity:.25}50%{opacity:.45}}' +
+    '#cra-sky .cra-con.cra-done{opacity:.5}' +
+    '#cra-sky .cra-con.cra-done circle{fill:#D8F5E6}' +
+    '#cra-sky .cra-con.cra-done circle.cra-halo{fill:none;stroke:#D8F5E6;stroke-opacity:.08}' +
+    '#cra-sky .cra-con.cra-done path{stroke:#CDEFDD;stroke-opacity:.22}' +
+    '#cra-sky .cra-con.cra-gone{opacity:0;animation:none}' +
+    // Text scrolled under it: the constellation steps aside (hidden) until the spot is clear.
+    '#cra-sky .cra-con.cra-hid{opacity:0;animation:none}' +
+    // Hold still: while he types or speaks everything pauses; while Claude
+    // waits on him only the amber floor light moves.
+    '#cra-sky.cra-touch *,#cra-sky.cra-touch *::before{animation-play-state:paused !important}' +
+    '#cra-sky.cra-wait .cra-breath,#cra-sky.cra-wait .cra-flash>:not(.cra-floor),' +
+      '#cra-sky.cra-wait .cra-flash>:not(.cra-floor) *,#cra-sky.cra-wait .cra-flash>:not(.cra-floor) *::before' +
+      '{animation-play-state:paused !important}' +
+    '#cra-sky.cra-still *,#cra-sky.cra-still *::before{animation:none !important;transition:none !important}' +
+    '@media (prefers-reduced-motion:reduce){#cra-sky *,#cra-sky *::before{animation:none !important;transition:none !important}}';
+
+  // ------------------------------------------------------------- page facts
+
+  function isDark() {
+    var b = document.body;
+    if (!b) return false;
+    var c = b.classList;
+    return c.contains('vscode-dark') && !c.contains('vscode-high-contrast') && !c.contains('vscode-high-contrast-light');
+  }
+
+  var motionQuery = null;
+  try { motionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null; } catch (e) {}
+
+  function reducedMotion() {
+    if (motionQuery && motionQuery.matches) return true;
+    return !!document.body && document.body.classList.contains('vscode-reduce-motion');
+  }
+
+  function visible(el) {
+    try { return !!el && el.getClientRects().length > 0; } catch (e) { return false; }
+  }
+
+  // The composer: the `form` that holds the message textbox. With more than
+  // one on screen, the lowest visible one is the chat's own.
+  function findComposer() {
+    var forms = document.querySelectorAll('form');
+    var best = null, bestTop = -Infinity;
+    for (var i = 0; i < forms.length; i++) {
+      var f = forms[i];
+      if (!f.querySelector('[role="textbox"]')) continue;
+      if (!visible(f)) continue;
+      var top = f.getBoundingClientRect().top;
+      if (top >= bestTop) { best = f; bestTop = top; }
+    }
+    return best;
+  }
+
+  function findStrip() {
+    var all = document.querySelectorAll('img[alt^="Claude status:"]');
+    for (var i = all.length - 1; i >= 0; i--) if (visible(all[i])) return all[i];
+    return null;
+  }
+
+  // Dictation: the panel marks its composer while recording. A flag or a
+  // `cra:listening` event from the buttons script counts too.
+  var heardListening = false;
+  function isListening() {
+    if (window.__craListening === true || heardListening) return true;
+    return !!document.querySelector('fieldset[data-recording="true"],button[aria-label="Stop recording"]');
+  }
+
+  // ------------------------------------------------------------- state
+
+  var root = null, parts = {};
+  var cfg = { enabled: true, animations: true, dim: 0 };
+  var live = null;                       // the last LivePayload (or null)
+  var lastId = 0, fails = 0;
+  var pollTimer = null, inflight = false;
+  var composer = null, resizeObs = null, bottomPx = 0;
+  var starN = -1, starDust = -1, starW = 0, starH = 0, fadeTimer = null, resizeTimer = null;
+  var touching = false, touchTimer = null;
+  var queue = [], pumpTimer = null;
+  var cons = {}, gone = {}, slots = [];
+  var flowOn = false, flowRng = null;
+
+  function animOK() { return cfg.animations !== false && !reducedMotion(); }
+
+  function div(cls, parent) {
+    var d = document.createElement('div');
+    d.className = cls;
+    if (parent) parent.appendChild(d);
+    return d;
+  }
+
+  function ensureLayer() {
+    if (root && root.isConnected) return;
+    if (root) hideLayer();
+    var old = document.getElementById(LAYER_ID);
+    if (old) old.remove();
+    root = div('');
+    root.id = LAYER_ID;
+    root.setAttribute('aria-hidden', 'true');
+    var style = document.createElement('style');
+    style.textContent = CSS_TEXT;
+    root.appendChild(style);
+    parts.mood = div('cra-l cra-mood', root);
+    parts.breath = div('cra-l cra-breath', parts.mood);
+    parts.flash = div('cra-l cra-flash', parts.breath);
+    parts.starBox = div('cra-l cra-starbox', parts.flash);
+    parts.milky = div('cra-milky', parts.flash);
+    parts.warm = div('cra-l cra-warm', parts.flash);
+    parts.red = div('cra-l cra-red', parts.flash);
+    parts.cool = div('cra-l cra-cool', parts.flash);
+    parts.cons = div('cra-l cra-cons', parts.flash);
+    parts.fx = div('cra-l cra-fx', parts.flash);
+    parts.errwash = div('cra-l cra-errwash', parts.flash);
+    parts.floor = div('cra-floor', parts.flash);
+    div('cra-g cra-g-warm', parts.floor);
+    div('cra-g cra-g-think', parts.floor);
+    div('cra-g cra-g-work', parts.floor);
+    div('cra-g cra-g-wait', parts.floor);
+    root.setAttribute('data-glow', 'warm');
+    root.setAttribute('data-floor', 'his');
+    document.body.appendChild(root);
+    starN = -1; starDust = -1; starW = 0; starH = 0;
+    layout();
+  }
+
+  // Take the layer away but keep watching (disabled, or a light theme).
+  function hideLayer() {
+    ['fx', 'flow', 'stars', 'cons', 'moments', 'touch'].forEach(cancelScope);
+    fadeTimer = resizeTimer = pumpTimer = touchTimer = null;
+    queue = [];
+    cons = {}; gone = {}; slots = [];
+    flowOn = false;
+    touching = false;
+    floorWhere = 'his';
+    if (resizeObs) { try { resizeObs.disconnect(); } catch (e) {} watchers = watchers.filter(function (w) { return w !== resizeObs; }); }
+    resizeObs = null; composer = null;
+    if (root) root.remove();
+    root = null;
+    parts = {};
+  }
+
+  // ------------------------------------------------------------- layout
+
+  function layerSize() {
+    var w = 0, h = 0;
+    if (root) { var r = root.getBoundingClientRect(); w = r.width; h = r.height; }
+    if (!w) w = window.innerWidth || 400;
+    if (!h) h = Math.max(100, (window.innerHeight || 600) - bottomPx);
+    return { w: Math.round(w), h: Math.round(h) };
+  }
+
+  function layout() {
+    if (!root) return;
+    var f = findComposer();
+    if (f !== composer) {
+      composer = f;
+      if (resizeObs) resizeObs.disconnect();
+      if (f && window.ResizeObserver) {
+        if (!resizeObs) {
+          resizeObs = new ResizeObserver(function () { run(layout); });
+          watchers.push(resizeObs);
+        }
+        resizeObs.observe(f);
+      }
+    }
+    var b = 0;
+    if (composer && composer.isConnected) {
+      var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      b = Math.max(0, Math.round(vh - composer.getBoundingClientRect().top));
+    }
+    bottomPx = b;
+    setStyle(root, 'bottom', b + 'px');
+    placeFloor();
+    var size = layerSize();
+    if (starN >= 0 && (Math.abs(size.w - starW) > 24 || Math.abs(size.h - starH) > 24) && !resizeTimer) {
+      resizeTimer = later(function () { resizeTimer = null; drawStars(starN, starDust, false); }, 250, 'stars');
+    }
+  }
+
+  // ------------------------------------------------------------- stars
+
+  function drawStars(n, dust, fade) {
+    var size = layerSize();
+    starW = size.w; starH = size.h;
+    var grow = n > starN && starN >= 0;
+    var shrink = n < starN;
+    var first = starN < 0;
+    starN = n; starDust = dust;
+    root.setAttribute('data-stars', String(n));
+    var box = parts.starBox;
+    // A fade still running finishes now, so at most two layers ever exist.
+    if (fadeTimer) { fadeTimer = cancel(fadeTimer); settleStars(); }
+    var bg = starSvg(n, dust, size.w, size.h);
+    var layers = box.querySelectorAll('.cra-stars');
+    var cur = layers[layers.length - 1];
+    var moving = fade && animOK();
+    if (!cur || !moving) {
+      if (!cur) cur = div('cra-l cra-stars', box);
+      cur.style.backgroundImage = bg;
+      if (first && moving) { cur.classList.add('cra-in'); fadeTimer = later(settleStars, 1300, 'stars'); }
+      return;
+    }
+    var next = div('cra-l cra-stars');
+    next.style.backgroundImage = bg;
+    if (grow || first) {
+      next.classList.add('cra-in');        // new stars fade in over the old ones
+      box.appendChild(next);
+    } else if (shrink) {
+      box.insertBefore(next, cur);         // the old picture fades away above
+      cur.classList.add('cra-out');
+    } else {
+      cur.style.backgroundImage = bg;
+      next = null;
+      return;
+    }
+    fadeTimer = later(settleStars, 1300, 'stars');
+  }
+
+  function settleStars() {
+    fadeTimer = null;
+    if (!parts.starBox) return;
+    var layers = parts.starBox.querySelectorAll('.cra-stars');
+    var keep = null;
+    for (var i = layers.length - 1; i >= 0; i--) {
+      if (!keep && !layers[i].classList.contains('cra-out')) { keep = layers[i]; continue; }
+      layers[i].remove();
+    }
+    if (keep) keep.classList.remove('cra-in');
+  }
+
+  function tints(pct) {
+    setStyle(parts.milky, 'opacity', pct >= 65 ? (0.28 * clamp((pct - 65) / 35, 0, 1)).toFixed(3) : '0');
+    setStyle(parts.warm, 'opacity', pct >= 80 ? (0.35 + 0.65 * clamp((pct - 80) / 15, 0, 1)).toFixed(3) : '0');
+    setStyle(parts.red, 'opacity', pct >= 95 ? (0.4 + 0.6 * clamp((pct - 95) / 5, 0, 1)).toFixed(3) : '0');
+  }
+
+  // ------------------------------------------------------------- floor light
+
+  var floorWhere = 'his';
+  var floorDy = 80;              // how far above the layer's bottom the floor light sits
+
+  function placeFloor() {
+    if (!root || !parts.floor) return;
+    var dy = 0;
+    if (floorWhere === 'claude') {
+      var vh = window.innerHeight || 0;
+      var layerBottom = vh - bottomPx;
+      var strip = findStrip();
+      dy = 80;
+      if (strip) {
+        var sr = strip.getBoundingClientRect();
+        if (sr.height > 0) dy = Math.round(layerBottom - (sr.top - 12));
+      }
+      dy = clamp(dy, 40, Math.max(40, layerSize().h * 0.8));
+    }
+    floorDy = floorWhere === 'claude' ? dy : 80;
+    setStyle(parts.floor, 'transform', 'translateY(' + (-dy) + 'px)');
+  }
+
+  function floor(phase) {
+    var glow = 'warm', where = 'his';
+    if (!touching) {
+      if (phase === 'thinking') { glow = 'think'; where = 'claude'; }
+      else if (phase === 'working') { glow = 'work'; where = 'claude'; }
+      else if (phase === 'waiting') { glow = 'wait'; }
+    }
+    if (root.getAttribute('data-glow') !== glow) root.setAttribute('data-glow', glow);
+    if (root.getAttribute('data-floor') !== where) root.setAttribute('data-floor', where);
+    floorWhere = where;
+    placeFloor();
+  }
+
+  // ------------------------------------------------------------- flow streaks
+
+  function flow(on) {
+    if (on === flowOn) return;
+    flowOn = on;
+    cancelScope('flow');
+    if (!on) {
+      var old = parts.fx ? parts.fx.querySelectorAll('.cra-streak') : [];
+      for (var i = 0; i < old.length; i++) old[i].remove();
+      return;
+    }
+    flowRng = mulberry32(SEED ^ 0xF10);
+    later(streak, 3000, 'flow');            // the first soon after work starts, then every 20-30 s
+  }
+
+  function streak() {
+    if (!flowOn || !root) return;
+    var size = layerSize(), r = flowRng;
+    var s = div('cra-streak', parts.fx);
+    // In the band 40-160 px above the strip (where the floor light is), not across the messages.
+    var base = size.h - floorDy;
+    s.style.top = Math.max(0, Math.round(base - 40 - r() * 120)) + 'px';
+    s.style.setProperty('--cra-w', (size.w + 40) + 'px');
+    later(function () { s.remove(); }, 3000, 'flow');
+    later(streak, 20000 + Math.round(r() * 10000), 'flow');
+  }
+
+  // ------------------------------------------------------------- moments
+
+  function moment(kind, id) {
+    if (!animOK() || touching) return;
+    if (live && live.phase === 'waiting') return;
+    if (['reply-done', 'task-done', 'tasks-done', 'error'].indexOf(kind) < 0) return;
+    if (queue.length >= 4) queue.shift();
+    queue.push({ kind: kind, id: id });
+    if (!pumpTimer) pump();
+  }
+
+  // One moment at a time, spaced out: nothing flashes faster than 3 times a second.
+  function pump() {
+    pumpTimer = null;
+    var m = queue.shift();
+    if (!m || !root) return;
+    var gap = play(m.kind, m.id);
+    pumpTimer = later(pump, gap, 'moments');
+  }
+
+  function meteor(cls, r, size, delay, dur) {
+    var m = div('cra-met ' + cls, parts.fx);
+    m.style.left = Math.round(size.w * (-0.05 + r() * 0.75)) + 'px';
+    m.style.top = Math.round(size.h * (-0.04 + r() * 0.32)) + 'px';
+    if (delay) m.style.animationDelay = delay + 'ms';
+    if (dur) m.style.animationDuration = dur + 'ms';
+    return m;
+  }
+
+  function play(kind, id) {
+    var size = layerSize();
+    var r = mulberry32(SEED ^ hash(kind + ':' + id));
+    var made = [];
+    if (kind === 'reply-done') {
+      made.push(meteor('cra-shoot', r, size, 0, 1200));
+      dropLater(made, 1500);
+      return 900;
+    }
+    if (kind === 'task-done') {
+      made.push(meteor('cra-spark', r, size, 0, 800));
+      dropLater(made, 1000);
+      return 450;
+    }
+    if (kind === 'tasks-done') {
+      for (var i = 0; i < 10; i++) {
+        made.push(meteor('cra-shower', r, size, Math.round(i * 290 + r() * 120), 1100 + Math.round(r() * 500)));
+      }
+      made.push(div('cra-aurora', parts.fx));
+      dropLater(made, 4900);
+      return 3200;
+    }
+    if (kind === 'error') {
+      var f = parts.flash, w = parts.errwash;
+      f.classList.remove('cra-err'); w.classList.remove('cra-on');
+      void f.offsetWidth;                  // restart the one-off animation
+      f.classList.add('cra-err'); w.classList.add('cra-on');
+      later(function () { f.classList.remove('cra-err'); w.classList.remove('cra-on'); }, 700, 'fx');
+      return 700;
+    }
+    return 0;
+  }
+
+  function dropLater(els, ms) {
+    later(function () { for (var i = 0; i < els.length; i++) els[i].remove(); }, ms, 'fx');
+  }
+
+  function dropMoments() {
+    queue = [];
+    cancelScope('moments');
+    cancelScope('fx');
+    pumpTimer = null;
+    if (parts.fx) {
+      var kids = parts.fx.querySelectorAll('.cra-met,.cra-aurora');
+      for (var i = 0; i < kids.length; i++) kids[i].remove();
+    }
+    if (parts.flash) parts.flash.classList.remove('cra-err');
+    if (parts.errwash) parts.errwash.classList.remove('cra-on');
+  }
+
+  // ------------------------------------------------------------- constellations
+
+  var SVGNS = 'http://www.w3.org/2000/svg';
+  // Candidate places (% of the layer). A constellation takes the first one
+  // where none of its stars would sit on text, the header or a control.
+  var SLOTS = [[6, 5], [40, 2], [72, 7], [22, 17], [56, 19], [84, 15],
+    [2, 30], [96, 32], [2, 48], [96, 50], [2, 66], [96, 68]];
+  var HEADER_PX = 44;
+
+  // Is there nothing to read at this point of the page? (Our own layer has
+  // pointer-events:none, so elementsFromPoint looks straight through it.)
+  function spotFree(x, y) {
+    if (y < HEADER_PX) return false;
+    if (typeof document.elementsFromPoint !== 'function') return true;
+    var els = document.elementsFromPoint(x, y) || [];
+    for (var i = 0; i < els.length && i < 8; i++) {
+      var el = els[i];
+      if (!el || el === document.body || el === document.documentElement) break;
+      if (root && root.contains(el)) continue;
+      if (/^(img|svg|button|input|textarea|select|code|pre|a|video|canvas)$/i.test(el.tagName || '')) return false;
+      var kids = el.childNodes || [];
+      for (var k = 0; k < kids.length; k++) if (kids[k].nodeType === 3 && /\S/.test(kids[k].nodeValue || '')) return false;
+    }
+    return true;
+  }
+
+  function slotXY(slot, size) {
+    return { x: SLOTS[slot][0] / 100 * size.w - Math.round(SLOTS[slot][0] * 1.24), y: SLOTS[slot][1] / 100 * size.h };
+  }
+
+  function slotFree(id, slot, size) {
+    var o = slotXY(slot, size), pts = shape(id).pts;
+    if (o.x < 0 || o.x + 124 > size.w + 1 || o.y + 76 > size.h) return false;
+    for (var i = 0; i < pts.length; i++) {
+      if (!spotFree(o.x + pts[i][0], o.y + pts[i][1])) return false;
+    }
+    return true;
+  }
+
+  function freeSlot(id, size, keep) {
+    for (var s = 0; s < SLOTS.length; s++) {
+      if (slots[s] && slots[s] !== id) continue;
+      if (s === keep) continue;
+      if (slotFree(id, s, size)) return s;
+    }
+    return -1;
+  }
+
+  function placeCon(c, slot) {
+    c.el.style.left = 'calc(' + SLOTS[slot][0] + '% - ' + Math.round(SLOTS[slot][0] * 1.24) + 'px)';
+    c.el.style.top = SLOTS[slot][1] + '%';
+  }
+
+  function shape(id) {
+    var r = mulberry32(SEED ^ hash('helper:' + id));
+    var k = 4 + Math.floor(r() * 3), pts = [];
+    var x = 8 + r() * 14, y = 14 + r() * 46;
+    for (var i = 0; i < k; i++) {
+      pts.push([Math.round(x * 10) / 10, Math.round(y * 10) / 10]);
+      x = Math.min(116, x + 17 + r() * 12);
+      y = clamp(y + (r() - 0.5) * 48, 7, 69);
+    }
+    var len = 0;
+    for (var j = 1; j < pts.length; j++) len += Math.hypot(pts[j][0] - pts[j - 1][0], pts[j][1] - pts[j - 1][1]);
+    return { pts: pts, len: Math.ceil(len) + 1 };
+  }
+
+  function makeCon(id, slot) {
+    var sh = shape(id);
+    var svg = document.createElementNS(SVGNS, 'svg');
+    svg.setAttribute('class', 'cra-con');
+    svg.setAttribute('viewBox', '0 0 124 76');
+    svg.setAttribute('data-helper', String(id));
+    svg.style.left = 'calc(' + SLOTS[slot][0] + '% - ' + Math.round(SLOTS[slot][0] * 1.24) + 'px)';
+    svg.style.top = SLOTS[slot][1] + '%';
+    var path = document.createElementNS(SVGNS, 'path');
+    path.setAttribute('d', 'M' + sh.pts.map(function (p) { return p[0] + ' ' + p[1]; }).join(' L'));
+    path.style.strokeDasharray = String(sh.len);
+    path.style.strokeDashoffset = String(sh.len);
+    svg.appendChild(path);
+    for (var i = 0; i < sh.pts.length; i++) {
+      var big = i === 0 || i === sh.pts.length - 1;
+      var halo = document.createElementNS(SVGNS, 'circle');
+      halo.setAttribute('class', 'cra-halo');
+      halo.setAttribute('cx', sh.pts[i][0]); halo.setAttribute('cy', sh.pts[i][1]); halo.setAttribute('r', big ? '3.4' : '2.8');
+      svg.appendChild(halo);
+      var c = document.createElementNS(SVGNS, 'circle');
+      c.setAttribute('cx', sh.pts[i][0]); c.setAttribute('cy', sh.pts[i][1]);
+      c.setAttribute('r', big ? '1.1' : '0.9');
+      svg.appendChild(c);
+    }
+    parts.cons.appendChild(svg);
+    return { el: svg, path: path, slot: slot, status: '', turn: null };
+  }
+
+  function fadeCon(id) {
+    var c = cons[id];
+    if (!c) return;
+    delete cons[id];
+    gone[id] = true;
+    slots[c.slot] = null;
+    c.el.classList.remove('cra-run');
+    c.el.classList.add('cra-gone');
+    later(function () { c.el.remove(); }, 1300, 'cons');
+  }
+
+  function syncCons(list, turn) {
+    var seen = {}, size = layerSize();
+    list = Array.isArray(list) ? list : [];
+    for (var i = 0; i < list.length; i++) {
+      var hp = list[i];
+      if (!hp || hp.id == null) continue;
+      var id = String(hp.id), st = hp.status;
+      seen[id] = true;
+      var c = cons[id];
+      if (st === 'failed' || st === 'stopped') { if (c) fadeCon(id); else gone[id] = true; continue; }
+      if (gone[id]) continue;
+      if (!c) {
+        if (st !== 'running' && st !== 'done') continue;
+        if (Object.keys(cons).length >= MAX_HELPERS) continue;   // at most 6
+        var slot = freeSlot(id, size, -1);
+        if (slot < 0) continue;              // no clear spot now: try again at the next poll
+        c = cons[id] = makeCon(id, slot);
+        slots[slot] = id;
+        c.turn = turn;
+      } else if (!slotFree(id, c.slot, size)) {
+        // Text scrolled under it: move to a clear spot, or step aside until there is one.
+        var to = freeSlot(id, size, c.slot);
+        if (to >= 0) { slots[c.slot] = null; slots[to] = id; c.slot = to; placeCon(c, to); toggle(c.el, 'cra-hid', false); }
+        else toggle(c.el, 'cra-hid', true);
+      } else {
+        toggle(c.el, 'cra-hid', false);
+      }
+      if (st === 'done' && c.status === 'done' && c.turn !== turn) { fadeCon(id); continue; }   // a new turn began
+      if (st !== c.status) {
+        if (st === 'done') c.turn = turn;
+        c.status = st;
+        toggle(c.el, 'cra-run', st === 'running');
+        toggle(c.el, 'cra-done', st === 'done');
+        if (st === 'done') {
+          var p = c.path;
+          // Draw the lines in on the next tick so the stroke transition runs.
+          later(function () { p.style.strokeDashoffset = '0'; }, 40, 'cons');
+        }
+      }
+    }
+    for (var k in cons) if (!seen[k]) fadeCon(k);
+  }
+
+  // ------------------------------------------------------------- the picture
+
+  function render() {
+    if (!root) return;
+    var s = live || {};
+    var phase = typeof s.phase === 'string' ? s.phase : 'idle';
+    var pct = clamp(num(s.contextPct, 10), 0, 100);
+    var moving = animOK();
+    setStyle(root, 'opacity', String(1 - clamp(num(cfg.dim, 0), 0, 80) / 100));
+    toggle(root, 'cra-still', !moving);
+    toggle(root, 'cra-touch', touching);
+    toggle(root, 'cra-wait', phase === 'waiting' && !touching);
+    toggle(root, 'cra-breathe', phase === 'thinking' && moving && !touching);
+    if (root.getAttribute('data-phase') !== phase) root.setAttribute('data-phase', phase);
+    var n = starCount(pct), dust = dustCount(pct);
+    if (n !== starN || dust !== starDust) drawStars(n, dust, true);
+    tints(pct);
+    var bad = s.mood === 'bad';
+    setStyle(parts.mood, 'opacity', bad ? '0.85' : '1');
+    setStyle(parts.cool, 'opacity', bad ? '1' : '0');
+    floor(phase);
+    syncCons(s.helpers, s.turnStartedAt == null ? null : s.turnStartedAt);
+    flow(phase === 'working' && moving && !touching);
+  }
+
+  // ------------------------------------------------------------- touch
+
+  function touch() {
+    if (!root) return;
+    touchTimer = cancel(touchTimer);
+    touchTimer = later(untouch, 1500, 'touch');
+    if (touching) return;
+    touching = true;
+    dropMoments();
+    render();
+  }
+
+  function untouch() {
+    touchTimer = null;
+    if (isListening()) { touchTimer = later(untouch, 500, 'touch'); return; }
+    touching = false;
+    render();
+  }
+
+  function onType(e) {
+    var t = e && e.target;
+    if (!t || !t.closest || !t.closest('[role="textbox"]')) return;
+    touch();
+  }
+
+  // ------------------------------------------------------------- polling
+
+  function wanted() { return isDark() && !document.hidden; }
+
+  function schedule(ms) {
+    if (dead || pollTimer || inflight || !wanted()) return;
+    if (ms == null) ms = (!cfg.enabled || fails >= 10) ? 5000 : 1000;
+    pollTimer = later(poll, ms, 'poll');
+  }
+
+  function poll() {
+    pollTimer = null;
+    if (!wanted()) return;
+    if (isListening()) touch();
+    if (root) layout();
+    inflight = true;
+    var p;
+    try {
+      p = fetch(SERVER + '/live?since=' + lastId, { mode: 'cors', cache: 'no-store' });
+    } catch (e) { p = Promise.reject(e); }
+    Promise.resolve(p).then(function (r) {
+      if (!r || r.ok === false) throw new Error('bad reply');
+      return r.json();
+    }).then(function (j) {
+      if (dead) return;
+      inflight = false;
+      fails = 0;
+      run(function () { onReply(j); });
+      schedule();
+    }, function () {
+      if (dead) return;
+      inflight = false;
+      fails++;                               // keep the last picture
+      schedule();
+    });
+  }
+
+  function onReply(j) {
+    if (!j || typeof j !== 'object') return;
+    var c = j.config || {};
+    cfg = { enabled: c.enabled !== false, animations: c.animations !== false, dim: num(c.dim, 0) };
+    var events = Array.isArray(j.events) ? j.events : [];
+    var top = num(j.lastId, 0);
+    if (top < lastId) lastId = 0;            // the server restarted: ids began again
+    if (!cfg.enabled || !isDark()) {
+      hideLayer();
+      if (top > lastId) lastId = top;
+      return;
+    }
+    ensureLayer();
+    live = j.state && typeof j.state === 'object' ? j.state : null;
+    layout();
+    render();
+    var at = num(j.now, now());
+    for (var i = 0; i < events.length; i++) {
+      var ev = events[i];
+      if (!ev || typeof ev.id !== 'number' || ev.id <= lastId) continue;
+      lastId = ev.id;
+      if (at - num(ev.at, 0) > STALE_MS) continue;
+      if (live && ev.session && live.session && ev.session !== live.session) continue;
+      moment(ev.kind, ev.id);
+    }
+    if (top > lastId) lastId = top;
+  }
+
+  // ------------------------------------------------------------- start
+
+  function themeChanged() {
+    if (isDark()) {
+      schedule(0);
+    } else {
+      pollTimer = cancel(pollTimer);
+      hideLayer();
+    }
+  }
+
+  function start() {
+    if (dead || !document.body) return;
+    listen(document, 'input', onType, { capture: true, passive: true });
+    listen(document, 'keydown', onType, { capture: true, passive: true });
+    listen(document, 'cra:listening', function (e) {
+      heardListening = !!(e && e.detail !== false && e.detail !== 0);
+      if (heardListening) touch();
+    });
+    listen(document, 'visibilitychange', function () { if (!document.hidden) schedule(0); });
+    listen(window, 'resize', function () { if (root) layout(); });
+    if (motionQuery && motionQuery.addEventListener) {
+      listen(motionQuery, 'change', function () { render(); });
+    }
+    if (window.MutationObserver) {
+      var mo = new MutationObserver(function () { run(themeChanged); });
+      mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+      watchers.push(mo);
+    }
+    themeChanged();
+  }
+
+  try {
+    if (document.body) start();
+    else listen(document, 'DOMContentLoaded', start);
+  } catch (err) { die(err); }
+})();

@@ -2,3 +2,14 @@ __pycache__/
 *.pyc
 node_modules/
 *.vsix
+
+# build output
+dist/
+
+# scratch and preview leftovers (the finished docs/preview/*.png and index.html are kept)
+docs/preview/*.tmp
+*.tmp
+*.log
+.scratch/
+tmp/
+vscode-extension/test/out/

@@ -1,6 +1,6 @@
 const { JSDOM } = require('jsdom');
 const fs = require('fs');
-const src = fs.readFileSync(__dirname + '/inject.js', 'utf8').replace('__SERVER__', 'http://127.0.0.1:48777');
+const src = fs.readFileSync(require('path').join(__dirname, '..', 'inject', 'buttons.js'), 'utf8').replace('__SERVER__', 'http://127.0.0.1:48777');
 const row = '<div class="assistantActions_a" data-answer-actions><button class="copyResponseButton_a" aria-label="Copy response"></button></div>';
 const html = `<body><div class="pane">
   <div data-testid="assistant-message" id="m1"><span data-reply-stamp>7:32 PM</span><p>Hello <b>brave</b> new world. This is <code>speak.py</code>, ok?</p><ul><li>First item</li><li>Second item</li></ul>${row}</div>
