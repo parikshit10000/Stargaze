@@ -47,9 +47,11 @@ State colours (pair each with a shape):
 | waiting / needs you | `#E0A23A` | crab stops, holds a "!" sign |
 | done | `#4CB782` | crab hops once, tiny crown, confetti |
 | error | `#E5484D` | crab with an "x" sign |
+| stopped (the person pressed Stop) | `#8A8F98` grey | crab with a pause sign "‖", "Stopped · as you asked"; never red |
 | mood bad | `#6E86B8` | crab droops (lower eyes, claws down) |
 
 Motion rules: animate only while something is pending; still when finished.
+One thing moves at a time.
 Breathing 3–4 s on a sine curve. State changes 300–400 ms. The "done"
 settle overshoots about 10% (spring bounce ≤ 0.25). Animate `transform`
 and `opacity` only. Stars do not twinkle.
@@ -75,9 +77,9 @@ Files:
 - `tools/preview.mjs` — renders every state to `docs/preview/index.html`
   and PNGs (Chromium), for humans to judge.
 
-Mod API reference (read before coding):
-`C:/Users/ASUS/AppData/Local/Temp/claude/bundled-skills/2.1.345/2c0818acddfa502a0816a4a3031ed4fa/plugin-authoring/`
-(`reference.md`, `look.md`, `types/claude-code.d.ts`, `examples/`).
+Mod API reference (read before coding): the plugin-authoring skill that
+ships with Claude Code (`reference.md`, `look.md`, `types/claude-code.d.ts`,
+`examples/`).
 Known traps:
 - Atom refs need **literal** `plugin` and `key` strings
   (`atom({ plugin: 'live-feedback', key: 'phase' } as const, init)`).
@@ -100,12 +102,13 @@ Known traps:
 |---|---|
 | `session.start` | reset; read `$.session.usage()` for context %; register command `helpers`; post once (a new session replaces the old picture) |
 | `session.end` | post `{phase: idle, helpers: [], tasks: null}` at once (awaited, inside the hook's budget); on reason `clear` also reset the atoms |
-| `prompt.submit` | `turnStartedAt = now`, phase `thinking`, `stepsSeen=['think']`, files changed = 0, clear a finished task list, mood from `e.text` (see Mood) only when the person typed it (not `isMeta`, not a notification/peer/plugin origin) |
-| `session.state` | `busy` → `thinking`/`working` (keep the finer one); `waiting` → phase `waiting`, `waitingFor` from `e.waitingFor` (`permission prompt` → permission, `input needed`/`dialog open` → question, else other), event `needs-you`; `idle` → see `turn.complete` |
-| `tool.call` | phase `working`; step from tool (`Read/Grep/Glob/LS/WebFetch/WebSearch` → read, `Edit/Write/MultiEdit/NotebookEdit` → edit and add `e.file_path` to the changed set, `Bash/PowerShell` → run, `TodoWrite` → update tasks from `e.todos`, `Task*`/`TaskCreate`/`TaskUpdate` → update tasks when the shape allows; a helper's own `TodoWrite` (`e.agentId` set) is ignored); `await next(e)` and if the result `isError` → errorText for 6 s (not a phase change unless the turn ends) |
+| `session.attach` | a screen joined (say the VS Code panel): look for a screen again and post the current picture once |
+| `prompt.submit` | `turnStartedAt = now`, phase `thinking`, `stepsSeen=['think']`, files changed = 0, clear a finished task list, clear `stopped`, `nowText`, `waitingText` and the receipt (`lastTurnMs`, changed files), mood from `e.text` (see Mood) only when the person typed it (not `isMeta`, not a notification/peer/plugin origin) |
+| `session.state` | `busy` → `thinking`/`working` (keep the finer one), clear `waitingText`; `waiting` → phase `waiting`, `waitingFor` from `e.waitingFor` (`permission prompt` → permission, `input needed`/`dialog open` → question, else other), `waitingText` from the tool call in flight (see Plain words), event `needs-you`; `idle` → see `turn.complete` |
+| `tool.call` | phase `working`; for the main agent, `nowText` (see Plain words) and the call is kept as "in flight" until `next(e)` settles; step from tool (`Read/Grep/Glob/LS/WebFetch/WebSearch` → read, `Edit/Write/MultiEdit/NotebookEdit` → edit and add `e.file_path` to the changed set, `Bash/PowerShell` → run, `TodoWrite` → update tasks from `e.todos`, `Task*`/`TaskCreate`/`TaskUpdate` → update tasks when the shape allows; a helper's own `TodoWrite` (`e.agentId` set) is ignored); `await next(e)` and if the result `isError` → errorText for 6 s (not a phase change unless the turn ends) |
 | `agent.spawn` | `r = await next(e)`; add a Helper (`id = r.agentId ?? e.tool_use_id`, model `r.model`, role from type/description); open the Helpers pane the first time in a turn; event `helper-start` |
-| `agent.report` | helper status (`completed` → done, `failed`, `stopped`); event `helper-done` |
-| `turn.complete` | main agent (no `e.agentId`): `reason` `answer` → phase `done` + `lastTurnMs`, event `reply-done` (or `tasks-done` when all tasks are complete and there were ≥ 2); `aborted`/`refusal`/`error` → phase `error` + event `error`. With `e.agentId`: set the helper's model; add usage tokens only for a helper `$.agent.list()` never gave a `tokenCount` (one measure, not two) |
+| `agent.report` | helper status (`completed` → done, `failed`, `stopped`); event `helper-done`. The main signal: it also settles a helper the mod closed for want of news |
+| `turn.complete` | main agent (no `e.agentId`): first close helpers that never report (below). `reason` `answer` → phase `done` + `lastTurnMs`, event `reply-done` (or `tasks-done` when all tasks are complete and there were ≥ 2), and one redraw 1.7 s later (the Done picture goes still). `aborted` (the person pressed Stop) → phase `idle`, `stopped: true`, no `lastTurnMs`, no changed files, no errorText and **no event** (no red wash, no status-bar cue); `stopped` clears on the next prompt or after 20 s. `refusal`/`error` → phase `error` + event `error`. With `e.agentId`: set the helper's model; add usage tokens only for a helper `$.agent.list()` never gave a `tokenCount` (one measure, not two) |
 | `session.measure` | `contextPct` from `e.context.percent` (or tokens/window × 100) |
 | every 2 s while any helper runs | refresh helpers from `$.agent.list()` (tokens, cost, activity, status); stop the timer when none run |
 
@@ -114,10 +117,61 @@ Task item completion → event `task-done`. Done fades to idle after 20 s
 quiet idle strip, one line, crab asleep). Never invent a percentage: with
 no task list the bar shows the step trail Think → Read → Edit → Run → Reply.
 
-Mood (no model call): `bad` when the prompt matches words like
-`no|wrong|still (broken|failing|not)|doesn't work|didn't work|not working|again|ugh|why (is|does|did)|broken|undo|revert`
-(case-insensitive, whole words); `good` for `thanks|thank you|great|perfect|works|nice|awesome|love it`;
-otherwise keep the last mood, decaying to neutral after 2 turns.
+**A helper with no report is closed, not "running" forever.** A running
+helper that `$.agent.list()` stops naming is marked `stopped` after 5
+misses in a row (10 s), with event `helper-done`. When Claude's own turn
+ends, a running helper with no `agentId`, or one the list has never named
+(asked once more right then), is marked `stopped` too. A late
+`agent.report` still wins.
+
+**Posts only when someone can see them.** Before each post the mod checks
+that the session has a screen: a render hook has run, or
+`$.session.surfaces()` is not empty (read at most every 5 s). A `claude -p`
+run, the SDK or a workflow has no screen, so it posts nothing, not even the
+`session.end` post. `session.attach` looks again and posts once. If
+`surfaces()` is missing or throws, the mod posts as before (fail open).
+
+### Plain words (StripModel `nowText`, `waitingText`)
+
+`nowText` (thinking/working, at most 60 characters) says what Claude is
+doing, from the main agent's tool call: Read → "Reading extension.js";
+Edit/MultiEdit/NotebookEdit → "Editing …"; Write → "Writing …";
+Bash/PowerShell → the call's own `description` (first line), else
+"Running a command" (**never the raw command**); Grep/Glob/LS →
+"Searching the code"; WebSearch → `Looking up "<query>" online`; WebFetch →
+"Reading a web page"; Agent/Task → "Sending out a helper";
+`mcp__<server>__…` → "Using <server>"; to-do tools keep the last phrase.
+A new phrase replaces one only when that one is at least 1.5 s old, so the
+words do not flicker. Cleared on a new prompt and when the turn ends.
+
+`waitingText` (waiting, at most 80 characters) says what a wait asks, from
+the tool call in flight when it began: "OK to edit extension.js?",
+"OK to write notes.md?", "OK to run: Run the tests?" (else "OK to run a
+command?"), "OK to open a web page?", `OK to look up "<q>" online?`,
+"OK to start on the plan?" (ExitPlanMode), "OK to use <name>?", and for
+AskUserQuestion "Claude asks: <header, or the question's first 50
+characters>". With no call in flight it is absent and the strip says
+"Needs you · approve a step" as before. It goes to the companion as
+`LivePayload.waitingText` (the status-bar tooltip). Cleared when the wait
+ends.
+
+### Done and the receipt (StripModel `changedFiles`, `stopped`)
+
+`changedFiles`: the names (no folders) of files changed this turn, in
+order, at most 8, for Done and for the idle strip after a Done. The idle
+strip shows a quiet receipt when `phase === 'idle' && !stopped && typeof
+lastTurnMs === 'number'`. `lastTurnMs` and the changed files live through
+the Done → idle fade and are cleared by the next prompt or a Stop.
+
+Mood (no model call): `bad` only for real frustration, as phrases
+(case-insensitive): `still (broken|failing|not working|wrong)`,
+`(doesn't|didn't|does not|did not) work`, `not working`,
+`(that's|it's|this is) wrong`, `(broken|failing) again`, `ugh`,
+`why (is|does|did) (it|this|that) still`, and a leading "No," or "No!".
+A bare "again", "undo", "revert", "no" or "why is" is an ordinary request.
+`good` for `thanks|thank you|great|perfect|works|nice|awesome|love it`;
+when both match, `good` wins. Otherwise keep the last mood, decaying to
+neutral after 2 turns.
 
 Role from helper type/description: `Explore`/search/find → explorer;
 review/audit/verify/check → reviewer; test/qa → tester;
@@ -129,7 +183,9 @@ build/implement/fix/write/code → developer; else general.
 - `AbovePrompt` (the band): one `Svg` strip from `stripSvg(model, {width})`,
   then on non-terminal surfaces a `Button key="helpers" label="Helpers"`
   row when any helper exists this session. On the terminal draw a compact
-  `Text`/`Progress` version (no Svg there). Hide entirely
+  `Text`/`Progress` version (no Svg there): line 1 adds `nowText`
+  ("Working · 0:05 · Reading speak.py") or `waitingText` ("Needs you · OK to
+  edit extension.js?"); after a Stop it reads "‖ Stopped · as you asked". Hide entirely
   (`return next(e)`) when idle and nothing happened yet this session.
 - `Pane` id `helpers`, title `Helpers`: `helpersHeaderSvg(list)` then one
   `helperCardSvg(helper)` per helper (newest first, at most 8), on the
@@ -176,29 +232,55 @@ export const STATE_COLOURS: Record<Phase | 'bad', string>
   changed`, `Something went wrong · <errorText>`), right side chip
   `2 helpers` (only when > 0). Line 2 under the bar: `Task 4 of 7 ·
   Writing tests` or the step trail. Truncate long text with `…` by
-  character budget (no text measurement available).
+  character budget (no text measurement available), at a whole word.
+  New words this round (all optional: with no field, the old words stay):
+  - thinking/working with no task list: line 2 is `nowText`
+    ("Reading speak.py"), or "Reading your message" while thinking with no
+    words yet. Working with no words keeps the step trail.
+  - waiting with `waitingText`: line 1 `Needs you · OK to edit
+    extension.js?`; line 2 says where to answer, `Choose Yes or No in the
+    chat` (permission) or `Pick an answer in the chat` (question), left of
+    the timer.
+  - done with no task list and a `changedFiles` list: line 2
+    `Changed extension.js, speak.py +3` (as many names as fit), or
+    `No files changed`.
+  - idle receipt (one line): `Ready · your turn · last: 2:14 · 3 files
+    changed`; on a narrow strip the file part goes first, then the tail.
+  - stopped (one line, grey): `Stopped · as you asked · nothing is lost`;
+    the tail goes on a narrow strip. Alt: "Claude status: Stopped, as you
+    asked. Nothing is lost. Say what to do next."
+  The alt always carries the full words (all changed file names too).
 - Glass card: rounded rect, dark translucent fill
   (`rgba(20,22,30,.72)`), 1 px border in the state colour at 60%, an outer
   glow (`filter: drop-shadow`) that breathes only while thinking/waiting.
 - Heights: strip ≈ 82 px (idle 50 px; more air between line 1, the bar and line 2 for reading); helper card ≈ 88 px; header ≈ 30 px.
 - Every loop (crab legs, sway, shimmer, thought dots, breathing glow) takes
   `animation-delay: -(elapsed % period)s`, so a redraw continues the cycle.
-  The Done hop and confetti play only within 1.6 s of the turn's end.
+  The Done hop and confetti play only within 1.6 s of the turn's end; the
+  mod redraws once at 1.7 s, and that picture is still.
   Reduced motion stops everything except the timer's digit columns.
+- **Still pictures cost nothing.** The panel repaints any SVG whose text
+  contains `animation:` at 30 frames a second, even when nothing moves. So
+  art emits only the animation rules a picture uses: a still picture
+  (idle, done after the hop, error, stopped) has no `animation:` at all.
+  Text that reads like a CSS declaration ("animation: x" in an error
+  message) gets an invisible word joiner (U+2060), so words alone never
+  make a still picture count as moving. The panel's test, for reference:
+  `/<animate|<set[\s/>]|animation(?:-[a-z-]{1,24})?\s*:(?!\s*none\b)/i`.
 - Escape every text you place (`& < > " '`).
 
 ## Part 2: the companion server (`vscode-extension/extension.js`)
 
-Existing routes stay unchanged (`/status`, `/words`, `/pause`, `/resume`,
-`/toggle`, `/back`, `/forward`, `/speak`, `/stop`, `/selection`). Add:
+The existing routes keep their jobs (`/status`, `/words`, `/pause`,
+`/resume`, `/toggle`, `/back`, `/forward`, `/speak`, `/stop`,
+`/selection`), behind the access rules below. Add:
 
 ```
 POST /live      body: LivePayload (model.ts), ≤ 60 KB, JSON
   → 204. Bad JSON or v !== 1 → 400, state unchanged.
   Keeps `state` = the payload of the session that posted last
   (v1 limitation: several windows share the port; last writer wins).
-  Must be Content-Type application/json, and not from a web page (Origin
-  http(s)/file/null → 403). CORS is answered only for vscode-webview:// origins.
+  Must be Content-Type application/json.
   If payload.event: push {id, kind: event, at: Date.now(), session} into a
   ring buffer of 50; id rises from 1 for the extension's lifetime.
   Duplicate guard: ignore a post whose (session, seq) is ≤ the last seen.
@@ -208,6 +290,32 @@ GET /live?since=N
           lastId, config: { enabled, animations, dim, flash }, now }
   `state` is null when no post came in the last 30 min.
 ```
+
+**Every route refuses web pages** (403), OPTIONS too: an `Origin` of
+http(s), file or null; a `Sec-Fetch-Mode` other than `cors`; or a `Host`
+that is not `127.0.0.1`, `localhost` or `[::1]` on the server's own port
+(this stops DNS rebinding). CORS (`Access-Control-Allow-Origin`, reflected,
+with `Vary: Origin`) is answered only for `vscode-webview://` origins; there
+is no `*` any more. A body over 60 KB gets 413 on every route (the rest is
+read and dropped up to 1 MB, then the connection is cut). Callers: the
+panel's `buttons.js` and `sky.js`, the mod, and local programs that send no
+Origin (curl). So the inject scripts must call the server only with
+`fetch()` in mode `cors` (the default): `navigator.sendBeacon`, an
+`<img>`/`<audio>` src or mode `no-cors` are refused.
+
+**Finding the voice.** `speak.py` comes from the `claudeReadAloud.script`
+setting, else `find-plugin.js` reads `<CLAUDE_CONFIG_DIR or ~/.claude>/plugins`:
+a `claude-read-aloud` marketplace with a local-folder (`directory`) source
+first, then `installed_plugins.json` (`read-aloud@claude-read-aloud`, highest
+version as numbers, then the latest update), then a short walk of
+`plugins/` (not `marketplaces/`). Each candidate needs `scripts/speak.py`
+and a `.claude-plugin/plugin.json` named `read-aloud`. Nothing found: "Install
+the voice: claude plugin install read-aloud@claude-read-aloud". It never
+writes there.
+
+**Several windows, one port.** The first window holds `127.0.0.1:48777`. A
+window that lost the port (or never got it) tries again every 10 s, so
+when the holder closes another window takes over.
 
 Settings (package.json `contributes.configuration`, all with plain
 descriptions): `claudeReadAloud.sky.enabled` (bool, default true),
@@ -219,8 +327,10 @@ descriptions): `claudeReadAloud.sky.enabled` (bool, default true),
 Extras driven by `/live` posts:
 - Cues are kept per session (several Claude tabs/windows post to one server).
 - Status bar item: `$(bell) Needs you` with the warning background while
-  any fresh session's phase is `waiting`; `$(check) Done · 2:14` for 10 s after `done`;
-  hidden otherwise. Click focuses the Claude Code panel (find the right
+  any fresh session's phase is `waiting` (its tooltip shows the post's
+  `waitingText`, "OK to edit extension.js?", when there is one);
+  `$(check) Done · 2:14` for 10 s after `done`; hidden otherwise (a Stop
+  posts `idle` with no event, so it hides). Click focuses the Claude Code panel (find the right
   command id in Claude Code's own `package.json`).
 - Taskbar flash (Windows only): when phase becomes `waiting` and
   `vscode.window.state.focused` is false, flash this window's taskbar
@@ -238,9 +348,18 @@ Extras driven by `/live` posts:
   `vscode-extension/inject/sky.js` (new). The patcher builds
   `INJECTION = MARKER + buttons.js + "\n;" + sky.js`, each wrapped in its
   own IIFE with its own try/catch so one cannot break the other.
-- Marker becomes `/* claude-read-aloud composer v6 */` in the patcher and
-  `claude-read-aloud composer v6` in `extension.js`; `ensurePatched()`
-  then re-applies it once.
+- Marker is `/* claude-read-aloud composer v6 <hash> */`, where `<hash>`
+  is the first 12 hex characters of sha256(`buttons.js` + `sky.js`, raw
+  bytes). `extension.js` computes the same hash from its own `inject/`
+  folder and looks for `claude-read-aloud composer v6 <hash>`, so a change
+  to either script re-applies the patch once (`ensurePatched()`), and an
+  unchanged one never rewrites the panel. A file with another hash (or the
+  old unhashed v6) is restored from `.cra-orig` and patched once: never two
+  injections. If the inject files cannot be read, any v6 counts (quietly);
+  `--status` then says "version not checked". The first-run offer counts
+  any version, so someone who has the buttons is not asked again. The
+  message after a re-apply: "Read-aloud panel extras updated. Reload to see
+  them."
 - Everything else stays: `.cra-orig` backups, `--revert`, `--status`,
   the CSP widening for `connect-src http://127.0.0.1:48777`, the
   FOREIGN-patch refusal.
@@ -250,7 +369,8 @@ Extras driven by `/live` posts:
 ## Part 4: the sky (`vscode-extension/inject/sky.js`)
 
 Runs inside the Claude Code webview. Dark themes only
-(`body.vscode-dark`); light and high-contrast themes → do nothing.
+(`body.vscode-dark`); light and high-contrast themes → do nothing. No sky
+on the Sessions list: only in a conversation.
 
 Layer: one `div#cra-sky` (`position: fixed; left:0; right:0; top:0;
 bottom: <height from the composer form's top to the bottom>`,
@@ -262,7 +382,8 @@ bottom from `form` (the composer: `form` that contains
 sky covers the whole panel.
 
 Data: poll `GET /live?since=lastId` every 1 s while `!document.hidden`
-(back off to 5 s after 10 failures; on failure keep the last picture).
+(each fetch gives up after 4 s; back off to 5 s after 10 failures; on
+failure keep the last picture).
 Read `config` from the same reply. `enabled:false` → remove the layer.
 
 Stars by context (`contextPct`, 0–100; null → 10):
@@ -275,17 +396,19 @@ Stars by context (`contextPct`, 0–100; null → 10):
   100%). ≥ 80%: warm tint (amber radial wash, low opacity). ≥ 95%: red tint.
 - `dim` setting scales the whole layer's opacity down.
 
-Body language, driven by `state.phase`, `state.mood` and events:
+Body language, driven by `state.phase`, `state.mood` and events.
+**One thing moves per moment**: a sky moment waits 1.6 s, so the strip's
+own Done hop plays alone first.
 | Cue | When | Look |
 |---|---|---|
-| floor light — his turn | phase idle/done/waiting, or typing | soft warm glow along the composer's top edge |
+| floor light — his turn | phase idle/done/waiting, or typing | soft warm glow along the composer's top edge (kept soft) |
 | floor light — Claude's turn | thinking/working | the glow moves up to the strip (`img[alt^="Claude status:"]`, else 80 px above the composer) |
-| breathing | thinking | sky brightness swells 0.85 ↔ 1 on a 4 s sine |
+| thinking | thinking | no breathing: the strip's thought dots are the one cue |
 | flow | working | a thin light streak every 20–30 s (deterministic schedule), in the band 40–160 px above the strip |
-| needs you | waiting | amber breathing glow at the floor (3.6 s), everything else paused |
-| shooting star | event `reply-done` | one meteor (Magic UI meteor recipe, MIT: `rotate(215deg) translateX(-500px)`, 1.2 s) |
+| needs you | waiting | a steady amber floor light (no breathing), everything else paused |
+| shooting star | event `reply-done` | one meteor (Magic UI meteor recipe, MIT: `rotate(215deg) translateX(-500px)`, 1.2 s), only when the strip is not on screen (the strip's hop already said it) |
 | small spark | event `task-done` | one short faint meteor |
-| shower + aurora | event `tasks-done` | 10 meteors staggered over 3 s + a green-teal aurora wave across the top, 4 s, then gone |
+| aurora | event `tasks-done` | a green-teal aurora wave across the top plus 3 meteors, 4 s, then gone |
 | error | event `error` | sky dims to 60% for 600 ms with a single faint red wash |
 | mood bad | `mood: 'bad'` | cooler (blue wash) and 15% dimmer until mood changes |
 | helper constellations | `state.helpers` | one small constellation per helper (4–6 stars seeded by helper id), placed only where none of its stars lands on text, the header or a control (`elementsFromPoint`; hidden while text scrolls under it); running → slow pulse; done → its lines draw in (stroke-dashoffset) and it stays bright for the turn; failed/stopped → fades out. At most 6. |
@@ -297,6 +420,9 @@ every running animation (`animation-play-state: paused`), drop pending
 moments, and show only the "his turn" floor light. Resume 1.5 s after the
 last keystroke.
 
+Meteors avoid text: a meteor is placed only where its path crosses no
+text (checked as the constellations are).
+
 Reduced motion (`prefers-reduced-motion: reduce`) or `animations:false`:
 no meteors, no breathing, no streaks; state colours/tints and stars only.
 
@@ -307,17 +433,23 @@ listeners). Animate only `transform` and `opacity`.
 
 ## Testing
 
+- First `npm install` (it fetches jsdom, a dev dependency), then `npm test`.
 - `claude plugin validate mods/live-feedback` and
   `claude plugin test mods/live-feedback` pass.
 - `node mods/live-feedback/tools/preview.mjs` writes
-  `docs/preview/index.html` and PNGs of every state at 320 / 480 / 800 px
-  (Chromium: `C:\Users\ASUS\AppData\Local\ms-playwright\chromium-1252\chrome-win64\chrome.exe --headless --screenshot`).
-  Look at the PNGs.
-- jsdom tests (jsdom is not vendored: run with
-  `NODE_PATH=<folder with node_modules/jsdom>`; in this machine's dev
-  session that is `C:\Users\ASUS\AppData\Local\Temp\claude\s\495047761173\scratchpad\jt\node_modules`):
-  `node vscode-extension/test/buttons.test.js` (the 42 read-aloud checks,
-  must stay green) and `node vscode-extension/test/sky.test.js`.
+  `docs/preview/index.html` and one PNG per state, `strip-<state>.png`,
+  with 320 / 480 / 800 px stacked. The `-plain` states show the look when
+  the mod sends no `nowText`, `waitingText` or `changedFiles`.
+- `npm run test:live` (`vscode-extension/test/live-smoke.mjs`) writes its
+  pictures to `vscode-extension/test/out/` (git ignores it);
+  `--update-docs` writes the committed `docs/preview/live-*.png` instead;
+  `--no-png` checks the server only.
+  Chromium only (never Chrome or Edge), found by `tools/find-chromium.mjs`:
+  `CHROME_PATH`, else Playwright's own Chromium
+  (`npx playwright install chromium`). Look at the PNGs.
+- jsdom tests: `node vscode-extension/test/buttons.test.js` (the 42
+  read-aloud checks, must stay green) and
+  `node vscode-extension/test/sky.test.js`.
 - `python vscode-extension/test/test_patcher.py`: builds INJECTION from
   the inject files, checks marker v6, applies to a temp copy of a fake
   extension, reverts.

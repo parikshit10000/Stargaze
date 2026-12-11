@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """python vscode-extension/test/test_patcher.py
 
-Builds INJECTION from the inject files, checks the v6 marker and the wrapping,
-applies the patch to a fake Claude Code extension in a temp folder, re-applies,
-upgrades from v5, reverts, and refuses a FOREIGN patch or a missing inject
-file. Everything happens in a temp copy: the real extension is never touched.
+Builds INJECTION from the inject files, checks the v6 marker (with the inject
+files' hash) and the wrapping, applies the patch to a fake Claude Code
+extension in a temp folder, re-applies, upgrades from v5, from a v6 without a
+hash and from a v6 with another hash, reverts, and refuses a FOREIGN patch or
+a missing inject file. Builds the .vsix too. Everything happens in a temp
+copy: the real extension is never touched.
 If inject/sky.js does not exist yet, the temp copy gets a placeholder.
 """
 import importlib.util
+import hashlib
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +21,7 @@ import tempfile
 import zipfile
 
 HERE = pathlib.Path(__file__).resolve().parent.parent      # vscode-extension/
+ROOT = HERE.parent
 PATCHER = HERE / "patch-composer-button.py"
 NODE = shutil.which("node")
 
@@ -85,15 +90,32 @@ def main() -> int:
             print("(inject/sky.js not written yet: using a placeholder in the temp copy)")
 
         m = load(copy / "patch-composer-button.py")
-        ok(m.MARKER == "/* claude-read-aloud composer v6 */", "patcher marker is v6")
+        h = m.inject_hash(copy / "inject")
+        mark = m.marker(h)
+        ok(re.fullmatch(r"/\* claude-read-aloud composer v6 [0-9a-f]{12} \*/", mark) is not None,
+           "patcher marker is v6 plus 12 hex characters: " + mark)
+        raw = (copy / "inject" / "buttons.js").read_bytes() + (copy / "inject" / "sky.js").read_bytes()
+        ok(h == hashlib.sha256(raw).hexdigest()[:12], "the hash is sha256(buttons.js + sky.js raw bytes)[:12]")
+        ok(m.MARKER_ANY == "/* claude-read-aloud composer", "MARKER_ANY is unchanged")
         ext_js = read(HERE / "extension.js")
         ok("'claude-read-aloud composer v6'" in ext_js, "extension.js marker is v6")
         ok(not hasattr(m, "INJECTION"), "INJECTION is built on demand, not at import (revert works without inject files)")
 
+        # One changed byte in sky.js gives another marker.
+        copy2 = tmp / "companion2"
+        shutil.copytree(copy, copy2)
+        sky_raw = bytearray((copy2 / "inject" / "sky.js").read_bytes())
+        i = sky_raw.index(b" ")
+        sky_raw[i:i + 1] = b"\t"
+        (copy2 / "inject" / "sky.js").write_bytes(bytes(sky_raw))
+        mark2 = m.marker(m.inject_hash(copy2 / "inject"))
+        ok(mark2 != mark and len(mark2) == len(mark), "one changed byte in sky.js changes the marker: " + mark2)
+        ok(m.build_injection(copy2 / "inject").startswith(mark2 + "\n"), "build_injection uses the same hash as inject_hash")
+
         inj = m.build_injection(copy / "inject")
         buttons = read(copy / "inject" / "buttons.js").replace("__SERVER__", m.SERVER)
         sky = read(copy / "inject" / "sky.js").replace("__SERVER__", m.SERVER)
-        ok(inj.startswith(m.MARKER + "\n"), "INJECTION starts with the v6 marker")
+        ok(inj.startswith(mark + "\n"), "INJECTION starts with the hashed v6 marker")
         ok(buttons.rstrip() in inj and sky.rstrip() in inj, "INJECTION holds buttons.js and sky.js")
         ok(inj.index(buttons.rstrip()) < inj.index(sky.rstrip()), "buttons.js comes before sky.js")
         ok("__SERVER__" not in inj and inj.count("http://127.0.0.1:48777") >= 1, "__SERVER__ replaced with the local server")
@@ -133,9 +155,11 @@ def main() -> int:
         # --- apply to a fake Claude Code
         ext = fake_extension(tmp / "exts")
         wv, ej = ext / "webview" / "index.js", ext / "extension.js"
+        orig_wv_bytes, orig_ej_bytes = wv.read_bytes(), ej.read_bytes()
         code, out = run(copy, ext)
         ok(code == 0, "apply exits 0: " + out.strip().splitlines()[-1])
-        ok(read(wv).startswith(ORIG_WV.rstrip()) and read(wv).endswith(inj) and read(wv).count(m.MARKER) == 1,
+        ok(read(wv).startswith(ORIG_WV.rstrip()) and read(wv).endswith(inj) and read(wv).count(mark) == 1
+           and read(wv).count(m.MARKER_ANY) == 1,
            "webview/index.js = original + \\n; + INJECTION")
         ok("connect-src http://127.0.0.1:48777" in read(ej), "CSP widened with connect-src")
         ok(read(wv.with_suffix(".js.cra-orig")) == ORIG_WV and read(ej.with_suffix(".js.cra-orig")) == ORIG_EJ,
@@ -146,13 +170,54 @@ def main() -> int:
         code, out = run(copy, ext)
         ok(code == 0 and "already injected" in out and read(wv) == before, "re-apply is a no-op")
 
+        # --- newer inject files (another hash): the old injection goes, one new one comes
+        code, out = run(copy2, ext, "--status")
+        ok(code == 1 and "older version" in out, "--status from newer inject files calls the patch older")
+        code, out = run(copy2, ext)
+        txt = read(wv)
+        ok(code == 0 and "older button removed" in out and txt.count(mark2) == 1 and mark not in txt
+           and txt.count(m.MARKER_ANY) == 1 and txt.count("(function () { try {\n") == 2
+           and txt.startswith(ORIG_WV.rstrip() + "\n;" + mark2),
+           "applying over an older-hash patch: exactly one marker and one injection")
+        code, out = run(copy2, ext, "--status")
+        ok(code == 0 and "button injected : yes" in out, "--status: the new hash is applied")
+        code, out = run(copy2, ext, "--revert")
+        ok(code == 0 and wv.read_bytes() == orig_wv_bytes and ej.read_bytes() == orig_ej_bytes,
+           "--revert after the upgrade restores the original bytes")
+
+        # --- a v6 patch from before the hash (what is installed today) counts as older
+        run(copy, ext)
+        wv.write_text(ORIG_WV.rstrip() + "\n;/* claude-read-aloud composer v6 */\n(function () { try {\nold();\n} catch (e) {} })();\n",
+                      encoding="utf-8")
+        code, out = run(copy, ext, "--status")
+        ok(code == 1 and "older version" in out, "--status: a v6 without a hash is older")
+        code, out = run(copy, ext)
+        txt = read(wv)
+        ok(code == 0 and "old();" not in txt and txt.count(m.MARKER_ANY) == 1 and txt.count(mark) == 1
+           and txt.count("(function () { try {\n") == 2,
+           "a v6 without a hash is replaced once from the backup")
+        # Same hash text with an older hash, and a backup that is itself patched: refuse, change nothing.
+        bak = wv.with_suffix(".js.cra-orig")
+        good_bak = bak.read_bytes()
+        bak.write_text(ORIG_WV + ";/* claude-read-aloud composer v5 */\n", encoding="utf-8")
+        wv.write_text(ORIG_WV.rstrip() + "\n;/* claude-read-aloud composer v6 0123456789ab */\n", encoding="utf-8")
+        ej.write_bytes(ORIG_EJ.encode("utf-8"))
+        before_wv = wv.read_bytes()
+        code, out = run(copy, ext)
+        ok(code != 0 and "backup itself" in out and wv.read_bytes() == before_wv and ej.read_bytes() == ORIG_EJ.encode("utf-8"),
+           "a backup that holds an injection: refused before the CSP is touched")
+        bak.write_bytes(good_bak)
+        ej.with_suffix(".js.cra-orig").write_bytes(orig_ej_bytes)
+        ej.write_bytes(orig_ej_bytes)
+        wv.write_bytes(good_bak)
+
         # --- upgrade from v5: the old block goes, the new one comes once
         wv.write_text(ORIG_WV.rstrip() + "\n;/* claude-read-aloud composer v5 */\n(function(){})();\n", encoding="utf-8")
         code, out = run(copy, ext, "--status")
         ok(code == 1 and "older version" in out, "--status spots the v5 injection")
         code, out = run(copy, ext)
         txt = read(wv)
-        ok(code == 0 and "composer v5" not in txt and txt.count(m.MARKER) == 1 and "older button removed" in out,
+        ok(code == 0 and "composer v5" not in txt and txt.count(mark) == 1 and "older button removed" in out,
            "v5 is replaced by v6 from the backup")
 
         # --- revert
@@ -166,6 +231,10 @@ def main() -> int:
         ok(read(wv) == ORIG_WV and read(ej) == ORIG_EJ, "missing sky.js: both files untouched (CSP too)")
         code, out = run(copy, ext, "--status")
         ok(code == 1, "--status still works without inject files")
+        run(copy2, ext)
+        code, out = run(copy, ext, "--status")
+        ok(code == 0 and "version not checked" in out, "--status without inject files accepts any v6 (quietly): " + out.strip().splitlines()[1])
+        run(copy, ext, "--revert")
         code, out = run(copy, ext, "--revert")
         ok(code == 0, "--revert still works without inject files")
         (copy / "inject" / "sky.js.away").rename(copy / "inject" / "sky.js")
@@ -182,6 +251,7 @@ def main() -> int:
         # --- the .vsix builder ships the inject files and leaves tests out
         pkg_copy = tmp / "pkg"
         shutil.copytree(HERE, pkg_copy, ignore=shutil.ignore_patterns("dist", "__pycache__", "*.vsix"))
+        shutil.copy2(ROOT / "NOTICE", tmp / "NOTICE")        # the repo root's credits, beside the folder
         if not (pkg_copy / "inject" / "sky.js").exists():
             shutil.copy2(copy / "inject" / "sky.js", pkg_copy / "inject" / "sky.js")
         out_vsix = tmp / "out" / "claude-read-aloud-button.vsix"
@@ -192,15 +262,25 @@ def main() -> int:
             with zipfile.ZipFile(out_vsix) as z:
                 names = set(z.namelist())
                 man = z.read("extension.vsixmanifest").decode("utf-8")
+                lic = z.read("extension/LICENSE.txt").decode("utf-8") if "extension/LICENSE.txt" in names else ""
+                notice = z.read("extension/NOTICE.txt").decode("utf-8") if "extension/NOTICE.txt" in names else ""
             want = {"extension.vsixmanifest", "[Content_Types].xml", "extension/package.json",
-                    "extension/extension.js", "extension/patch-composer-button.py", "extension/inject/buttons.js",
-                    "extension/inject/sky.js", "extension/icon.png", "extension/readme.md", "extension/LICENSE.txt"}
-            if (HERE / "live-server.js").exists():
-                want.add("extension/live-server.js")
+                    "extension/extension.js", "extension/live-server.js", "extension/find-plugin.js",
+                    "extension/patch-composer-button.py", "extension/inject/buttons.js",
+                    "extension/inject/sky.js", "extension/icon.png", "extension/readme.md", "extension/LICENSE.txt",
+                    "extension/NOTICE.txt"}
             ok(want <= names, "vsix has every shipped file: missing " + str(sorted(want - names)))
             ok(not any("/test/" in n or "/tools/" in n or "__pycache__" in n for n in names), "vsix leaves out test/, tools/, caches")
-            ok('Id="claude-read-aloud-button" Version="0.3.0" Publisher="MichaelGifford"' in man,
-               "manifest: same name and publisher, version 0.3.0")
+            ok('Id="claude-read-aloud-button" Version="0.4.0" Publisher="MichaelGifford"' in man,
+               "manifest: same name and publisher, version 0.4.0")
+            ok("Michael Gifford" in lic and "parikshit10000" in lic, "LICENSE.txt names both copyright holders")
+            ok(notice == read(ROOT / "NOTICE") and "Magic UI" in notice, "NOTICE.txt is the repo's credits")
+        ok(read(HERE / "LICENSE") == read(ROOT / "LICENSE"), "vscode-extension/LICENSE matches the root LICENSE")
+        lonely = tmp / "alone" / "pkg3"
+        shutil.copytree(pkg_copy, lonely)
+        r = subprocess.run([sys.executable, str(HERE / "tools" / "build_vsix.py"), "--src", str(lonely),
+                            "--out", str(tmp / "out3.vsix")], capture_output=True, text=True, timeout=120)
+        ok(r.returncode != 0 and "NOTICE" in (r.stdout + r.stderr), "build_vsix.py refuses without the credits (NOTICE)")
         no_sky = tmp / "pkg2"
         shutil.copytree(pkg_copy, no_sky)
         (no_sky / "inject" / "sky.js").unlink()

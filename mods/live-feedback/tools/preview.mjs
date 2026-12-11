@@ -5,8 +5,8 @@
 //   node mods/live-feedback/tools/preview.mjs            (HTML + PNGs)
 //   node mods/live-feedback/tools/preview.mjs --no-png   (HTML only)
 //
-// Chromium: CHROME_PATH, else Playwright's Chrome for Testing build below.
-// Never Chrome or Edge.
+// Chromium: CHROME_PATH, else tools/find-chromium.mjs (Playwright's own
+// Chromium build). Never Chrome or Edge. No Chromium: HTML only, with a hint.
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -23,8 +23,17 @@ const out = join(root, 'docs', 'preview')
 mkdirSync(out, { recursive: true })
 const WIDTHS = [320, 480, 800]
 const SCALE = Number(process.env.PREVIEW_SCALE || 2)
-const CHROME = process.env.CHROME_PATH ||
-  join(process.env.LOCALAPPDATA || 'C:/Users/ASUS/AppData/Local', 'ms-playwright', 'chromium-1252', 'chrome-win64', 'chrome.exe')
+let CHROME = process.env.CHROME_PATH || null
+let chromeHint = 'Chromium not found, set CHROME_PATH'
+if (!CHROME) {
+  try {
+    const finder = await import(new URL('../../../tools/find-chromium.mjs', import.meta.url).href)
+    CHROME = finder.findChromium() || null
+    if (finder.CHROMIUM_HINT) chromeHint = finder.CHROMIUM_HINT
+  } catch {
+    CHROME = null
+  }
+}
 const wantPng = !process.argv.includes('--no-png')
 
 // ---------------------------------------------------------------- sample data
@@ -43,16 +52,25 @@ const base = {
 }
 const S = (o) => ({ ...base, ...o })
 
+const FIVE_FILES = ['extension.js', 'speak.py', 'notes.md', 'sky.js', 'buttons.js']
 const STATES = [
   ['idle', 'Idle (quiet, one line, crab asleep)', S({ turnStartedAt: null })],
-  ['thinking', 'Thinking', S({ phase: 'thinking', turnStartedAt: NOW - 12000, step: 'think', stepsSeen: ['think'] })],
+  ['idle-receipt', 'Idle after a reply: the receipt stays until you come back', S({ lastTurnMs: 134000, filesChanged: 3, changedFiles: FIVE_FILES.slice(0, 3) })],
+  ['stopped', 'Stopped, as you asked (calm grey, pause sign)', S({ stopped: true, turnStartedAt: NOW - 20000, lastTurnMs: 20000 })],
+  ['thinking', 'Thinking (no words from Claude yet)', S({ phase: 'thinking', turnStartedAt: NOW - 12000, step: 'think', stepsSeen: ['think'] })],
+  ['thinking-now', 'Thinking, saying what about', S({ phase: 'thinking', turnStartedAt: NOW - 9000, step: 'think', stepsSeen: ['think'], nowText: 'Planning the pause button' })],
+  ['working-now', 'Working, no task list, saying what it does', S({ phase: 'working', turnStartedAt: NOW - 41000, step: 'read', stepsSeen: ['think', 'read'], nowText: 'Reading extension.js' })],
   ['working-7', 'Working, 7 tasks, 3 done, 2 helpers', S({ phase: 'working', tasks: seven, helpers: { running: 2, total: 3 }, step: 'edit', stepsSeen: ['think', 'read', 'edit'] })],
   ['working-14', 'Working, 14 tasks (one bar with ticks)', S({ phase: 'working', turnStartedAt: NOW - 754000, tasks: many, helpers: { running: 1, total: 1 } })],
-  ['working-trail', 'Working, no task list: step trail at Edit', S({ phase: 'working', turnStartedAt: NOW - 41000, step: 'edit', stepsSeen: ['think', 'read', 'edit'] })],
-  ['waiting-permission', 'Needs you: approve a step', S({ phase: 'waiting', waitingFor: 'permission', tasks: seven, helpers: { running: 1, total: 1 } })],
-  ['waiting-question', 'Needs you: answer a question', S({ phase: 'waiting', waitingFor: 'question', step: 'think', stepsSeen: ['think', 'read'] })],
+  ['working-trail', 'Working, no task list, no words: step trail at Edit', S({ phase: 'working', turnStartedAt: NOW - 41000, step: 'edit', stepsSeen: ['think', 'read', 'edit'] })],
+  ['waiting-permission', 'Needs you: says what to approve and where', S({ phase: 'waiting', waitingFor: 'permission', waitingText: 'OK to edit extension.js?', tasks: seven, helpers: { running: 1, total: 1 } })],
+  ['waiting-question', 'Needs you: says the question and where to answer', S({ phase: 'waiting', waitingFor: 'question', waitingText: 'Claude asks: Which colour should the pause button be?', step: 'think', stepsSeen: ['think', 'read'] })],
+  ['waiting-permission-plain', 'Needs you: approve a step (no words from Claude Code)', S({ phase: 'waiting', waitingFor: 'permission', tasks: seven, helpers: { running: 1, total: 1 } })],
+  ['waiting-question-plain', 'Needs you: answer a question (no words from Claude Code)', S({ phase: 'waiting', waitingFor: 'question', step: 'think', stepsSeen: ['think', 'read'] })],
   ['done', 'Done, 3 files changed', S({ phase: 'done', lastTurnMs: 134000, filesChanged: 3, tasks: seven.map((t) => ({ ...t, status: 'completed' })), helpers: { running: 0, total: 3 } })],
-  ['done-trail', 'Done, no task list', S({ phase: 'done', lastTurnMs: 48000, filesChanged: 1, step: 'reply', stepsSeen: ['think', 'read', 'edit', 'reply'] })],
+  ['done-trail', 'Done, no task list: which files changed', S({ phase: 'done', lastTurnMs: 48000, filesChanged: 5, changedFiles: FIVE_FILES, step: 'reply', stepsSeen: ['think', 'read', 'edit', 'reply'] })],
+  ['done-no-files', 'Done, no task list, nothing changed', S({ phase: 'done', lastTurnMs: 21000, changedFiles: [], step: 'reply', stepsSeen: ['think', 'read', 'reply'] })],
+  ['done-trail-plain', 'Done, no task list (no file names given)', S({ phase: 'done', lastTurnMs: 48000, filesChanged: 1, step: 'reply', stepsSeen: ['think', 'read', 'edit', 'reply'] })],
   ['error', 'Something went wrong', S({ phase: 'error', errorText: 'A step failed: Bash', step: 'run', stepsSeen: ['think', 'read', 'edit', 'run'] })],
   ['mood-bad', 'Mood bad (cooler colour, crab droops)', S({ phase: 'working', mood: 'bad', tasks: seven, helpers: { running: 0, total: 0 } })],
   ['long-text', 'Long words are cut with an ellipsis', S({ phase: 'error', errorText: 'The command "npm run build -- --watch --verbose" exited with code 1 after printing a very long message <and> some "quotes" & marks', tasks: [T('A task with a really very long name that goes on and on past the edge of any strip', 'in_progress'), T('Short', 'pending')], helpers: { running: 12, total: 12 } })],
@@ -97,15 +115,15 @@ function cardsBlock(w, list) {
 const SKY_SHOTS = [
   ['sky-ctx05.png', 'Chat 5% full: a few still stars'], ['sky-ctx40.png', 'Chat 40% full: more stars'],
   ['sky-ctx70.png', 'Chat 70% full: a faint Milky Way'], ['sky-ctx90.png', 'Chat 90% full: a warm glow'],
-  ['sky-ctx97.png', 'Chat 97% full: a red glow, time to start fresh'], ['sky-thinking.png', 'Thinking: lilac light at the strip, the sky breathes'],
-  ['sky-waiting.png', 'Needs you: amber light at the message box'], ['sky-helpers.png', 'Helpers: one small star group each'],
-  ['sky-reply-done.png', 'Reply done: one shooting star'], ['sky-shower.png', 'All tasks done: meteor shower and aurora'],
+  ['sky-ctx97.png', 'Chat 97% full: a red glow, time to start fresh'], ['sky-thinking.png', 'Thinking: a soft lilac light on the strip'],
+  ['sky-waiting.png', 'Needs you: a steady amber light at the message box'], ['sky-helpers.png', 'Helpers: one small star group each'],
+  ['sky-reply-done.png', 'Reply done, strip hidden: a shooting star flies only through clear sky; this busy chat has none, so all stays still'], ['sky-shower.png', 'All tasks done: a soft green aurora (up to 3 meteors, only where they cross no text; none here)'],
   ['sky-mood-bad.png', 'Mood bad: cooler and a little dimmer'], ['sky-typing.png', 'You are typing: everything holds still'],
 ]
 const LIVE_SHOTS = [
   ['live-thinking.png', '1. Thinking'], ['live-working.png', '2. Working, task 4 of 7 (event task-done)'],
   ['live-helpers.png', '3. Two helpers start (event helper-start)'], ['live-waiting.png', '4. Needs you: approve a step (event needs-you)'],
-  ['live-done.png', '5. Done, all 7 tasks (event tasks-done: shower and aurora)'],
+  ['live-done.png', '5. Done, all 7 tasks (event tasks-done: aurora, 1.6 s after the strip hops)'],
 ]
 function shotsBlock(id, title, list) {
   const have = list.filter(([f]) => existsSync(join(out, f)))
@@ -130,8 +148,8 @@ console.log('wrote', join(out, 'index.html'))
 
 // ---------------------------------------------------------------- screenshots
 if (!wantPng) process.exit(0)
-if (!existsSync(CHROME)) {
-  console.log('Chromium not found at', CHROME, '- skipped PNGs (set CHROME_PATH)')
+if (!CHROME || !existsSync(CHROME)) {
+  console.log(CHROME ? `Chromium not found at ${CHROME}. Check CHROME_PATH. Pictures skipped.` : chromeHint)
   process.exit(0)
 }
 const tmp = join(tmpdir(), 'live-feedback-preview')

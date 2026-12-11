@@ -1,7 +1,7 @@
 {
   "name": "claude-read-aloud-live-feedback",
   "private": true,
-  "description": "Claude Read Aloud + Live Feedback: scripts to test, preview and package. No dependencies.",
+  "description": "Claude Read Aloud + Live Feedback: scripts to test, preview and package. No runtime dependencies.",
   "license": "MIT",
   "scripts": {
     "test": "npm run test:art && npm run test:mods && npm run test:buttons && npm run test:sky && npm run test:server && npm run test:patcher && npm run test:live",
@@ -14,5 +14,11 @@
     "preview": "node mods/live-feedback/tools/preview.mjs",
     "build:vsix": "python vscode-extension/tools/build_vsix.py",
     "test:live": "node vscode-extension/test/live-smoke.mjs"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "devDependencies": {
+    "jsdom": "^26"
   }
 }

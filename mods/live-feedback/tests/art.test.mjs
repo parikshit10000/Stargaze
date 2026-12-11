@@ -2,6 +2,8 @@
 //   NODE_PATH=<folder with node_modules/jsdom> node mods/live-feedback/tests/art.test.mjs
 // Without jsdom the XML parse check is skipped (and says so).
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -48,6 +50,18 @@ const MODELS = {
   bad: S({ phase: 'working', mood: 'bad', tasks: seven }),
   badIdle: S({ mood: 'bad', turnStartedAt: null }),
   longTime: S({ phase: 'working', turnStartedAt: NOW - 3723000 }),
+  // round 1: plain words for what is going on
+  stopped: S({ stopped: true, lastTurnMs: 20000 }),
+  stoppedBad: S({ stopped: true, mood: 'bad' }),
+  receipt: S({ lastTurnMs: 134000, filesChanged: 3, changedFiles: ['src/extension.js', 'scripts\\speak.py', 'notes.md'] }),
+  receiptNoFiles: S({ lastTurnMs: 134000, changedFiles: [] }),
+  workingNow: S({ phase: 'working', step: 'read', stepsSeen: ['think', 'read'], nowText: 'Reading speak.py' }),
+  thinkingNow: S({ phase: 'thinking', step: 'think', stepsSeen: ['think'], nowText: 'Planning the pause button' }),
+  permissionText: S({ phase: 'waiting', waitingFor: 'permission', waitingText: 'OK to edit extension.js?' }),
+  questionText: S({ phase: 'waiting', waitingFor: 'question', waitingText: 'Claude asks: Which colour should the pause button be?' }),
+  otherText: S({ phase: 'waiting', waitingFor: 'other', waitingText: 'A dialog is open' }),
+  doneFiles: S({ phase: 'done', lastTurnMs: 5000, filesChanged: 5, changedFiles: ['extension.js', 'speak.py', 'notes.md', 'sky.js', 'buttons.js'], stepsSeen: ['think', 'read', 'edit', 'reply'] }),
+  doneNoFiles: S({ phase: 'done', lastTurnMs: 5000, changedFiles: [], stepsSeen: ['think', 'reply'] }),
 }
 const NASTY = `<script>alert("x")</script> & 'quotes' "dq" \u0001\u0007 back\\slash ]]> <!-- -- --> \uD800 end`
 const helper = (o = {}) => ({ id: 'h1', title: 'Explore the codebase', role: 'explorer', model: 'claude-haiku-4-5', status: 'running', startedAt: NOW - 42000, tokens: 12345, cost: 0.03, samples: [1, 5, 9, 12345], ...o })
@@ -321,6 +335,210 @@ check('whole words when cut', () => {
   const list = [helper({ status: 'running' }), helper({ status: 'done' }), helper({ status: 'done' }), helper({ status: 'failed' }), helper({ status: 'stopped' }), helper({ status: 'stopped' })]
   const h = helpersHeaderSvg(list, { width: 280 }).svg
   assert.ok(/ more</.test(h) && !/stopp…/.test(h), 'header drops whole parts and counts them')
+})
+
+// ---- round 1: still pictures are really still
+// The panel (2.1.345) takes an Svg whose text matches this for a moving one:
+// it repaints it every 33 ms, allows at most 6 per mod, and a slow frame can
+// pause the mod's motion for 5 minutes. So a still picture must not match.
+const PANEL_MOVING = /<animate|<set[\s/>]|animation(?:-[a-z-]{1,24})?\s*:(?!\s*none\b)/i
+const doneAt = (ms) => ({ ...MODELS.done, now: NOW + ms }) // the turn ended at NOW
+check('still pictures do not look moving to the panel', () => {
+  const still = {
+    'idle fresh': MODELS.idle, 'idle mood bad': MODELS.badIdle, 'idle receipt': MODELS.receipt, 'idle receipt, no files': MODELS.receiptNoFiles,
+    stopped: MODELS.stopped, 'stopped, mood bad': MODELS.stoppedBad, 'done 1.7 s after': doneAt(1700), 'done 30 s after': doneAt(30000),
+    'done, no task list': MODELS.doneTrail, 'done, files': MODELS.doneFiles, error: MODELS.error,
+    'error that reads like css': S({ phase: 'error', errorText: 'animation: spin 2s; animation-delay:1s' }),
+  }
+  for (const [name, m] of Object.entries(still)) {
+    for (const w of [280, 320, 480, 800]) assert.ok(!PANEL_MOVING.test(stripSvg(m, { width: w }).svg), `${name} @${w} would be repainted as moving`)
+  }
+  for (const s of ['done', 'failed', 'stopped']) {
+    for (const r of ROLES) assert.ok(!PANEL_MOVING.test(helperCardSvg(helper({ role: r, status: s, endedAt: NOW - 1000 }), { width: 480, now: NOW }).svg), `${r} ${s} card`)
+  }
+  assert.ok(!PANEL_MOVING.test(helpersHeaderSvg([helper()], { width: 480 }).svg), 'header')
+  const css = stripSvg(S({ phase: 'error', errorText: 'animation: spin 2s' }), { width: 800 }).svg
+  assert.ok(css.includes('animatio\u2060n: spin 2s'), 'css-like words still read the same (an invisible joiner keeps the panel calm)')
+})
+check('moving pictures still move', () => {
+  const moving = {
+    thinking: MODELS.thinking, 'thinking, words': MODELS.thinkingNow, working: MODELS.working7, 'working, words': MODELS.workingNow,
+    'working, trail': MODELS.trail, 'waiting permission': MODELS.permission, 'waiting with words': MODELS.permissionText,
+    'waiting question': MODELS.questionText, 'done at once': doneAt(0), 'done 1 s after': doneAt(1000), 'done 1.5 s after': doneAt(1500),
+  }
+  for (const [name, m] of Object.entries(moving)) {
+    for (const w of [280, 480, 800]) assert.ok(PANEL_MOVING.test(stripSvg(m, { width: w }).svg), `${name} @${w} should move`)
+  }
+  for (const r of ROLES) assert.ok(PANEL_MOVING.test(helperCardSvg(helper({ role: r }), { width: 480, now: NOW }).svg), `${r} running card`)
+})
+check('only the motion a picture uses', () => {
+  for (const [name, r] of outputs) {
+    const style = (r.svg.match(/<style>(.*?)<\/style>/) || [])[1] || ''
+    const markup = r.svg.replace(/<style>.*?<\/style>/, '')
+    const used = new Set((markup.match(/\sclass="[^"]*"/g) || []).flatMap((c) => c.slice(8, -1).split(/\s+/)))
+    for (const m of style.matchAll(/(?:^|})\s*\.([\w-]+)\{[^}]*animation/g)) assert.ok(used.has(m[1]), `${name}: .${m[1]} animates but no element has it`)
+    for (const m of style.matchAll(/@keyframes ([\w-]+)\{/g)) assert.ok(new RegExp(`animation:${m[1]} `).test(style), `${name}: @keyframes ${m[1]} is never used`)
+    assert.ok(style.endsWith('@media (prefers-reduced-motion: reduce){*:not(.tso):not(.tst):not(.tmo):not(.tmt):not(.tsh){animation:none !important}}'), `${name}: reduced motion rule kept`)
+  }
+  // running pictures keep their phase-locked loops exactly
+  const w = stripSvg(MODELS.working7, { width: 480 }).svg
+  assert.ok(w.includes('.fa{animation:fa 1.2s steps(2,jump-none) -0.8s infinite}') && w.includes('@keyframes fa{from{opacity:1}to{opacity:0}}'), 'walk kept')
+  assert.ok(w.includes('.sway{animation:sway 2.4s ease-in-out -4.4s infinite alternate}'), 'sway kept')
+  assert.ok(!w.includes('.bob{') && !w.includes('@keyframes zf'), 'unused loops gone')
+})
+
+// ---- round 1: the stopped look
+check('stopped: calm grey, pause sign, no motion', () => {
+  for (const w of [280, 320, 480, 800]) {
+    for (const m of [MODELS.stopped, MODELS.stoppedBad]) {
+      const r = stripSvg(m, { width: w })
+      assert.equal(r.alt, 'Claude status: Stopped, as you asked. Nothing is lost. Say what to do next.')
+      assert.equal(r.height, 50, 'one line, 50 px')
+      assert.ok(!r.svg.includes('#E5484D'), 'never red')
+      assert.ok(!r.svg.includes(STATE_COLOURS.bad), 'grey even when the mood is bad')
+      assert.ok(r.svg.includes(`stroke="${STATE_COLOURS.idle}" stroke-opacity=".6"`), 'grey border')
+      assert.ok(!PANEL_MOVING.test(r.svg) && !r.svg.includes('class="breathe"'), 'no animation at all')
+      assert.ok(r.svg.includes('>Stopped<') && r.svg.includes('>as you asked<'), 'the words')
+      assert.ok(r.svg.includes('fill="#EEF0F3" stroke="#8A8F98"'), 'pause sign frame')
+      assert.equal((r.svg.match(/width="2.2" height="7" rx=".6" fill="#4E5461"/g) || []).length, 2, 'two pause bars')
+      assert.ok(!r.svg.includes('>z</text>'), 'awake, not asleep')
+    }
+  }
+  assert.ok(stripSvg(MODELS.stopped, { width: 800 }).svg.includes(' · nothing is lost<'), 'the quiet tail on wide strips')
+  assert.ok(!stripSvg(MODELS.stopped, { width: 280 }).svg.includes('nothing is lost'), 'tail dropped when narrow')
+  const notIdle = stripSvg({ ...MODELS.working7, stopped: true }, { width: 480 })
+  assert.ok(notIdle.alt.startsWith('Claude status: Working'), 'stopped counts only while idle')
+})
+
+// ---- round 1: say what Claude is doing
+const line2Text = (svg) => {
+  const m = svg.match(/<text x="19" y="68" font-size="[\d.]+" fill="#C9CDD5">([^<]*)<\/text>/)
+  return m ? m[1] : null
+}
+check('narration line', () => {
+  for (const w of [320, 480, 800]) {
+    const r = stripSvg(MODELS.workingNow, { width: w })
+    assert.equal(line2Text(r.svg), 'Reading speak.py', `line 2 @${w}`)
+    assert.ok(!r.svg.includes('>Think<') && !r.svg.includes('>Read<'), 'the words replace the step labels')
+    assert.ok(r.svg.includes('fill="url(#gfill)"'), 'the bar stays')
+  }
+  assert.match(stripSvg(MODELS.workingNow, { width: 480 }).alt, /^Claude status: Working, 2:14 so far\. Reading speak\.py\.$/)
+  const t = stripSvg(MODELS.thinking, { width: 480 })
+  assert.equal(line2Text(t.svg), 'Reading your message', 'thinking with no words')
+  assert.match(t.alt, /^Claude status: Thinking, 2:14 so far\. Reading your message\.$/)
+  assert.equal(line2Text(stripSvg(MODELS.thinkingNow, { width: 480 }).svg), 'Planning the pause button')
+  const trail = stripSvg(MODELS.trail, { width: 480 }).svg
+  assert.ok(trail.includes('>Edit<') && line2Text(trail) === null, 'working with no words keeps the step trail')
+  const long = Array.from({ length: 40 }, (_, i) => ['Reading', 'the', 'settings', 'file', 'and'][i % 5]).join(' ').slice(0, 200)
+  for (const w of [320, 480, 800]) {
+    const cut = line2Text(stripSvg({ ...MODELS.workingNow, nowText: long }, { width: w }).svg) || ''
+    assert.ok(cut.endsWith('…') && long.startsWith(cut.slice(0, -1) + ' '), `cut at a whole word @${w}: ${cut}`)
+  }
+  const nasty = stripSvg({ ...MODELS.workingNow, nowText: 'Fix <b>& "it"' }, { width: 480 })
+  assert.ok(nasty.svg.includes('>Fix &lt;b&gt;&amp; &quot;it&quot;<') && !nasty.svg.includes('<b>'), 'escaped')
+  const withTasks = stripSvg({ ...MODELS.working7, nowText: 'Reading speak.py' }, { width: 480 })
+  assert.ok(withTasks.svg.includes('>Task 4 of 7<') && !withTasks.svg.includes('Reading speak.py'), 'a task list keeps line 2')
+  assert.ok(!stripSvg({ ...MODELS.permission, nowText: 'Reading speak.py' }, { width: 480 }).svg.includes('Reading speak.py'), 'only while thinking or working')
+})
+
+// ---- round 1: "Needs you" says what and where
+check('needs you: what to approve, where to answer', () => {
+  const p = stripSvg(MODELS.permissionText, { width: 800 })
+  assert.ok(p.svg.includes('>OK to edit extension.js?<') && p.svg.includes('>Choose Yes or No in the chat<'), 'permission words')
+  assert.ok(!p.svg.includes('approve a step'), 'in place of "approve a step"')
+  assert.equal(p.alt, 'Claude status: Needs you · OK to edit extension.js? Choose Yes or No in the chat, 2:14 so far.')
+  assert.ok(p.svg.includes('tclip'), 'the timer stays')
+  const pt = stripSvg({ ...MODELS.permissionText, tasks: seven }, { width: 480 })
+  assert.ok(pt.svg.includes('>Choose Yes or No in the chat<') && !pt.svg.includes('Task 4 of 7'), 'the instruction takes line 2')
+  const q = stripSvg(MODELS.questionText, { width: 800 })
+  assert.ok(q.svg.includes('>Pick an answer in the chat<') && q.svg.includes('Claude asks: Which colour should the pause button be?'), 'question words')
+  assert.equal(q.alt, 'Claude status: Needs you · Claude asks: Which colour should the pause button be? Pick an answer in the chat, 2:14 so far.')
+  const o = stripSvg(MODELS.otherText, { width: 480 })
+  assert.ok(o.svg.includes('>A dialog is open<') && !/Choose|Pick an/.test(o.svg), 'other: line 1 words, line 2 as today')
+  assert.match(o.alt, /^Claude status: Needs you · A dialog is open, 2:14 so far\.$/)
+  // long words are cut on a narrow strip; the alt keeps them all
+  const longAsk = 'OK to edit vscode-extension/inject/a-very-long-file-name-for-the-sky.js and two more files?'
+  const n = stripSvg({ ...MODELS.permissionText, waitingText: longAsk }, { width: 320 })
+  assert.ok(!n.svg.includes(longAsk) && /…<\/tspan>/.test(n.svg), 'cut with … at 320')
+  assert.ok(n.alt.includes(longAsk + ' Choose Yes or No in the chat'), 'alt has the full words')
+  const dot = stripSvg({ ...MODELS.permissionText, waitingText: 'OK to run the tests' }, { width: 480 })
+  assert.ok(dot.alt.includes('OK to run the tests. Choose Yes or No'), 'a full stop when the words have none')
+  const cutAsk = stripSvg({ ...MODELS.questionText, waitingText: 'Claude asks: Which of these three colours should the status…' }, { width: 480 })
+  assert.ok(cutAsk.alt.includes('status… Pick an answer') && !cutAsk.alt.includes('….'), 'no full stop after words already cut with …')
+  assert.equal(stripSvg({ ...MODELS.permission, waitingText: '' }, { width: 480 }).svg, stripSvg(MODELS.permission, { width: 480 }).svg, 'empty words = no words')
+})
+
+// ---- round 1: the receipt
+const receiptText = (svg) => {
+  const m = svg.match(/<text x="19" y="68" font-size="[\d.]+"[^>]*>(.*?)<\/text>/)
+  return m ? m[1].replace(/<[^>]+>/g, '') : null
+}
+check('done receipt: which files changed', () => {
+  for (const w of [320, 800]) {
+    const none = stripSvg(MODELS.doneNoFiles, { width: w })
+    assert.equal(receiptText(none.svg), 'No files changed', `0 files @${w}`)
+    assert.match(none.alt, /No files changed\.$/)
+    const one = stripSvg({ ...MODELS.doneFiles, filesChanged: 1, changedFiles: ['C:\\work\\speak.py'] }, { width: w })
+    assert.equal(receiptText(one.svg), 'Changed speak.py', `1 file @${w}`)
+    assert.match(one.alt, /Done · took 0:05 · 1 file changed\. Changed speak\.py\./)
+    const five = stripSvg(MODELS.doneFiles, { width: w })
+    const txt = receiptText(five.svg)
+    assert.ok(five.svg.includes('fill="url(#gfill)"'), 'the bar stays')
+    assert.match(five.alt, /Changed extension\.js, speak\.py, notes\.md, sky\.js, buttons\.js\./, 'alt names every file')
+    if (w === 800) assert.equal(txt, 'Changed extension.js, speak.py, notes.md, sky.js, buttons.js')
+    else assert.match(txt, /^Changed extension\.js(, [\w.]+)* \+\d$/, `5 files fitted @${w}: ${txt}`)
+    assert.ok(!five.svg.includes('>Think<'), 'in place of the step labels')
+  }
+  const eight = stripSvg({ ...MODELS.doneFiles, filesChanged: 11 }, { width: 800 })
+  assert.match(receiptText(eight.svg), / \+6$/, '"+N" counts every file, not only the named ones')
+  assert.match(eight.alt, /buttons\.js and 6 more\./)
+  const tasks = stripSvg({ ...MODELS.done, changedFiles: ['a.js'] }, { width: 480 })
+  assert.ok(tasks.svg.includes('All 7 tasks done') && !tasks.svg.includes('Changed a.js'), 'a task list keeps line 2')
+  const longName = stripSvg({ ...MODELS.doneFiles, changedFiles: ['a-really-long-file-name-that-will-not-fit-on-any-narrow-strip-at-all.test.mjs', 'b.js'], filesChanged: 2 }, { width: 280 })
+  assert.match(receiptText(longName.svg), /^Changed a-really.*… \+1$/, 'one long name is cut, the rest counted')
+})
+check('idle receipt: stays until you come back', () => {
+  for (const w of [280, 320, 480, 800]) {
+    const r = stripSvg(MODELS.receipt, { width: w })
+    assert.equal(r.height, 50, 'one line')
+    assert.equal(r.alt, 'Claude status: Ready · your turn. Last reply took 2:14 and changed extension.js, speak.py, notes.md.')
+    assert.ok(!PANEL_MOVING.test(r.svg) && r.svg.includes('>z</text>') && !r.svg.includes('class="z'), 'crab asleep, still')
+    assert.ok(r.svg.includes('>Ready<') && r.svg.includes('>your turn<'), 'today\'s words first')
+  }
+  assert.ok(stripSvg(MODELS.receipt, { width: 800 }).svg.includes('> · last: 2:14 · 3 files changed<'), 'the quiet tail')
+  const narrow = stripSvg(MODELS.receipt, { width: 280 }).svg
+  assert.ok(!narrow.includes('files changed<'), 'a tail that does not fit is dropped (the file part first)')
+  const nf = stripSvg(MODELS.receiptNoFiles, { width: 800 })
+  assert.ok(nf.svg.includes('> · last: 2:14<') && !nf.svg.includes('changed'), 'no file part when 0 files')
+  assert.equal(nf.alt, 'Claude status: Ready · your turn. Last reply took 2:14.')
+  const count = stripSvg({ ...MODELS.receipt, changedFiles: undefined }, { width: 800 })
+  assert.match(count.alt, /Last reply took 2:14 and changed 3 files\.$/, 'a count when the names are not given')
+  assert.ok(!stripSvg({ ...MODELS.receipt, stopped: true }, { width: 800 }).svg.includes('last:'), 'stopped wins over the receipt')
+})
+
+// ---- round 1: these stay exactly as before (motion trimmed only); update on purpose only
+check('today\'s look unchanged where nothing new was given', () => {
+  const GOLDEN = {
+    'idle@320': '16cec74a4b414bef', 'idle@480': '2c378f6e24a9550f', 'idle@800': '99717f1a2a308bfd',
+    'badIdle@320': '313500f3c64d42fc', 'badIdle@480': '337d4940a8deb773', 'badIdle@800': '8706bda5102ad293',
+    'permission@320': '1e0cac9b3ea9a128', 'permission@480': 'fe2cd41b32b9574f', 'permission@800': 'a298e97b2b02b084',
+    'question@320': '5681a4f6751d46f7', 'question@480': '6ad5f601c4fd9182', 'question@800': '4092c927cf56e06d',
+    'other@320': '91e911809b1e1fc9', 'other@480': 'f599375459d588e8', 'other@800': 'c1d605f2899cd26f',
+    'trail@320': '2b17d9ada6b0d838', 'trail@480': '73f9b18baa437edc', 'trail@800': '9d4e73b207e5e94e',
+    'doneTrail@320': '38ed5fa91cc71af3', 'doneTrail@480': 'fdd44fbd79eae6ab', 'doneTrail@800': 'fec9c678f1496de9',
+  }
+  for (const [k, want] of Object.entries(GOLDEN)) {
+    const [name, w] = k.split('@')
+    const r = stripSvg(MODELS[name], { width: Number(w) })
+    const got = createHash('sha256').update(r.svg + '\n' + r.alt).digest('hex').slice(0, 16)
+    assert.equal(got, want, `${k} changed: if on purpose, update GOLDEN`)
+  }
+})
+
+check('preview has no owner-specific paths', () => {
+  const src = readFileSync(join(here, '..', 'tools', 'preview.mjs'), 'utf8')
+  assert.ok(!/ASUS|chromium-\d{3,}/.test(src), 'no user name or fixed Chromium build')
+  assert.ok(src.includes('find-chromium.mjs') && src.includes('CHROME_PATH'), 'finds Chromium the shared way')
 })
 
 // ---- robustness: bad input never throws

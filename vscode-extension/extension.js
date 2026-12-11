@@ -4,7 +4,9 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const { createLive, createHandler, STALE_MS } = require('./live-server');
+const { findReader, NOT_FOUND } = require('./find-plugin');
 
 // The composer button injected into Claude Code's webview (an opt-in patch —
 // see patch-composer-button.py) can only reach us over HTTP: a webview cannot
@@ -13,6 +15,8 @@ const { createLive, createHandler, STALE_MS } = require('./live-server');
 // (CRA_TEST_PORT exists only so tests do not fight a real editor for it.)
 const PORT = Number(process.env.CRA_TEST_PORT) || 48777;
 const MARKER = 'claude-read-aloud composer v6';
+const INJECT_FILES = ['buttons.js', 'sky.js'];   // same order as the patcher
+let injectHash = null;                           // set at activation
 // The one place that says whether a reading is in progress. speak.py claims
 // this file when a run starts and drops it when the audio ends — whichever
 // entry point started it: this button, the hotkey, a slash command, the hook.
@@ -31,6 +35,8 @@ let backItem;
 let stopItem;
 let painted = '';
 let server = null;
+let retryTimer = null;       // takes the port over when the window holding it closes
+let retryDelay = 10_000;     // tests shorten it
 let child = null;
 let selection = { text: '', at: 0 };
 
@@ -39,34 +45,12 @@ let selection = { text: '', at: 0 };
 function findScript() {
   const configured = vscode.workspace.getConfiguration('claudeReadAloud').get('script');
   if (configured && fs.existsSync(configured)) return configured;
-  // Auto-detect the installed plugin: walk ~/.claude/plugins a few levels deep
-  // looking for directories whose plugin manifest names "read-aloud". Old
-  // version directories linger in the cache after updates, so collect every
-  // match and take the highest path — version dirs sort lexically.
-  const roots = [path.join(os.homedir(), '.claude', 'plugins'), path.join(os.homedir(), 'tools')];
-  const matches = [];
-  let visited = 0;
-  while (roots.length && visited < 500) {
-    const dir = roots.pop();
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
-    for (const e of entries) {
-      if (!e.isDirectory()) continue;
-      visited += 1;
-      const p = path.join(dir, e.name);
-      const candidate = path.join(p, 'scripts', 'speak.py');
-      const manifest = path.join(p, '.claude-plugin', 'plugin.json');
-      if (fs.existsSync(candidate) && fs.existsSync(manifest)) {
-        try {
-          if (JSON.parse(fs.readFileSync(manifest, 'utf8')).name === 'read-aloud') {
-            matches.push(candidate);
-          }
-        } catch { /* not ours */ }
-      }
-      roots.push(p);
-    }
-  }
-  return matches.sort().pop() || null;
+  // Otherwise ask Claude Code's own plugin records (see find-plugin.js): a
+  // local-folder marketplace first, then the installed version, then a
+  // short walk of the plugins folder.
+  try {
+    return findReader({ configDir: process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude') });
+  } catch { return null; }
 }
 
 function pythonBin() {
@@ -106,9 +90,7 @@ function paintStatus(state) {
 function run(args, { stdinText, onExit } = {}) {
   const script = findScript();
   if (!script) {
-    vscode.window.showErrorMessage(
-      'claude-read-aloud plugin not found. Install it in Claude Code first, ' +
-      'or set claudeReadAloud.script to the path of speak.py.');
+    vscode.window.showErrorMessage(NOT_FOUND);
     return;
   }
   const p = spawn(pythonBin(), [script, ...args]);
@@ -243,7 +225,7 @@ function stop() {
 function runCapture(args) {
   return new Promise((resolve, reject) => {
     const script = findScript();
-    if (!script) return reject(new Error('plugin not found'));
+    if (!script) return reject(new Error(NOT_FOUND));
     const p = spawn(pythonBin(), [script, ...args]);
     let out = '', err = '';
     p.stdout.on('data', d => { out += d.toString(); });
@@ -299,7 +281,8 @@ function speakSelection() {
 
 function ensureServer() {
   if (server) return;
-  server = http.createServer(createHandler({
+  if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  const s = http.createServer(createHandler({
     status: () => {
       const st = (isPlaying() && readState()) || {};
       return {
@@ -326,16 +309,37 @@ function ensureServer() {
     liveConfig,
     onLive,
   }));
-  server.on('error', e => {
+  server = s;
+  s.on('error', e => {
+    if (server !== s) return;              // an old server, already let go
+    server = null;
     // A second VS Code window finds the port taken by the first. That window
     // hosts the reading for both, and every click carries its own text, so
     // standing down quietly costs nothing — a popup per window would not.
-    if (e.code !== 'EADDRINUSE') {
-      vscode.window.showWarningMessage(`Read aloud server: ${e.message}`);
+    // When the first window closes, the port comes free: try again now and
+    // then, quietly, so another window takes over the buttons and cues.
+    if (e.code === 'EADDRINUSE') {
+      if (wantsServer()) retryServerLater();
+      return;
     }
-    server = null;
+    vscode.window.showWarningMessage(`Read aloud server: ${e.message}`);
   });
-  server.listen(PORT, '127.0.0.1');
+  s.listen(PORT, '127.0.0.1');
+}
+
+function retryServerLater() {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (!server && wantsServer()) ensureServer();
+  }, retryDelay);
+  // Never the reason an editor's extension host stays alive.
+  if (retryTimer.unref) retryTimer.unref();
+}
+
+function stopServer() {
+  if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  if (server) { const s = server; server = null; try { s.close(); } catch { /* not listening */ } }
 }
 
 // ------------------------------------------- live feedback: status bar + taskbar
@@ -399,8 +403,16 @@ function folderName(cwd) {
 function isThisWindow(cwd) {
   const ws = vscode.workspace.workspaceFolders || [];
   if (!cwd || !ws.length) return true;
-  const norm = x => path.resolve(x).toLowerCase();
-  return ws.some(f => norm(cwd).startsWith(norm(f.uri.fsPath)));
+  // Inside a folder, not just sharing its first letters: C:\work\app-v2 is
+  // not in C:\work\app. Case is folded only where the file system ignores it.
+  const fold = process.platform === 'win32' || process.platform === 'darwin';
+  const norm = x => { const r = path.resolve(x); return fold ? r.toLowerCase() : r; };
+  const at = norm(cwd);
+  return ws.some(f => {
+    if (!f || !f.uri || !f.uri.fsPath) return false;
+    const rel = path.relative(norm(f.uri.fsPath), at);
+    return rel === '' || (rel.split(path.sep)[0] !== '..' && !path.isAbsolute(rel));
+  });
 }
 
 function hideLive() {
@@ -409,16 +421,30 @@ function hideLive() {
   if (liveItem) liveItem.hide();
 }
 
+// The mod's own words for what is waiting ("OK to edit extension.js?"):
+// one line, no control characters, cut at a whole word.
+function plainLine(t, max = 120) {
+  if (typeof t !== 'string') return '';
+  const s = t.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (s.length <= max) return s;
+  const cut = s.slice(0, max - 1);
+  const sp = cut.lastIndexOf(' ');
+  return (sp > max / 2 ? cut.slice(0, sp) : cut).replace(/[\s.,;:·-]+$/, '') + '\u2026';
+}
+
 function showNeedsYou(p) {
   if (!liveItem) return;
   if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  const what = plainLine(p.waitingText);
   const why = p.waitingFor === 'permission' ? 'Claude needs you to approve a step.'
     : p.waitingFor === 'question' ? 'Claude has a question for you.'
     : 'Claude is waiting for you.';
   const where = folderName(p.cwd);
   liveItem.text = '$(bell) Needs you';
-  liveItem.tooltip = `${why}${where ? ` (${where})` : ''} Click to open Claude Code.`;
-  liveItem.accessibilityInformation = { label: `Claude needs you. ${why}`, role: 'button' };
+  liveItem.tooltip = what
+    ? `Needs you \u00b7 ${what}\n${where ? `${where} \u00b7 ` : ''}Click to open Claude Code.`
+    : `${why}${where ? ` (${where})` : ''} Click to open Claude Code.`;
+  liveItem.accessibilityInformation = { label: `Claude needs you. ${what || why}`, role: 'button' };
   liveItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
   liveItem.show();
   liveShown = { kind: 'needs', session: p.session };
@@ -623,11 +649,28 @@ function claudeCodeExtDir() {
   return hits.sort().pop() || null;
 }
 
-function patchIsApplied() {
+// The patch's marker carries a hash of the two inject files, the same one the
+// patcher writes (sha256 of buttons.js then sky.js, raw bytes, first 12 hex).
+// A new sky or buttons file in an update then counts as "not applied yet" and
+// reaches the panel. null when the files cannot be read.
+function computeInjectHash(dir = __dirname) {
+  try {
+    const h = crypto.createHash('sha256');
+    for (const name of INJECT_FILES) h.update(fs.readFileSync(path.join(dir, 'inject', name)));
+    return h.digest('hex').slice(0, 12);
+  } catch { return null; }
+}
+
+// anyVersion: is some version of our patch there at all (for the first-run
+// offer: someone who already has the buttons is not asked again).
+function patchIsApplied(anyVersion = false) {
   const dir = claudeCodeExtDir();
   if (!dir) return true;   // nothing to patch; stay quiet
   try {
-    return fs.readFileSync(path.join(dir, 'webview', 'index.js'), 'utf8').includes(MARKER);
+    const wv = fs.readFileSync(path.join(dir, 'webview', 'index.js'), 'utf8');
+    if (anyVersion) return wv.includes('claude-read-aloud composer');
+    // Without our inject files there is nothing newer to bring: any v6 will do.
+    return injectHash ? wv.includes(`${MARKER} ${injectHash}`) : wv.includes(MARKER);
   } catch { return true; }
 }
 
@@ -651,10 +694,10 @@ async function ensurePatched() {
       vscode.window.showWarningMessage(`Composer button patch failed: ${out.split('\n').pop()}`);
       return;
     }
-    // A Claude Code update replaced the patched files; we just re-applied.
+    // A Claude Code update replaced the patched files, or this extension
+    // brought newer buttons or sky: either way they were just put back.
     const pick = await vscode.window.showInformationMessage(
-      'Read-aloud composer button re-applied after a Claude Code update. ' +
-      'Reload to see it.', 'Reload Window');
+      'Read-aloud panel extras updated. Reload to see them.', 'Reload Window');
     if (pick) vscode.commands.executeCommand('workbench.action.reloadWindow');
   });
 }
@@ -700,7 +743,7 @@ async function offerComposerButton(context) {
   const cfg = vscode.workspace.getConfiguration('claudeReadAloud');
   if (cfg.get('composerButton')) return;
   if (context.globalState.get('cra.dontAsk')) return;
-  if (!claudeCodeExtDir() || patchIsApplied()) return;
+  if (!claudeCodeExtDir() || patchIsApplied(true)) return;
 
   const pick = await vscode.window.showInformationMessage(
     'Read Aloud: add a speaker button inside Claude Code\'s chat box, beside ' +
@@ -985,6 +1028,7 @@ vs.postMessage({type:'init'});
 // ------------------------------------------------------------------------ lifecycle
 
 function activate(context) {
+  injectHash = computeInjectHash(__dirname);
   // Bottom-LEFT, highest priority: nearest the chat input, where eyes already are.
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100000);
   backItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99999);
@@ -1062,7 +1106,7 @@ function deactivate() {
   // A reading this window started ends with the window. One started elsewhere
   // (another window, auto-read) is not ours to cut off.
   if (child && child.exitCode === null) stopNow();
-  if (server) { server.close(); server = null; }
+  stopServer();
 }
 
 module.exports = {
@@ -1071,8 +1115,13 @@ module.exports = {
   __test: {
     live, onLive, liveConfig, fmtClock, flashTaskbar, panelHtml,
     setFlasher: f => { flasher = f; },
+    setRetryDelay: ms => { retryDelay = ms; },
+    retryTimer: () => retryTimer,
+    serverUp: () => !!server,
     liveSessions: () => liveSessions,
     liveItem: () => liveItem,
     port: () => PORT,
+    isThisWindow, plainLine, findScript,
+    injectHash: () => injectHash, setInjectHash: x => { injectHash = x; }, computeInjectHash, patchIsApplied,
   },
 };

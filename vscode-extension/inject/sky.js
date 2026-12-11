@@ -3,8 +3,10 @@
  * A quiet night sky behind the Claude Code chat, in dark themes only. It
  * says how full the chat is (more stars, then the Milky Way, then a warm and
  * a red tint) and whose turn it is (a soft floor light), and it marks a few
- * moments (a shooting star when a reply is done, a shower and an aurora when
- * the whole task list is done). See docs/DESIGN.md, "Part 4: the sky".
+ * moments (a shooting star when a reply is done and the status strip is not on
+ * screen, three meteors and an aurora when the whole task list is done). Each
+ * moment waits 1.6 s after its event, so the strip's own cue plays first: one
+ * cue at a time. See docs/DESIGN.md, "Part 4: the sky".
  *
  * Rules it keeps:
  * - Add, never replace. One layer of our own, `pointer-events: none` and
@@ -72,6 +74,7 @@
     dead = true;
     for (var k in timers) clearTimeout(Number(k));
     timers = {};
+    if (abortCtl) { try { abortCtl.abort(); } catch (e) {} abortCtl = null; }
     for (var i = 0; i < offs.length; i++) { try { offs[i](); } catch (e) {} }
     offs = [];
     for (var j = 0; j < watchers.length; j++) { try { watchers[j].disconnect(); } catch (e) {} }
@@ -218,17 +221,16 @@
     '#cra-sky .cra-flash.cra-err{animation:cra-dim .6s ease-in-out 1 both}' +
     '@keyframes cra-errw{0%{opacity:0}30%{opacity:1}70%{opacity:1}100%{opacity:0}}' +
     '@keyframes cra-dim{0%{opacity:1}30%{opacity:.6}70%{opacity:.6}100%{opacity:1}}' +
-    // Breathing while Claude thinks: 4 s, eased like a sine.
-    '#cra-sky.cra-breathe .cra-breath{animation:cra-breathe 4s ease-in-out infinite}' +
-    '@keyframes cra-breathe{0%,100%{opacity:.85}50%{opacity:1}}' +
     // The floor light: a soft ellipse whose centre sits on the composer's top
-    // edge (his turn) or just above the status strip (Claude's turn).
+    // edge (his turn) or on the status strip's top edge (Claude's turn). It
+    // holds still: the strip already breathes, and one cue at a time is enough.
     '#cra-sky .cra-floor{position:absolute;left:4%;right:4%;bottom:-48px;height:96px;transform:translateY(0);' +
       'transition:transform .4s cubic-bezier(.25,.8,.3,1)}' +
     '#cra-sky .cra-g{position:absolute;left:0;top:0;right:0;bottom:0;opacity:0;transition:opacity .4s ease}' +
-    glowCss('warm') + glowCss('think') + glowCss('work') + glowCss('wait', 1.35) +
-    '#cra-sky[data-glow="wait"] .cra-g-wait{animation:cra-amber 3.6s ease-in-out infinite}' +
-    '@keyframes cra-amber{0%,100%{opacity:.5}50%{opacity:1}}' +
+    // Claude's turn: a thinner, fainter light (56 px, peak alpha .20) that lights
+    // the strip's glass and not the reply line above it.
+    '#cra-sky .cra-g-think,#cra-sky .cra-g-work{top:20px;bottom:auto;height:56px}' +
+    glowCss('warm') + glowCss('think', 0.6) + glowCss('work', 0.6) + glowCss('wait', 1.35) +
     // Moments.
     '#cra-sky .cra-met{position:absolute;width:2px;height:2px;border-radius:50%;background:#fff;opacity:0;' +
       'box-shadow:0 0 0 1px rgba(255,255,255,.06),0 0 6px 1px rgba(255,255,255,.32);' +
@@ -275,9 +277,9 @@
     // Text scrolled under it: the constellation steps aside (hidden) until the spot is clear.
     '#cra-sky .cra-con.cra-hid{opacity:0;animation:none}' +
     // Hold still: while he types or speaks everything pauses; while Claude
-    // waits on him only the amber floor light moves.
+    // waits on him everything pauses too (the amber floor light is steady).
     '#cra-sky.cra-touch *,#cra-sky.cra-touch *::before{animation-play-state:paused !important}' +
-    '#cra-sky.cra-wait .cra-breath,#cra-sky.cra-wait .cra-flash>:not(.cra-floor),' +
+    '#cra-sky.cra-wait .cra-flash>:not(.cra-floor),' +
       '#cra-sky.cra-wait .cra-flash>:not(.cra-floor) *,#cra-sky.cra-wait .cra-flash>:not(.cra-floor) *::before' +
       '{animation-play-state:paused !important}' +
     '#cra-sky.cra-still *,#cra-sky.cra-still *::before{animation:none !important;transition:none !important}' +
@@ -365,6 +367,11 @@
     root.id = LAYER_ID;
     root.setAttribute('aria-hidden', 'true');
     var style = document.createElement('style');
+    // Carry the panel's nonce (as buttons.js does), so a nonce-only
+    // style-src still lets the sky's styles in.
+    var withNonce = document.querySelector('style[nonce],script[nonce]');
+    var nonce = withNonce && (withNonce.nonce || withNonce.getAttribute('nonce'));
+    if (nonce) { style.nonce = nonce; style.setAttribute('nonce', nonce); }
     style.textContent = CSS_TEXT;
     root.appendChild(style);
     parts.mood = div('cra-l cra-mood', root);
@@ -515,8 +522,10 @@
       var strip = findStrip();
       dy = 80;
       if (strip) {
+        // Centre on the strip's top edge + 8 px: the light sits on the
+        // strip's glass, not on the reply line just above it.
         var sr = strip.getBoundingClientRect();
-        if (sr.height > 0) dy = Math.round(layerBottom - (sr.top - 12));
+        if (sr.height > 0) dy = Math.round(layerBottom - (sr.top + 8));
       }
       dy = clamp(dy, 40, Math.max(40, layerSize().h * 0.8));
     }
@@ -566,10 +575,15 @@
 
   // ------------------------------------------------------------- moments
 
-  function moment(kind, id) {
-    if (!animOK() || touching) return;
-    if (live && live.phase === 'waiting') return;
+  // The strip's own cue (hop, confetti) comes first: a sky moment starts no
+  // earlier than this long after its event.
+  var CUE_GAP_MS = 1600;
+
+  function moment(kind, id, delay) {
     if (['reply-done', 'task-done', 'tasks-done', 'error'].indexOf(kind) < 0) return;
+    if (delay > 0) { later(function () { moment(kind, id, 0); }, delay, 'moments'); return; }
+    if (!root || !animOK() || touching) return;
+    if (live && live.phase === 'waiting') return;
     if (queue.length >= 4) queue.shift();
     queue.push({ kind: kind, id: id });
     if (!pumpTimer) pump();
@@ -584,32 +598,73 @@
     pumpTimer = later(pump, gap, 'moments');
   }
 
+  // How far each kind of meteor travels (its keyframes' translateX).
+  var TRAVEL = { 'cra-shoot': 500, 'cra-shower': 500, 'cra-spark': 170 };
+  // rotate(215deg) translateX(-d) moves the head by d along this direction.
+  var MET_DX = -Math.cos(215 * Math.PI / 180), MET_DY = -Math.sin(215 * Math.PI / 180);
+
+  // Would a meteor from (x, y) cross anything to read? 8 points along its
+  // path; points outside the layer do not count (nothing is drawn there).
+  function pathFree(x, y, dist, size) {
+    for (var i = 0; i < 8; i++) {
+      var t = i / 7, px = x + MET_DX * dist * t, py = y + MET_DY * dist * t;
+      if (px < 0 || py < 0 || px > size.w || py > size.h) continue;
+      if (!spotFree(px, py)) return false;
+    }
+    return true;
+  }
+
+  // A meteor on a clear path: up to 6 seeded start points, else none (null).
   function meteor(cls, r, size, delay, dur) {
-    var m = div('cra-met ' + cls, parts.fx);
-    m.style.left = Math.round(size.w * (-0.05 + r() * 0.75)) + 'px';
-    m.style.top = Math.round(size.h * (-0.04 + r() * 0.32)) + 'px';
-    if (delay) m.style.animationDelay = delay + 'ms';
-    if (dur) m.style.animationDuration = dur + 'ms';
-    return m;
+    var dist = TRAVEL[cls] || 500;
+    for (var tries = 0; tries < 6; tries++) {
+      var x = Math.round(size.w * (-0.05 + r() * 0.75));
+      var y = Math.round(size.h * (-0.04 + r() * 0.32));
+      if (!pathFree(x, y, dist, size)) continue;
+      var m = div('cra-met ' + cls, parts.fx);
+      m.style.left = x + 'px';
+      m.style.top = y + 'px';
+      if (delay) m.style.animationDelay = delay + 'ms';
+      if (dur) m.style.animationDuration = dur + 'ms';
+      return m;
+    }
+    return null;
+  }
+
+  // Is the status strip on screen? Then it already says "done" (it hops),
+  // and the sky keeps quiet.
+  function stripOnScreen() {
+    var s = findStrip();
+    if (!s) return false;
+    var b = s.getBoundingClientRect();
+    var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    return b.width > 0 && b.height > 0 && b.bottom > 0 && b.right > 0 && b.top < vh && b.left < vw;
   }
 
   function play(kind, id) {
     var size = layerSize();
     var r = mulberry32(SEED ^ hash(kind + ':' + id));
-    var made = [];
+    var made = [], m;
     if (kind === 'reply-done') {
-      made.push(meteor('cra-shoot', r, size, 0, 1200));
+      if (stripOnScreen()) return 0;
+      m = meteor('cra-shoot', r, size, 0, 1200);
+      if (!m) return 0;
+      made.push(m);
       dropLater(made, 1500);
       return 900;
     }
     if (kind === 'task-done') {
-      made.push(meteor('cra-spark', r, size, 0, 800));
+      m = meteor('cra-spark', r, size, 0, 800);
+      if (!m) return 0;
+      made.push(m);
       dropLater(made, 1000);
       return 450;
     }
     if (kind === 'tasks-done') {
-      for (var i = 0; i < 10; i++) {
-        made.push(meteor('cra-shower', r, size, Math.round(i * 290 + r() * 120), 1100 + Math.round(r() * 500)));
+      for (var i = 0; i < 3; i++) {
+        m = meteor('cra-shower', r, size, Math.round(i * 700 + r() * 200), 1100 + Math.round(r() * 500));
+        if (m) made.push(m);
       }
       made.push(div('cra-aurora', parts.fx));
       dropLater(made, 4900);
@@ -804,7 +859,6 @@
     toggle(root, 'cra-still', !moving);
     toggle(root, 'cra-touch', touching);
     toggle(root, 'cra-wait', phase === 'waiting' && !touching);
-    toggle(root, 'cra-breathe', phase === 'thinking' && moving && !touching);
     if (root.getAttribute('data-phase') !== phase) root.setAttribute('data-phase', phase);
     var n = starCount(pct), dust = dustCount(pct);
     if (n !== starN || dust !== starDust) drawStars(n, dust, true);
@@ -852,31 +906,54 @@
     pollTimer = later(poll, ms, 'poll');
   }
 
+  // A poll that takes longer than this counts as a failure, so polling can
+  // never hang on a request that does not come back.
+  var FETCH_TIMEOUT_MS = 4000;
+  var reqNo = 0, abortCtl = null, abortTimer = null;
+
   function poll() {
     pollTimer = null;
     if (!wanted()) return;
     if (isListening()) touch();
     if (root) layout();
     inflight = true;
+    var mine = ++reqNo;
+    var ctl = null;
+    try { ctl = typeof AbortController === 'function' ? new AbortController() : null; } catch (e) { ctl = null; }
+    abortCtl = ctl;
+    // Settle once: the reply, the failure, or the timeout, whichever is first.
+    function settled() {
+      if (dead || mine !== reqNo || !inflight) return false;
+      inflight = false;
+      abortTimer = cancel(abortTimer);
+      abortCtl = null;
+      return true;
+    }
+    function failed() {
+      if (!settled()) return;
+      fails++;                               // keep the last picture
+      schedule();
+    }
+    abortTimer = later(function () {
+      abortTimer = null;
+      if (ctl) { try { ctl.abort(); } catch (e) {} }
+      failed();
+    }, FETCH_TIMEOUT_MS, 'poll');
     var p;
     try {
-      p = fetch(SERVER + '/live?since=' + lastId, { mode: 'cors', cache: 'no-store' });
+      var opts = { mode: 'cors', cache: 'no-store' };
+      if (ctl) opts.signal = ctl.signal;
+      p = fetch(SERVER + '/live?since=' + lastId, opts);
     } catch (e) { p = Promise.reject(e); }
     Promise.resolve(p).then(function (r) {
       if (!r || r.ok === false) throw new Error('bad reply');
       return r.json();
     }).then(function (j) {
-      if (dead) return;
-      inflight = false;
+      if (!settled()) return;
       fails = 0;
       run(function () { onReply(j); });
       schedule();
-    }, function () {
-      if (dead) return;
-      inflight = false;
-      fails++;                               // keep the last picture
-      schedule();
-    });
+    }, failed);
   }
 
   function onReply(j) {
@@ -900,9 +977,10 @@
       var ev = events[i];
       if (!ev || typeof ev.id !== 'number' || ev.id <= lastId) continue;
       lastId = ev.id;
-      if (at - num(ev.at, 0) > STALE_MS) continue;
+      var age = at - num(ev.at, 0);
+      if (age > STALE_MS) continue;
       if (live && ev.session && live.session && ev.session !== live.session) continue;
-      moment(ev.kind, ev.id);
+      moment(ev.kind, ev.id, Math.max(0, CUE_GAP_MS - age));   // after the strip's own cue
     }
     if (top > lastId) lastId = top;
   }
@@ -919,6 +997,8 @@
   }
 
   function start() {
+    // The Sessions list page has no composer and no chat: no sky there.
+    if (window.IS_SESSION_LIST_ONLY === true) return;
     if (dead || !document.body) return;
     listen(document, 'input', onType, { capture: true, passive: true });
     listen(document, 'keydown', onType, { capture: true, passive: true });
@@ -940,6 +1020,7 @@
   }
 
   try {
+    if (window.IS_SESSION_LIST_ONLY === true) return;
     if (document.body) start();
     else listen(document, 'DOMContentLoaded', start);
   } catch (err) { die(err); }

@@ -1,0 +1,4 @@
+# Pictures and pages made by tools: GitHub folds them in diffs and language stats.
+# (A bare attribute is "set"; GitHub reads it the same as =true.)
+docs/preview/** linguist-generated
+*.png binary

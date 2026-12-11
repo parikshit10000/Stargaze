@@ -8,8 +8,11 @@ Writes dist/claude-read-aloud-button.vsix by default. A .vsix is a zip:
 extension.vsixmanifest + [Content_Types].xml + the files under extension/.
 The layout matches what vsce produced for 0.2.0 (README.md -> readme.md,
 LICENSE -> LICENSE.txt), so installing it updates the old one in place.
-Tests, tools and caches are left out.
+The repo's NOTICE (the credits) ships as NOTICE.txt. Tests, tools and caches
+are left out. Runs on Python 3.9 and later.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import pathlib
@@ -42,8 +45,8 @@ def collect(src: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
 
     need("package.json")
     need("extension.js")
-    if (src / "live-server.js").is_file():
-        out.append((src / "live-server.js", "extension/live-server.js"))
+    need("live-server.js")
+    need("find-plugin.js")
     need("patch-composer-button.py")
     for name in REQUIRED_INJECT:
         if not (src / "inject" / name).is_file():
@@ -54,6 +57,12 @@ def collect(src: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
     need("icon.png")
     need("README.md", "readme.md")
     need("LICENSE", "LICENSE.txt")
+    # The credits for the recipes and ideas we used live at the repo root.
+    notice = next((f for f in (src / "NOTICE", src.parent / "NOTICE") if f.is_file()), None)
+    if notice is None:
+        sys.exit(f"build_vsix: missing NOTICE (looked in {src} and {src.parent}) - "
+                 "the credits must ship. Not building.")
+    out.append((notice, "extension/NOTICE.txt"))
     return out
 
 

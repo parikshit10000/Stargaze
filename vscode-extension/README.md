@@ -36,4 +36,14 @@ install that first (it's the engine: voices, chunked playback, providers).
 
 Requires Python 3.9+ on your PATH.
 
+The extension finds the plugin's `speak.py` through Claude Code's own plugin
+records (a local-folder marketplace first, then the newest installed
+version, then a short look through the plugins folder). If it finds nothing,
+it says "Install the voice: claude plugin install read-aloud@claude-read-aloud"
+(add the marketplace first, as in step 1). Or set `claudeReadAloud.script` to
+the path of `speak.py`.
+
+Its local server (`127.0.0.1:48777`) answers only the Claude Code panel and
+programs on this machine. Web pages open in a browser are refused.
+
 [claude-read-aloud]: https://github.com/michaelpgifford/claude-read-aloud

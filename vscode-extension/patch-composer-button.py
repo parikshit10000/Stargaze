@@ -30,8 +30,17 @@ Why two edits (a webview is sandboxed):
 The mic is found at runtime by aria-label ("Voice dictation"), messages by
 data-testid="assistant-message" — never by CSS-module class names, which are
 hashes that change every rebuild.
+
+The marker at the top of the injection carries a short hash of the two inject
+files: `/* claude-read-aloud composer v6 <12 hex> */`. A file holding another
+hash (or none) is an older patch: it is restored from its backup and patched
+again, so new buttons or sky code reach the panel, and there is only ever one
+injection in the file.
 """
+from __future__ import annotations
+
 import argparse
+import hashlib
 import os
 import pathlib
 import re
@@ -40,10 +49,12 @@ import sys
 
 PORT = 48777
 SERVER = f"http://127.0.0.1:{PORT}"
-MARKER = "/* claude-read-aloud composer v6 */"
-# Any version of our own injection. The version in MARKER is what tells an
-# upgrade that the button in the file is the OLD one and has to go: appending a
-# second would leave two buttons, each with its own idea of what is playing.
+# The marker is MARKER_V6 + the inject files' hash + " */" (see marker()).
+MARKER_V6 = "/* claude-read-aloud composer v6"
+# Any version of our own injection. The version and hash in the marker are what
+# tell an upgrade that the button in the file is the OLD one and has to go:
+# appending a second would leave two buttons, each with its own idea of what
+# is playing.
 MARKER_ANY = "/* claude-read-aloud composer"
 FOREIGN = "/* claude-tts-button"        # a different local patch of the same files
 BACKUP_SUFFIX = ".cra-orig"
@@ -69,17 +80,45 @@ def _wrap(name: str, code: str) -> str:
             "console.warn('[claude-read-aloud] " + name + " stopped:', e); } catch (_) {} } })();\n")
 
 
-def build_injection(inject_dir: pathlib.Path = INJECT_DIR) -> str:
-    """MARKER + buttons.js + "\\n;" + sky.js, each wrapped on its own."""
-    parts = []
+def _inject_bytes(inject_dir: pathlib.Path) -> list[tuple[str, bytes]]:
+    out = []
     for name in INJECT_FILES:
         f = inject_dir / name
         if not f.is_file():
             raise InjectError(f"inject file missing: {f} - the companion extension "
                               "is incomplete; reinstall it. Nothing was changed.")
-        code = f.read_text(encoding="utf-8").replace("__SERVER__", SERVER)
+        out.append((name, f.read_bytes()))
+    return out
+
+
+def inject_hash(inject_dir: pathlib.Path = INJECT_DIR) -> str:
+    """sha256 of buttons.js then sky.js (raw bytes), first 12 hex characters.
+
+    extension.js computes the same from its own inject/ folder to tell whether
+    the panel already carries this version."""
+    h = hashlib.sha256()
+    for _, raw in _inject_bytes(inject_dir):
+        h.update(raw)
+    return h.hexdigest()[:12]
+
+
+def marker(h: str) -> str:
+    return f"{MARKER_V6} {h} */"
+
+
+def build_injection(inject_dir: pathlib.Path = INJECT_DIR) -> str:
+    """marker + buttons.js + "\\n;" + sky.js, each wrapped on its own."""
+    files = _inject_bytes(inject_dir)
+    h = hashlib.sha256()
+    parts = []
+    for name, raw in files:
+        h.update(raw)
+        # Newlines as text mode reads them (\r\n -> \n), the way it always was;
+        # the hash above is over the raw bytes.
+        code = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        code = code.replace("__SERVER__", SERVER)
         parts.append(_wrap(name, code))
-    injection = MARKER + "\n" + "\n;".join(parts)
+    injection = marker(h.hexdigest()[:12]) + "\n" + "\n;".join(parts)
     _syntax_check(injection)
     return injection
 
@@ -144,7 +183,15 @@ def status(ext: pathlib.Path) -> int:
     wv = (ext / "webview/index.js").read_text(encoding="utf-8", errors="replace")
     ej = (ext / "extension.js").read_text(encoding="utf-8", errors="replace")
     print(f"extension : {ext}")
-    injected = ("yes" if MARKER in wv
+    try:
+        current = marker(inject_hash()) in wv
+        known = True
+    except InjectError:
+        # Without the inject files there is no hash to compare: any v6 counts.
+        current = MARKER_V6 + " " in wv
+        known = False
+    injected = ("yes" if current and known
+                else "yes (version not checked: inject files missing)" if current
                 else "an older version — re-apply" if MARKER_ANY in wv else "NO")
     print(f"  button injected : {injected}")
     print(f"  csp widened     : {'yes' if SERVER in ej else 'NO'}")
@@ -152,7 +199,7 @@ def status(ext: pathlib.Path) -> int:
         print("  WARNING: a different patch of these files is present "
               "(claude-tts-button). Revert it with its own tool before applying this one.")
         return 2
-    return 0 if (MARKER in wv and SERVER in ej) else 1
+    return 0 if (current and SERVER in ej) else 1
 
 
 def apply(ext: pathlib.Path) -> None:
@@ -166,12 +213,32 @@ def apply(ext: pathlib.Path) -> None:
 
     # Build (and check) what goes in BEFORE touching anything: a missing or
     # broken inject file must leave both files exactly as they were.
-    injection = ""
-    if MARKER not in wv:
-        try:
-            injection = build_injection()
-        except InjectError as e:
-            sys.exit(f"  webview : {e}")
+    try:
+        injection = build_injection()
+    except InjectError as e:
+        sys.exit(f"  webview : {e}")
+    mark = injection.split("\n", 1)[0]
+
+    # Decide the webview's new text first too: every way this can refuse
+    # must refuse before the CSP is touched (never half a patch).
+    b = wv_path.with_suffix(wv_path.suffix + BACKUP_SUFFIX)
+    new_wv = None
+    older = False
+    if mark not in wv:
+        base = wv
+        if MARKER_ANY in wv:
+            # An older version, or the same version with other inject files.
+            # Start from the pristine file rather than cutting the old block
+            # out of 5MB of minified code by hand.
+            if not b.exists():
+                sys.exit("  webview : an older button is injected but its backup is "
+                         "gone — reinstall Claude Code, then run this again.")
+            base = b.read_text(encoding="utf-8", errors="replace")
+            if MARKER_ANY in base:
+                sys.exit("  webview : the backup itself holds an injection — reinstall "
+                         "Claude Code, then run this again. Nothing was changed.")
+            older = True
+        new_wv = base.rstrip() + "\n;" + injection
 
     if SERVER in ej:
         print("  csp     : already widened")
@@ -190,20 +257,13 @@ def apply(ext: pathlib.Path) -> None:
         ej_path.write_text(ej.replace(m.group(0), new, 1), encoding="utf-8")
         print(f"  csp     : widened via fallback anchor")
 
-    if MARKER in wv:
+    if new_wv is None:
         print("  webview : already injected")
     else:
-        b = wv_path.with_suffix(wv_path.suffix + BACKUP_SUFFIX)
-        if MARKER_ANY in wv:
-            # Start from the pristine file rather than cutting the old block
-            # out of 5MB of minified code by hand.
-            if not b.exists():
-                sys.exit("  webview : an older button is injected but its backup is "
-                         "gone — reinstall Claude Code, then run this again.")
-            wv = b.read_text(encoding="utf-8", errors="replace")
+        if older:
             print("  webview : older button removed")
         backup(wv_path)
-        wv_path.write_text(wv.rstrip() + "\n;" + injection, encoding="utf-8")
+        wv_path.write_text(new_wv, encoding="utf-8")
         print("  webview : buttons and sky injected")
 
 

@@ -25,16 +25,20 @@ by Michael Gifford (MIT). This fork is kept by
 | 🖍️ | **Follow-along highlight** | The word being read is highlighted in the chat, so your eyes can follow your ears. |
 | 🦀 | **Status strip** | "Working · 2:14", a bar with one piece per task, and a small pixel crab that shows the mood at a glance. |
 | 🧑‍🤝‍🧑 | **Helper cards** | One card per helper agent: what it does, its model, its time, its tokens and cost. |
-| 🌌 | **Sky** | A quiet star field behind the chat (dark themes only). More stars as the chat fills up. A shooting star when Claude finishes. |
+| 🌌 | **Sky** | A quiet star field behind the chat (dark themes only). More stars as the chat fills up. A soft green aurora when the whole task list is done. |
 | 🔔 | **Needs you** | When Claude waits for you, the status bar says so, and the taskbar button blinks once if the window is in the back. |
 
 ### The status strip
 
 Claude is working. The bar has one piece per task. The crab walks along it.
+With no task list, the strip says what Claude is doing in plain words, like
+"Reading extension.js". A command is never shown as typed.
 
 <img src="docs/preview/strip-working-7.png" alt="Status strip: Working, 2 minutes 14 seconds, task 4 of 7, writing tests" width="480">
 
 Claude is done. The bar is full and green. The strip says how long it took.
+After that, a quiet note stays until you write again: how long the last
+reply took and which files changed.
 
 <img src="docs/preview/strip-done.png" alt="Status strip: Done, took 2 minutes 14 seconds, 3 files changed" width="480">
 
@@ -46,8 +50,9 @@ the only clue:
 | Idle | grey | asleep, "z" |
 | Thinking | lilac | still, three thought dots |
 | Working | orange | walks the bar |
-| Needs you | amber | holds up a "!" sign |
-| Done | green | one small hop, tiny crown |
+| Needs you | amber | holds up a "!" sign; the strip says what to approve, like "OK to edit extension.js?" |
+| Done | green | one small hop, tiny crown, then still |
+| Stopped (you pressed Stop) | grey | holds up a pause sign; "Stopped · as you asked", never red |
 | Something went wrong | red | holds up an "x" sign |
 
 ### Helper cards
@@ -65,10 +70,12 @@ Milky Way when it is about 70% full. A warm tint near the limit.
 
 <img src="docs/preview/sky-ctx70.png" alt="Star field behind the chat at 70 percent full, with a faint Milky Way" width="480">
 
-When the whole task list is done, there is a short meteor shower and a
-soft green aurora. Then it goes still again.
+When the whole task list is done, a soft green aurora crosses the top,
+with up to three meteors where they cross no text. Then it goes still again.
+The sky waits until the strip's own "Done" hop is over: one thing moves at
+a time.
 
-<img src="docs/preview/sky-shower.png" alt="Meteor shower and green aurora after all tasks are done" width="480">
+<img src="docs/preview/sky-shower.png" alt="Green aurora after all tasks are done" width="480">
 
 The sky pauses while you type or talk to a dictation app. It never
 flashes, and it stops moving if your system asks for reduced motion.
@@ -115,7 +122,12 @@ Build the extension file, then install it:
    pick that file. (Or run `code --install-extension <file>.vsix`.)
 3. Reload the window.
 
-The extension finds the installed read-aloud plugin by itself.
+The extension finds the installed read-aloud plugin by itself. It reads
+Claude Code's own plugin list: a local-folder marketplace first, then the
+newest installed version. If it finds nothing, it says: "Install the voice:
+claude plugin install read-aloud@claude-read-aloud" (add the marketplace
+first, as in step 1). You can also set `claudeReadAloud.script` to the path
+of `speak.py`.
 
 ### 3. The in-chat buttons and the sky (one command)
 
@@ -141,7 +153,7 @@ part for the sky).
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `claudeReadAloud.sky.enabled` | on | Show the star sky behind the chat. |
-| `claudeReadAloud.sky.animations` | on | Let the sky move (meteors, breathing). Off = still stars only. |
+| `claudeReadAloud.sky.animations` | on | Let the sky move (meteors, light streaks). Off = still stars only. |
 | `claudeReadAloud.sky.dim` | 0 | Dim the sky, in percent (0 to 80). |
 | `claudeReadAloud.notify.statusBar` | on | Show "Needs you" and "Done" in the status bar. |
 | `claudeReadAloud.notify.flashTaskbar` | on | Blink the taskbar button once when Claude needs you and the window is in the back (Windows). |
@@ -171,9 +183,11 @@ A Claude Code update replaces the panel files, so the in-chat patch is gone.
 
 1. When VS Code starts, the companion extension checks the panel.
 2. If the patch is missing and you had it on, it puts it back by itself.
-3. It then asks you to **Reload Window**. Click it.
+3. It then says "Read-aloud panel extras updated. Reload to see them."
+   Click **Reload Window**.
 
-Until you reload, the in-chat buttons and the sky are missing. Everything
+The same happens once when a new version of this extension brings new
+buttons or sky code. Until you reload, the in-chat buttons and the sky are missing. Everything
 else keeps working: the hotkeys, the status bar button, and both mods.
 The mods use Claude Code's official mod API, so updates do not remove them.
 
@@ -183,6 +197,8 @@ Everything runs on your computer.
 
 - The status strip, helper cards and sky talk to each other only on your
   own machine, at `127.0.0.1:48777`. Nothing is sent to the internet.
+- Web pages open in your browser cannot use that local server: it answers
+  only the Claude Code panel and programs on your machine.
 - No model calls are made for the strip. The "mood" comes from simple word
   matching on your own message, on your computer.
 - The voice: the free voices (`system`, `kokoro`) run on your computer.
@@ -193,7 +209,8 @@ Everything runs on your computer.
 
 ## Tests
 
-The root `package.json` has scripts only. It has no dependencies.
+First run `npm install` once. It fetches jsdom, the one test tool the
+buttons and sky checks need. Then run `npm test`.
 
 | Command | What it checks |
 | --- | --- |
@@ -204,19 +221,13 @@ The root `package.json` has scripts only. It has no dependencies.
 | `npm run test:sky` | the sky script (jsdom) |
 | `npm run test:server` | the companion's local server routes |
 | `npm run test:patcher` | the patcher: build, apply to a fake copy, revert |
-| `npm run test:live` | end to end: real server, real sky, real strip, in Chromium; saves `docs/preview/live-*.png` |
-| `npm run preview` | draws every strip and card state to `docs/preview/`, plus one gallery page `docs/preview/index.html` (needs Chromium) |
+| `npm run test:live` | end to end: real server, real sky, real strip, in Chromium; saves `vscode-extension/test/out/live-*.png` (add `-- --update-docs` to refresh `docs/preview/live-*.png`) |
+| `npm run preview` | draws every strip and card state to `docs/preview/` (one picture per state, 320, 480 and 800 px wide stacked), plus one gallery page `docs/preview/index.html` (needs Chromium) |
 | `npm run build:vsix` | builds the companion extension's `.vsix` |
 
-**jsdom is not included.** The `test:buttons` and `test:sky` checks need
-it. Install it in any folder you like, then point `NODE_PATH` at that
-folder's `node_modules`:
-
-```
-NODE_PATH=/path/to/folder/node_modules npm run test:buttons
-```
-
-On Windows in PowerShell: `$env:NODE_PATH = "C:\path\to\folder\node_modules"`.
+The pictures (`npm run preview`, `npm run test:live`) need Chromium. They
+find Playwright's Chromium by themselves, or the one `CHROME_PATH` names.
+To get it: `npx playwright install chromium`.
 
 ---
 

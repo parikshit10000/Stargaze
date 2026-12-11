@@ -3,9 +3,12 @@
   A fake Claude Code panel for looking at the sky (inject/sky.js) without VS Code.
   Pick a state with the hash, for example:
     sky-demo.html#ctx=70&phase=working&helpers=run,run,done&event=tasks-done&typing=1&mood=bad&dim=0
-  A fake fetch plays the companion server. Screenshots (Chromium, 420x820):
-    chrome --headless --disable-gpu --hide-scrollbars --window-size=420,820
-           --virtual-time-budget=2400 --screenshot=out.png "file:///.../sky-demo.html#ctx=70"
+  strip=0 hides the status strip (as when the live-feedback mod is off): only then does
+  event=reply-done show its shooting star. Sky moments start 1.6 s after their event,
+  so give event shots a budget of 3000 or more and shot=<budget - 150>.
+  A fake fetch plays the companion server. Screenshots (Chromium only, 420x820):
+    chromium --headless --disable-gpu --hide-scrollbars --window-size=420,820
+             --virtual-time-budget=2400 --screenshot=out.png "file:///.../sky-demo.html#ctx=70"
 -->
 <html>
 <head>
@@ -118,6 +121,8 @@ all passed (42)</pre>
     return 'data:image/svg+xml,' + encodeURIComponent(svg);
   }
   document.getElementById('strip').src = strip(396);
+  // strip=0: no strip on screen, so the sky's reply-done meteor may play.
+  if (q.strip === '0') document.querySelector('.band').style.display = 'none';
 
   // The fake companion server.
   var ROLES = ['explorer', 'reviewer', 'tester', 'developer', 'designer', 'planner'];

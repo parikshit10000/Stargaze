@@ -71,6 +71,29 @@ export interface StripModel {
   filesChanged: number
   /** One short line for the error state ("A step failed: Bash"). */
   errorText?: string
+  /**
+   * thinking/working: plain words for what Claude is doing right now
+   * ("Reading extension.js", "Running the tests"). At most 60 characters.
+   * Never a raw command. Absent means today's look.
+   */
+  nowText?: string
+  /**
+   * waiting: what the wait is asking, in plain words ("OK to edit
+   * extension.js?", "OK to run: Run the tests?", "Claude asks: Which colour?").
+   * At most 80 characters. Absent means the plain "Needs you".
+   */
+  waitingText?: string
+  /**
+   * true while phase is 'idle' right after the person pressed Stop, until the
+   * next prompt or 20 s. Drawn calm and grey ("Stopped · as you asked"), never red.
+   */
+  stopped?: boolean
+  /**
+   * Basenames of the files changed this turn, in order, at most 8. Filled for
+   * done and for idle after a done (the receipt), cleared on the next prompt.
+   * Receipt rule: idle && !stopped && typeof lastTurnMs === 'number'.
+   */
+  changedFiles?: string[]
 }
 
 /** Events the sky reacts to with a one-off "moment". */
@@ -102,4 +125,10 @@ export interface LivePayload {
   turnStartedAt: number | null
   /** Set on the post that reports a moment; at most one per post. */
   event?: LiveEvent
+  /**
+   * While phase is 'waiting': what the wait is asking, in plain words
+   * (same text as StripModel.waitingText). The companion shows it in the
+   * status-bar tooltip. Never a raw command.
+   */
+  waitingText?: string
 }

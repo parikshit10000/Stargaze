@@ -9,6 +9,7 @@
 //                       settings, for the sky drawn inside the Claude Code panel
 
 const MAX_BODY = 60_000;              // bytes; the same cap every route has always had
+const DRAIN_CAP = 1_000_000;          // a too-big body is read and dropped up to here, then cut off
 const RING_SIZE = 50;                 // events kept for pollers that fell behind
 const STALE_MS = 30 * 60_000;         // no post for this long: there is no live state
 const MAX_SESSIONS = 64;              // sessions remembered by the duplicate guard
@@ -72,13 +73,18 @@ function createLive({ now = Date.now } = {}) {
   return { post, get, fresh };
 }
 
-// /live is for the sky inside the Claude Code panel (a vscode-webview://
-// page) and for the mod, which posts from Claude Code's own process with no
-// Origin. A web page open in a browser must not read it (it names the project
-// folder) or write it (a fake "Needs you" flashes the taskbar).
+// Every route is for the Claude Code panel (a vscode-webview:// page) or for
+// a local program: the mod posts from Claude Code's own process with no
+// Origin, and so do curl and other local tools. A web page open in a browser
+// on this machine must not use any of them: /speak and /speak-selection spend
+// paid voice credits, /words reads a reply out word by word, /live names the
+// project folder, and a fake "Needs you" would flash the taskbar.
 const WEBVIEW_ORIGIN = /^vscode-webview:\/\//i;
 const WEB_ORIGIN = /^(https?:|file:|null$)/i;
+const LOCAL_HOSTS = ['127.0.0.1', 'localhost', '[::1]'];
 
+// CORS is answered only for the panel's own origin. A web page gets no
+// Access-Control-Allow-Origin, so its browser refuses to hand it the reply.
 function liveCors(req) {
   const origin = req.headers.origin;
   const h = { 'Vary': 'Origin' };
@@ -90,11 +96,38 @@ function liveCors(req) {
   return h;
 }
 
-// A POST to /live must say it is JSON (so a browser has to ask first, and is
-// refused) and must not come from a web page.
-function livePostAllowed(req) {
+// The Host must name this machine and this server's own port. A web page that
+// points its own domain at 127.0.0.1 (DNS rebinding) is then same-origin with
+// us in the browser's eyes, but its requests still carry its own host name.
+function hostAllowed(req) {
+  const host = String(req.headers.host || '').toLowerCase();
+  const m = host.match(/^(\[[0-9a-f:.]*\]|[^:[\]]+)(?::(\d+))?$/);
+  if (!m || !LOCAL_HOSTS.includes(m[1])) return false;
+  const port = req.socket && req.socket.localPort;
+  return Number(m[2] || 80) === port;
+}
+
+// Who may use a route at all. Checked before routing, for every route and
+// every method, OPTIONS too.
+//  - Host: see hostAllowed.
+//  - Origin from a web page (http, https, file, or "null" for a sandboxed
+//    page): refused.
+//  - Sec-Fetch-Mode other than "cors": an <img>, a <form> or a link on a web
+//    page sends no Origin on a GET, but its browser marks the request
+//    "no-cors" or "navigate". The panel's buttons.js and sky.js always fetch
+//    with mode "cors". Programs that send neither header (the mod, curl)
+//    keep working.
+function requestAllowed(req) {
+  if (!hostAllowed(req)) return false;
   const origin = req.headers.origin;
   if (typeof origin === 'string' && origin && WEB_ORIGIN.test(origin)) return false;
+  const mode = req.headers['sec-fetch-mode'];
+  if (typeof mode === 'string' && mode && mode.toLowerCase() !== 'cors') return false;
+  return true;
+}
+
+// A POST to /live must also say it is JSON.
+function livePostAllowed(req) {
   const type = String(req.headers['content-type'] || '').toLowerCase();
   return /^application\/json\s*(;|$)/.test(type);
 }
@@ -109,21 +142,35 @@ function livePostAllowed(req) {
 //   onLive(payload, prev) called after a post is accepted (status bar, flash)
 function createHandler(d) {
   return function handle(req, res) {
-    const cors = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-    };
+    const cors = liveCors(req);
+    if (!requestAllowed(req)) { res.writeHead(403, cors); res.end(); return; }
     const url = req.url || '';
     const route = url.split('?')[0];
-    if (req.method === 'OPTIONS') { res.writeHead(204, route === '/live' ? liveCors(req) : cors); res.end(); return; }
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); res.end(); return; }
 
     const body = [];
     let size = 0;
-    req.on('data', c => { size += c.length; if (size <= MAX_BODY) body.push(c); });
+    let refused = false;
+    req.on('data', c => {
+      size += c.length;
+      if (refused) {
+        // Past the cap: stop reading altogether. Below it the rest is read
+        // and thrown away, so the sender gets the 413 cleanly (closing
+        // while it still sends makes it see a reset, not the answer).
+        if (size > DRAIN_CAP) req.destroy();
+        return;
+      }
+      if (size <= MAX_BODY) { body.push(c); return; }
+      // Too big: answer at once, keep nothing.
+      refused = true;
+      body.length = 0;
+      res.writeHead(413, { ...cors, 'Content-Length': '0' });
+      res.end();
+    });
     req.on('end', () => {
+      if (refused) return;
       const text = Buffer.concat(body).toString('utf8').trim();
-      if (route === '/live') { live(req, res, liveCors(req), url, text, size); return; }
+      if (route === '/live') { live(req, res, cors, url, text, size); return; }
       if (route === '/status') {
         res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
         res.end(JSON.stringify(d.status()));
@@ -185,4 +232,4 @@ function createHandler(d) {
   }
 }
 
-module.exports = { createLive, createHandler, MAX_BODY, RING_SIZE, STALE_MS, PHASES };
+module.exports = { createLive, createHandler, requestAllowed, MAX_BODY, RING_SIZE, STALE_MS, PHASES };

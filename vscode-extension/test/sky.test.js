@@ -1,12 +1,23 @@
-// jsdom checks for inject/sky.js. jsdom is not vendored:
+// jsdom checks for inject/sky.js. jsdom is a devDependency (npm install), or
 //   NODE_PATH=<folder with node_modules/jsdom> node vscode-extension/test/sky.test.js
-const { JSDOM } = require('jsdom');
+let JSDOM;
+try { ({ JSDOM } = require('jsdom')); } catch (e) {
+  if (e && e.code !== 'MODULE_NOT_FOUND') throw e;
+  console.log('SKIP: jsdom not installed. Run npm install.');
+  process.exit(process.env.CI ? 1 : 0);
+}
 const fs = require('fs');
 const path = require('path');
 const SRC = fs.readFileSync(path.join(__dirname, '..', 'inject', 'sky.js'), 'utf8')
   .split('__SERVER__').join('http://127.0.0.1:48777');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Look every 15 ms for up to `ms`: the first time `fn` holds, in ms after `from` (-1: never).
+const watch = async (fn, ms, from) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (fn()) return Date.now() - from; await sleep(15); }
+  return -1;
+};
 let fails = 0;
 const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) fails++; };
 
@@ -27,9 +38,13 @@ function payload(over) {
 // and bookkeeping of every timer and listener the script makes.
 function boot(opts) {
   opts = opts || {};
-  const dom = new JSDOM(PAGE.replace('__THEME__', opts.theme || 'vscode-dark'), { runScripts: 'outside-only', pretendToBeVisual: true });
+  let html = PAGE.replace('__THEME__', opts.theme || 'vscode-dark');
+  if (opts.nonce) html = html.replace('<div id="root">', '<script nonce="' + opts.nonce + '"></script><div id="root">');
+  if (opts.noForm) html = html.replace(/<form[\s\S]*<\/form>/, '');
+  const dom = new JSDOM(html, { runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window;
-  const t = { timers: new Set(), listeners: new Map(), ros: [], fetches: [] };
+  if (opts.sessionList) w.IS_SESSION_LIST_ONLY = true;
+  const t = { timers: new Set(), listeners: new Map(), ros: [], fetches: [], fetchOpts: [] };
   const st = w.setTimeout.bind(w), ct = w.clearTimeout.bind(w), si = w.setInterval.bind(w), ci = w.clearInterval.bind(w);
   w.setTimeout = (fn, ms) => { const id = st(() => { t.timers.delete(id); fn(); }, ms); t.timers.add(id); return id; };
   w.clearTimeout = id => { t.timers.delete(id); ct(id); };
@@ -56,13 +71,17 @@ function boot(opts) {
   const rect = (top, h) => ({ top, bottom: top + h, left: 0, right: 420, width: 420, height: h, x: 0, y: top });
   w.Element.prototype.getClientRects = function () { return [1]; };
   const form = w.document.getElementById('composer');
-  form.getBoundingClientRect = () => rect(t.formTop, 120);
-  w.document.getElementById('strip').getBoundingClientRect = () => rect(t.formTop - 76, 70);
+  if (form) form.getBoundingClientRect = () => rect(t.formTop, 120);
+  // t.stripTop: where the strip is (null = just above the composer).
+  t.stripTop = null;
+  w.document.getElementById('strip').getBoundingClientRect = () => rect(t.stripTop == null ? t.formTop - 76 : t.stripTop, 70);
   // The server: a reply built from `t.state`, `t.config`, `t.events`.
   t.state = payload(); t.config = { enabled: true, animations: true, dim: 0, flash: true }; t.events = []; t.nextId = 1;
   t.emit = (kind, ageMs) => t.events.push({ id: t.nextId++, kind, at: Date.now() - (ageMs || 0), session: 's1' });
-  w.fetch = (url) => {
+  w.fetch = (url, o) => {
     t.fetches.push(url);
+    t.fetchOpts.push(o || {});
+    if (t.hang) return new Promise(() => {});              // a request that never comes back
     if (t.down) return Promise.reject(new Error('down'));
     const since = +String(url).split('since=')[1] || 0;
     let reply = { state: t.state, events: t.events.filter(e => e.id > since), lastId: t.nextId - 1, config: t.config, now: Date.now() };
@@ -151,9 +170,10 @@ function boot(opts) {
     const sky = () => p.$('#cra-sky');
     ok(sky().dataset.floor === 'his' && sky().dataset.glow === 'warm', 'idle: warm floor light at the composer');
     p.t.state = payload({ phase: 'thinking' }); await sleep(1100);
-    ok(sky().dataset.floor === 'claude' && sky().dataset.glow === 'think' && sky().classList.contains('cra-breathe'),
-      'thinking: light moves up to the strip, sky breathes');
-    ok(p.$('#cra-sky .cra-floor').style.transform === 'translateY(-88px)', 'floor sits just above the strip: ' + p.$('#cra-sky .cra-floor').style.transform);
+    ok(sky().dataset.floor === 'claude' && sky().dataset.glow === 'think' && !sky().classList.contains('cra-breathe'),
+      'thinking: light moves up to the strip, the sky does not breathe (the strip does)');
+    // layer bottom 700, strip top 624: centre at 624 + 8 = 632, so 700 - 632 = 68 px up.
+    ok(p.$('#cra-sky .cra-floor').style.transform === 'translateY(-68px)', 'floor centre sits on the strip top edge + 8 px: ' + p.$('#cra-sky .cra-floor').style.transform);
     p.t.state = payload({ phase: 'working' }); await sleep(1100);
     ok(sky().dataset.glow === 'work' && !sky().classList.contains('cra-breathe'), 'working: coral light, no breathing');
     await sleep(3000);
@@ -161,6 +181,9 @@ function boot(opts) {
     p.t.state = payload({ phase: 'waiting', waitingFor: 'permission' }); await sleep(1100);
     ok(sky().dataset.floor === 'his' && sky().dataset.glow === 'wait' && sky().classList.contains('cra-wait'),
       'waiting: amber light at the floor, everything else held');
+    const amber = p.w.getComputedStyle(p.$('#cra-sky .cra-g-wait'));
+    ok(amber.opacity === '1' && (!amber.animationName || amber.animationName === 'none'),
+      'waiting: the amber light shows, and holds steady (opacity ' + amber.opacity + ', animation ' + (amber.animationName || 'none') + ')');
     ok(p.$$('#cra-sky .cra-streak').length === 0, 'waiting: streaks stop');
     p.t.state = payload({ phase: 'done', mood: 'bad' }); await sleep(1100);
     ok(sky().dataset.glow === 'warm' && p.$('#cra-sky .cra-mood').style.opacity === '0.85' && p.$('#cra-sky .cra-cool').style.opacity === '1',
@@ -174,53 +197,128 @@ function boot(opts) {
   {
     const p = boot(); await sleep(80);
     const count = s => p.$$('#cra-sky ' + s).length;
-    p.t.emit('reply-done'); await sleep(1100);
-    ok(count('.cra-met.cra-shoot') === 1, 'reply-done: one shooting star');
-    await sleep(1600);
-    ok(count('.cra-met') === 0, 'and it is gone after it falls');
+    const lastAt = () => p.t.events[p.t.events.length - 1].at;
+    // One cue at a time: every moment waits until 1.6 s after its event.
+    p.t.emit('reply-done');
+    ok(await watch(() => count('.cra-met') > 0, 3200, lastAt()) < 0, 'reply-done with the strip on screen: no meteor (the strip hops instead)');
     ok(/since=1$/.test(p.t.fetches[p.t.fetches.length - 1]), 'polls with since=lastId: ' + p.t.fetches[p.t.fetches.length - 1]);
+    p.t.stripTop = 2000;                       // the strip is off screen now
+    p.t.emit('reply-done');
+    const seen = await watch(() => count('.cra-met.cra-shoot') === 1, 3200, lastAt());
+    ok(seen >= 1595, 'reply-done, strip not on screen: one shooting star, not before 1.6 s after the event (' + seen + ' ms)');
+    await sleep(1700);
+    ok(count('.cra-met') === 0, 'and it is gone after it falls');
     await sleep(1100);
     ok(count('.cra-met') === 0, 'the same event never plays twice');
-    p.t.emit('task-done'); await sleep(1050);
-    ok(count('.cra-met.cra-spark') === 1 && count('.cra-met') === 1, 'task-done: one small spark');
+    p.t.emit('task-done');
+    const spark = await watch(() => count('.cra-met.cra-spark') === 1 && count('.cra-met') === 1, 3200, lastAt());
+    ok(spark >= 1595, 'task-done: one small spark, after the strip cue (' + spark + ' ms)');
     await sleep(1100);
-    p.t.emit('tasks-done'); await sleep(1050);
-    ok(count('.cra-met.cra-shower') === 10 && count('.cra-aurora') === 1, 'tasks-done: 10 meteors and an aurora');
+    p.t.emit('tasks-done');
+    const aur = await watch(() => count('.cra-aurora') === 1, 3200, lastAt());
+    ok(aur >= 1595, 'tasks-done: the aurora comes after the strip cue (' + aur + ' ms)');
+    ok(count('.cra-met.cra-shower') === 3 && count('.cra-met') === 3, 'tasks-done: exactly 3 meteors and an aurora (got ' + count('.cra-met') + ')');
     await sleep(5000);
     ok(count('.cra-met') === 0 && count('.cra-aurora') === 0, 'shower and aurora are gone afterwards');
-    // The dim lasts 700 ms and the poll comes any time in the next second, so
-    // watch for it instead of looking once (a single look was timing-flaky).
     p.t.emit('error');
-    let sawErr = false;
-    for (let i = 0; i < 30 && !sawErr; i++) {
-      await sleep(50);
-      sawErr = p.$('#cra-sky .cra-flash').classList.contains('cra-err') && p.$('#cra-sky .cra-errwash').classList.contains('cra-on');
-    }
-    ok(sawErr, 'error: one dim with a faint red wash');
+    const err = await watch(() => p.$('#cra-sky .cra-flash').classList.contains('cra-err') && p.$('#cra-sky .cra-errwash').classList.contains('cra-on'), 3200, lastAt());
+    ok(err >= 1595, 'error: one dim with a faint red wash, after the strip cue (' + err + ' ms)');
     await sleep(800);
     ok(!p.$('#cra-sky .cra-flash').classList.contains('cra-err'), 'error dim ends by itself');
-    p.t.emit('reply-done', 60000); await sleep(1100);
-    ok(count('.cra-met') === 0, 'a stale event (a minute old) plays nothing');
-    p.t.emit('helper-start'); p.t.emit('needs-you'); await sleep(1100);
-    ok(count('.cra-met') === 0, 'events without a moment play nothing');
+    p.t.emit('reply-done', 60000);
+    ok(await watch(() => count('.cra-met') > 0, 2800, Date.now()) < 0, 'a stale event (a minute old) plays nothing');
+    p.t.emit('helper-start'); p.t.emit('needs-you');
+    ok(await watch(() => count('.cra-met') > 0, 2800, Date.now()) < 0, 'events without a moment play nothing');
+    p.close();
+  }
+
+  // ---------------------------------------------------------------- meteors keep off the words
+  {
+    const p = boot(); await sleep(80);
+    p.t.stripTop = 2000;                       // strip off screen, so reply-done may play
+    const count = s => p.$$('#cra-sky ' + s).length;
+    const words = p.$('[data-testid="assistant-message"] p');
+    let looks = 0;
+    p.w.document.elementsFromPoint = () => { looks++; return [words, p.$('#root'), p.w.document.body]; };
+    p.t.emit('task-done'); p.t.emit('reply-done'); p.t.emit('tasks-done');
+    let most = 0;
+    const aur = await watch(() => { most = Math.max(most, count('.cra-met')); return count('.cra-aurora') === 1; }, 3500, Date.now());
+    await sleep(300); most = Math.max(most, count('.cra-met'));
+    ok(most === 0 && looks > 0, 'text everywhere: task-done, reply-done and tasks-done make no meteor (' + most + ' made, ' + looks + ' looks)');
+    ok(aur > 0, 'the aurora still plays (it sits up top, soft and blurred)');
+    await sleep(5000);
+    p.w.document.elementsFromPoint = () => [];
+    p.t.emit('task-done');
+    ok(await watch(() => count('.cra-met.cra-spark') === 1, 3200, Date.now()) > 0, 'a clear sky: one meteor is made');
     p.close();
   }
 
   // ---------------------------------------------------------------- reduced motion / animations off
   {
     const p = boot({ reduce: true }); await sleep(80);
-    p.t.state = payload({ phase: 'working' }); p.t.emit('reply-done'); p.t.emit('tasks-done'); await sleep(1100);
-    ok(p.$('#cra-sky').classList.contains('cra-still') && p.$$('#cra-sky .cra-met,#cra-sky .cra-aurora').length === 0,
-      'reduced motion: no meteors, no aurora');
-    await sleep(3200);
+    p.t.stripTop = 2000;                       // strip off screen: only reduced motion holds the meteor back
+    p.t.state = payload({ phase: 'working' }); p.t.emit('reply-done'); p.t.emit('tasks-done');
+    ok(await watch(() => p.$$('#cra-sky .cra-met,#cra-sky .cra-aurora').length > 0, 2600, Date.now()) < 0 &&
+      p.$('#cra-sky').classList.contains('cra-still'), 'reduced motion: no meteors, no aurora');
+    await sleep(1700);
     ok(p.$$('#cra-sky .cra-streak').length === 0, 'reduced motion: no streaks');
     p.t.state = payload({ phase: 'thinking', contextPct: 97 }); await sleep(1100);
     ok(!p.$('#cra-sky').classList.contains('cra-breathe') && +p.$('#cra-sky .cra-red').style.opacity > 0 && p.stars() === 266,
       'reduced motion: no breathing, but tints and stars stay');
     p.close();
     const q = boot(); await sleep(80);
-    q.t.config = Object.assign({}, q.t.config, { animations: false }); q.t.emit('reply-done'); await sleep(1100);
-    ok(q.$$('#cra-sky .cra-met').length === 0 && q.$('#cra-sky').classList.contains('cra-still'), 'animations:false: no meteors either');
+    q.t.stripTop = 2000;
+    q.t.config = Object.assign({}, q.t.config, { animations: false }); q.t.emit('reply-done');
+    ok(await watch(() => q.$$('#cra-sky .cra-met').length > 0, 2600, Date.now()) < 0 && q.$('#cra-sky').classList.contains('cra-still'),
+      'animations:false: no meteors either');
+    q.close();
+  }
+
+  // ---------------------------------------------------------------- the Sessions list page
+  {
+    const p = boot({ sessionList: true, noForm: true }); await sleep(3000);
+    ok(!p.$('#cra-sky') && p.t.fetches.length === 0, 'Sessions list page (IS_SESSION_LIST_ONLY): no sky, no fetch after 3 s');
+    ok(p.t.liveListeners() === 0 && p.t.timers.size === 0, 'Sessions list page: no listeners, no timers');
+    p.close();
+  }
+
+  // ---------------------------------------------------------------- a request that never comes back
+  {
+    const p = boot(); p.t.hang = true; await sleep(80);
+    const first = p.t.fetchOpts[0];
+    ok(p.t.fetches.length === 1 && first.signal && !first.signal.aborted, 'hung request: one fetch, with an abort signal');
+    await sleep(3600);
+    ok(p.t.fetches.length === 1, 'still the one fetch before 4 s');
+    const t0 = Date.now();
+    const again = await watch(() => p.t.fetches.length >= 2, 2400, t0 - 3680);
+    ok(again > 0 && again <= 6000 && first.signal.aborted, 'after 4 s it is aborted and a second fetch follows within about 6 s (' + again + ' ms)');
+    // A thrown error while a request hangs: the request is aborted too.
+    const bad = p.$('#input');
+    bad.closest = () => { throw new Error('boom'); };
+    bad.dispatchEvent(new p.w.Event('input', { bubbles: true }));
+    const cur = p.t.fetchOpts[p.t.fetchOpts.length - 1];
+    ok(cur.signal && cur.signal.aborted && p.t.timers.size === 0, 'switching itself off aborts the request in flight');
+    p.close();
+    const q = boot(); await sleep(5200);
+    ok(q.t.fetches.length >= 4 && q.t.fetchOpts.every(o => o.signal && !o.signal.aborted) && q.t.timers.size <= 2,
+      'normal replies: never aborted, no timeouts left over (' + q.t.fetches.length + ' fetches, ' + q.t.timers.size + ' timers)');
+    q.close();
+  }
+
+  // ---------------------------------------------------------------- nonce and the calm stylesheet
+  {
+    const p = boot({ nonce: 'abc' }); await sleep(80);
+    const st = p.$('#cra-sky style');
+    ok(st.nonce === 'abc' && st.getAttribute('nonce') === 'abc', "the sky's style carries the panel's nonce: " + st.nonce);
+    const css = st.textContent;
+    ok(!/cra-amber/.test(css) && !/cra-breathe/.test(css), "stylesheet: no 'cra-amber' pulse and no 'cra-breathe' breathing");
+    ok(/#cra-sky \.cra-g-think,#cra-sky \.cra-g-work\{[^}]*height:56px/.test(css), 'think/work floor light is 56 px tall');
+    const alpha = name => +(css.match(new RegExp('\\.cra-g-' + name + '\\{background:radial-gradient\\(closest-side,rgba\\(\\d+,\\d+,\\d+,([\\d.]+)\\)')) || [])[1];
+    ok(alpha('think') <= 0.2 && alpha('work') <= 0.2, 'think/work light peaks at alpha <= .2 (' + alpha('think') + ', ' + alpha('work') + ')');
+    ok(/#cra-sky\[data-glow="wait"\] \.cra-g-wait\{opacity:1\}/.test(css) && alpha('wait') > 0.3, 'the amber light keeps its strength (' + alpha('wait') + ')');
+    p.close();
+    const q = boot(); await sleep(80);
+    ok(!q.$('#cra-sky style').hasAttribute('nonce'), 'no nonce in the page: none added');
     q.close();
   }
 
@@ -260,8 +358,10 @@ function boot(opts) {
     type();
     const sky = p.$('#cra-sky');
     ok(sky.classList.contains('cra-touch') && sky.dataset.floor === 'his' && sky.dataset.glow === 'warm', 'typing: everything holds, his-turn light shows');
+    p.t.stripTop = 2000;                       // strip off screen: only typing holds the meteor back
     p.t.emit('reply-done'); await sleep(1100); type();
-    ok(p.$$('#cra-sky .cra-met').length === 0, 'typing: moments are dropped');
+    ok(await watch(() => p.$$('#cra-sky .cra-met').length > 0, 1000, Date.now()) < 0, 'typing: moments are dropped (even ones still waiting their 1.6 s)');
+    type();
     await sleep(800); type(); await sleep(800);
     ok(sky.classList.contains('cra-touch'), 'still held while keys keep coming');
     await sleep(1000);

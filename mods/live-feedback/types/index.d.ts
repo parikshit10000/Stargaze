@@ -58,6 +58,14 @@ export type LiveState = {
   turn: number
   /** The turn in which the Helpers pane was last opened by this mod. */
   paneTurn: number
+  /** Plain words for what Claude is doing now ("Reading extension.js"); never a raw command. */
+  nowText?: string
+  /** When nowText was set (ms since epoch): a newer phrase waits until it is 1.5 s old. */
+  nowAt?: number
+  /** While waiting: what the wait asks ("OK to edit extension.js?"). */
+  waitingText?: string
+  /** The person pressed Stop: a calm, grey idle until the next prompt or 20 s. */
+  stopped?: boolean
 }
 
 declare module 'claude-code' {
@@ -65,7 +73,8 @@ declare module 'claude-code' {
     'live-feedback': {
       live: Shaped<LiveState>
       helpers: Shaped<LiveHelper[]>
-      /** A one-second tick, read only by the terminal band for its timer. */
+      /** A one-second tick, read by the terminal band for its timer, and by the
+       *  drawn band while Done, for its one redraw after the hop. */
       tick: number
       /** Helper counts for the band: written only when a count moves, so a
        *  helper's token refresh does not redraw the strip. */

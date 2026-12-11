@@ -31,7 +31,7 @@ const INK4 = '#7D8392'     // not reached yet (about 4.3:1)
 const GLASS = '#14161E'
 
 type Out = { svg: string; alt: string; height: number }
-export type Pose = 'asleep' | 'listening' | 'thinking' | 'working' | 'waiting' | 'done' | 'error' | 'sad'
+export type Pose = 'asleep' | 'listening' | 'thinking' | 'working' | 'waiting' | 'done' | 'error' | 'sad' | 'stopped'
 
 // ---------------------------------------------------------------- numbers
 
@@ -116,9 +116,15 @@ function clean(v: unknown, maxChars = 300): string {
   return a.length > maxChars ? a.slice(0, maxChars).join('') : s
 }
 
-/** XML-escape with the five named references only (the Svg scrub allows no others). */
+/**
+ * XML-escape with the five named references only (the Svg scrub allows no
+ * others). Text that reads like a CSS animation declaration ("animation: x")
+ * gets an invisible word joiner after "animatio", so the panel does not take a
+ * still picture for a moving one (see quietCss).
+ */
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+    .replace(/(animatio)(n(?:-[a-z-]{1,24})?\s*:)/gi, '$1⁠$2')
 }
 
 /**
@@ -263,13 +269,20 @@ function pixels(rows: string[], top: number, pal: Record<string, string>, p: num
   return out
 }
 
-/** A small sign held up beside the crab: "!" (waiting) or "x" (error). */
-function sign(kind: '!' | 'x', p: number): string {
+/** A small sign held up beside the crab: "!" (waiting), "x" (error) or a pause sign (stopped). */
+function sign(kind: '!' | 'x' | 'pause', p: number): string {
   const x = 12 * p - 1
   const w = 12
   const h = 13
   const y = 2 * p - h
-  const pole = `<rect x="${n2(x + 1)}" y="${n2(y + h - 1)}" width="1.6" height="${n2(p * 1.5 + 2)}" fill="#C8B9A6"/>`
+  const pole = `<rect x="${n2(x + 1)}" y="${n2(y + h - 1)}" width="1.6" height="${n2(p * 1.5 + 2)}" fill="${kind === 'pause' ? '#A9AEB7' : '#C8B9A6'}"/>`
+  if (kind === 'pause') {
+    // two bars, the same frame and size as the "!" sign, all in calm grey
+    return pole +
+      `<rect x="${n2(x)}" y="${n2(y)}" width="${w}" height="${h}" rx="2" fill="#EEF0F3" stroke="#8A8F98" stroke-width="1.2"/>` +
+      `<rect x="${n2(x + 3.3)}" y="${n2(y + 3)}" width="2.2" height="7" rx=".6" fill="#4E5461"/>` +
+      `<rect x="${n2(x + 6.5)}" y="${n2(y + 3)}" width="2.2" height="7" rx=".6" fill="#4E5461"/>`
+  }
   if (kind === '!') {
     return pole +
       `<rect x="${n2(x)}" y="${n2(y)}" width="${w}" height="${h}" rx="2" fill="#FFF7E8" stroke="#E0A23A" stroke-width="1.2"/>` +
@@ -336,6 +349,9 @@ function crab(pose: Pose, colour: string, p: number, costume: Role | null, motio
   } else if (pose === 'error') {
     inner = body('think')
     extra = sign('x', p)
+  } else if (pose === 'stopped') {
+    inner = body('stand')
+    extra = sign('pause', p)
   } else if (pose === 'done') {
     inner = body('stand') + (costume ? '' : pixels(CROWN.rows, CROWN.top, CROWN.pal, p))
     if (motion) {
@@ -380,9 +396,73 @@ function crabCss(walk: number, t: number): string {
 const RM = '@media (prefers-reduced-motion: reduce){*:not(.tso):not(.tst):not(.tmo):not(.tmt):not(.tsh){animation:none !important}}'
 const BASE_CSS = 'text{font-family:"Segoe UI",system-ui,-apple-system,sans-serif;white-space:pre}.b{font-weight:700}.s6{font-weight:600}'
 
+/** Top-level CSS rules, split by brace depth ("@keyframes x{from{..}to{..}}" stays one rule). */
+function cssRules(css: string): string[] {
+  const out: string[] = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < css.length; i++) {
+    const c = css.charAt(i)
+    if (c === '{') depth++
+    else if (c === '}' && depth > 0 && --depth === 0) {
+      out.push(css.slice(start, i + 1))
+      start = i + 1
+    }
+  }
+  if (start < css.length) out.push(css.slice(start))
+  return out
+}
+
+/** Keyframe names in one rule's `animation:` / `animation-name:` values (commas inside brackets do not split). */
+function animNames(decl: string): string[] {
+  const out: string[] = []
+  for (const m of decl.matchAll(/animation(?:-name)?\s*:\s*([^;}]+)/g)) {
+    let depth = 0
+    let cur = ''
+    for (const c of m[1] ?? '') {
+      if (c === '(') depth++
+      if (c === ')') depth--
+      if (c === ',' && depth === 0) { out.push(cur); cur = '' } else cur += c
+    }
+    out.push(cur)
+  }
+  return out.map((s) => s.trim().split(/\s+/)[0] ?? '').filter(Boolean)
+}
+
+/**
+ * Only the motion a picture really uses. The panel takes any Svg whose text
+ * holds an `animation:` declaration (or <animate>/<set>) for a moving one: it
+ * repaints it every 33 ms, allows only a few per mod, and may pause a mod's
+ * motion after a slow frame. So a rule that animates is kept only when one
+ * of its classes is on an element, and a @keyframes only when a kept rule
+ * names it. Rules that do not animate, and @media, are kept as they are.
+ */
+function quietCss(css: string, markup: string): string {
+  const used = new Set<string>()
+  for (const m of markup.matchAll(/\sclass="([^"]*)"/g)) for (const c of (m[1] ?? '').split(/\s+/)) if (c) used.add(c)
+  const rules = cssRules(css)
+  const sel = (r: string): string => r.slice(0, Math.max(0, r.indexOf('{'))).trim()
+  const names = new Set<string>()
+  const keep = rules.map((r) => {
+    const s = sel(r)
+    if (s.startsWith('@keyframes')) return false // decided below
+    if (s.startsWith('@')) return true
+    const decl = r.slice(r.indexOf('{'))
+    if (!/animation/i.test(decl)) return true
+    const classes = Array.from(s.matchAll(/\.([\w-]+)/g), (m) => m[1] ?? '')
+    const on = classes.length === 0 || classes.some((c) => used.has(c))
+    if (on) for (const k of animNames(decl)) names.add(k)
+    return on
+  })
+  return rules.filter((r, i) => {
+    const s = sel(r)
+    return s.startsWith('@keyframes') ? names.has(s.slice(10).trim()) : keep[i]
+  }).join('')
+}
+
 function doc(W: number, H: number, defs: string, css: string, body: string): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}">` +
-    `<style>${BASE_CSS}${css}${RM}</style><defs>${defs}</defs>${body}</svg>`
+    `<style>${BASE_CSS}${quietCss(css, defs + body)}${RM}</style><defs>${defs}</defs>${body}</svg>`
 }
 
 /** Glass card parts: glow blur, colour wash, top sheen. */
@@ -486,11 +566,37 @@ function taskLine(tasks: Task[], phase: Phase): [string, string] {
   return [`${done} of ${n} done`, next && phase !== 'done' ? `Next: ${next.label}` : '']
 }
 
+/**
+ * Done, no task list: "Changed extension.js, speak.py +1" (as many names as
+ * fit in `max` px, "+N" for the rest), or "No files changed".
+ */
+function receiptLine(names: string[], total: number, x: number, y: number, size: number, max: number): string {
+  const at = `x="${n2(x)}" y="${n2(y)}" font-size="${size}"`
+  if (total <= 0) return `<text ${at} fill="${INK3}">No files changed</text>`
+  const headW = textWidth('Changed', size, true) + textWidth(' ', size)
+  const more = (k: number): string => (total > k ? ` +${total - k}` : '')
+  let k = names.length
+  let shown = ''
+  for (; k >= 1; k--) {
+    const s = names.slice(0, k).join(', ')
+    if (headW + textWidth(s, size) + textWidth(more(k), size) <= max) { shown = s; break }
+  }
+  if (!shown && names.length) {
+    k = 1
+    shown = fit(names[0] ?? '', size, false, max - headW - textWidth(more(1), size))
+  }
+  if (!shown) return `<text ${at} fill="${INK2}">${esc(fit(`${plural(total, 'file', 'files')} changed`, size, false, max))}</text>`
+  return `<text ${at}><tspan class="s6" fill="${INK}">Changed</tspan><tspan fill="${INK2}"> ${esc(shown)}</tspan>` +
+    (more(k) ? `<tspan fill="${INK3}">${esc(more(k))}</tspan>` : '') + '</text>'
+}
+
 export function stripSvg(m: StripModel, o: { width: number }): Out {
   const W = clampW(o?.width)
   const mm = (m ?? {}) as Partial<StripModel>
   const phase: Phase = PHASES.includes(mm.phase as Phase) ? (mm.phase as Phase) : 'idle'
-  const bad = mm.mood === 'bad' && (phase === 'idle' || phase === 'thinking' || phase === 'working')
+  // Stopped (the person pressed Stop): calm grey, never red, whatever the mood.
+  const stopped = phase === 'idle' && mm.stopped === true
+  const bad = !stopped && mm.mood === 'bad' && (phase === 'idle' || phase === 'thinking' || phase === 'working')
   const col = STATE_COLOURS[bad ? 'bad' : phase]
   const wide = W >= 560
   const p = W >= 400 ? 3 : 2.5
@@ -500,20 +606,48 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
   const total = Math.max(running, Math.round(num(mm.helpers?.total)))
   const start = mm.turnStartedAt
   const elapsed = typeof start === 'number' && Number.isFinite(start) ? Math.max(0, (num(mm.now) - start) / 1000) : 0
-  const files = Math.max(0, Math.round(num(mm.filesChanged)))
+  // Changed files by name (basenames, each once), when the model gives the list.
+  const fileList = Array.isArray(mm.changedFiles)
+    ? Array.from(new Set(mm.changedFiles.map((f) => clean(f, 200).split('/').pop() ?? '').filter(Boolean)))
+    : null
+  const files = Math.max(0, Math.round(num(mm.filesChanged)), fileList ? fileList.length : 0)
   const tasks = cleanTasks(mm.tasks)
   const steps = (Array.isArray(mm.stepsSeen) ? mm.stepsSeen : []).filter((s) => STEPS.includes(s))
   const step: Step | null = STEPS.includes(mm.step as Step) ? (mm.step as Step) : null
+  const lastTook = typeof mm.lastTurnMs === 'number' && Number.isFinite(mm.lastTurnMs) ? Math.max(0, mm.lastTurnMs) : null
+  // After a reply, the quiet strip keeps a short receipt until the next prompt.
+  const receipt = phase === 'idle' && !stopped && lastTook != null
+  // What Claude is doing, in plain words (line 2 when there is no task list).
+  const nowText = phase === 'thinking' || phase === 'working' ? clean(mm.nowText, 200) : ''
+  const narr = tasks ? '' : nowText || (phase === 'thinking' ? 'Reading your message' : '')
+  // What the wait is about, and where to answer.
+  const waitingText = phase === 'waiting' ? clean(mm.waitingText, 200) : ''
+  const askLine = waitingText
+    ? mm.waitingFor === 'permission' ? 'Choose Yes or No in the chat' : mm.waitingFor === 'question' ? 'Pick an answer in the chat' : ''
+    : ''
+  // Done with no task list: which files changed, in place of the step labels.
+  const filesLine = phase === 'done' && !tasks && fileList != null
 
   // ---- words
   let title = ''
   let detail = ''
-  if (phase === 'idle') { title = 'Ready'; detail = 'your turn' }
+  let tails: string[] = [] // quiet extra words on the one-line strip, longest first; dropped when they do not fit
+  if (phase === 'idle') {
+    if (stopped) {
+      title = 'Stopped'; detail = 'as you asked'; tails = ['nothing is lost']
+    } else {
+      title = 'Ready'; detail = 'your turn'
+      if (receipt) {
+        const last = `last: ${fmtClock(lastTook ?? 0)}`
+        tails = files > 0 ? [`${last} · ${plural(files, 'file', 'files')} changed`, last] : [last]
+      }
+    }
+  }
   if (phase === 'thinking') title = 'Thinking'
   if (phase === 'working') title = 'Working'
   if (phase === 'waiting') {
     title = 'Needs you'
-    detail = mm.waitingFor === 'permission' ? 'approve a step' : mm.waitingFor === 'question' ? 'answer a question' : 'take a look'
+    detail = waitingText || (mm.waitingFor === 'permission' ? 'approve a step' : mm.waitingFor === 'question' ? 'answer a question' : 'take a look')
   }
   if (phase === 'done') {
     title = 'Done'
@@ -530,20 +664,36 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
   const chipText = running > 0 ? plural(running, 'helper', 'helpers') : total > 0 && phase !== 'idle' ? `${plural(total, 'helper', 'helpers')} done` : ''
 
   // ---- alt (full words, not cut)
+  const named = (): string => {
+    const list = fileList ?? []
+    if (!list.length) return files > 0 ? plural(files, 'file', 'files') : ''
+    return list.join(', ') + (files > list.length ? ` and ${files - list.length} more` : '')
+  }
   let line2Alt = ''
   if (phase !== 'idle') {
-    if (tasks) {
+    if (askLine) {
+      line2Alt = ''
+    } else if (narr) {
+      line2Alt = narr
+    } else if (tasks) {
       const [a, b] = taskLine(tasks, phase)
       line2Alt = b ? `${a}: ${b}` : a
+    } else if (filesLine) {
+      line2Alt = files > 0 ? `Changed ${named()}` : 'No files changed'
     } else if (steps.length || step) {
       line2Alt = `Steps: ${STEPS.filter((s) => steps.includes(s) || s === step).map((s) => STEP_LABEL[s]).join(', ')}`
     }
   }
-  const altParts = [`${title}${detail ? ` · ${detail}` : ''}${inlineTimer || phase === 'waiting' ? `, ${clockText} so far` : ''}`]
+  // "Needs you · OK to edit a.js? Choose Yes or No in the chat, 2:14 so far."
+  const ask = askLine ? `${/[?.!:…]$/.test(detail) ? ' ' : '. '}${askLine}` : ''
+  const altParts = [`${title}${detail ? ` · ${detail}` : ''}${ask}${inlineTimer || phase === 'waiting' ? `, ${clockText} so far` : ''}`]
+  if (stopped) altParts.splice(0, 1, 'Stopped, as you asked', 'Nothing is lost', 'Say what to do next')
+  if (receipt) altParts.push(`Last reply took ${fmtClock(lastTook ?? 0)}${files > 0 ? ` and changed ${named()}` : ''}`)
+  if (narr && stepError) altParts.push(narr)
   if (stepError) altParts.push(stepError)
   else if (line2Alt) altParts.push(line2Alt)
   if (running > 0) altParts.push(`${plural(running, 'helper', 'helpers')} working`)
-  else if (total > 0) altParts.push(`${plural(total, 'helper', 'helpers')} finished`)
+  else if (total > 0 && !stopped) altParts.push(`${plural(total, 'helper', 'helpers')} finished`)
   if (bad) altParts.push('Things seem hard right now')
   const alt = clean(`Claude status: ${altParts.join('. ')}.`, 400)
 
@@ -591,8 +741,14 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
   const errorLine2 = phase === 'error' && !!detail && detailT !== detail
   if (errorLine2) detailT = ''
   if (detailT) used += sepW1 + textWidth(detailT, fs1)
+  // the quiet tail ("· nothing is lost", "· last: 2:14 · 3 files changed"): whole, shorter, or not at all
+  const tailT = detailT === detail ? tails.find((t) => used + sepW1 + textWidth(t, fs1) <= avail) ?? '' : ''
   let line1 = `<text x="${x0}" y="${y1}" font-size="${fs1}"><tspan class="b" fill="${INK}">${esc(titleT)}</tspan>`
   if (detailT) line1 += `<tspan fill="${INK3}">${esc(sep)}</tspan><tspan fill="${INK2}">${esc(detailT)}</tspan>`
+  if (tailT) {
+    line1 += `<tspan fill="${INK3}">${esc(sep + tailT)}</tspan>`
+    used += sepW1 + textWidth(tailT, fs1)
+  }
   if (inlineTimer && titleT === title) {
     line1 += `<tspan fill="${INK3}">${esc(sep)}</tspan></text>`
     const t = timer(x0 + used + sepW1, y1, fs1, elapsed, '#DADDE3')
@@ -606,9 +762,10 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
 
   // ---- idle: one quiet line, crab asleep at the right
   if (idle) {
-    const pose: Pose = bad ? 'sad' : 'asleep'
+    const pose: Pose = stopped ? 'stopped' : bad ? 'sad' : 'asleep'
     const cx = Math.max(textEnd + 10, right - slot + 2)
-    const cy = H - M - 6 - 8 * p
+    // the standing crab (stopped) sits a little lower so its sign clears the top edge
+    const cy = H - M - (stopped ? 4 : 6) - 8 * p
     body += line1 + chipSvg + `<g transform="translate(${n2(cx)},${n2(cy)})">${crab(pose, CRAB_ORANGE, p, null, false)}</g>`
     return { svg: doc(W, H, defs, css, body), alt, height: H }
   }
@@ -735,6 +892,13 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
       `<text x="${n2(x0 + 2 * r + 7)}" y="${y2}" font-size="${fs2}" fill="${lighten(STATE_COLOURS.error, 0.55)}">${esc(fit(stepError, fs2, false, right2 - x0 - 2 * r - 7))}</text>`
   } else if (errorLine2) {
     line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" fill="${lighten(STATE_COLOURS.error, 0.55)}">${esc(fit(detail, fs2, false, x1 - x0))}</text>`
+  } else if (askLine) {
+    // where to answer, beside the running timer
+    line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" class="s6" fill="${INK}">${esc(fit(askLine, fs2, true, right2 - x0))}</text>`
+  } else if (narr) {
+    line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" fill="${INK2}">${esc(fit(narr, fs2, false, right2 - x0))}</text>`
+  } else if (filesLine) {
+    line2 += receiptLine(fileList ?? [], files, x0, y2, fs2, x1 - x0)
   } else if (tasks) {
     const [a, b] = taskLine(tasks, phase)
     const aT = fit(a, fs2, true, right2 - x0)
@@ -998,7 +1162,7 @@ export function helpersHeaderSvg(list: Helper[], o: { width: number }): Out {
 /** Every crab pose and costume on one sheet (for the preview gallery; not used by the mod). */
 export function crabSheetSvg(o: { width: number }): Out {
   const W = clampW(o?.width)
-  const poses: Pose[] = ['asleep', 'listening', 'thinking', 'working', 'waiting', 'done', 'error', 'sad']
+  const poses: Pose[] = ['asleep', 'listening', 'thinking', 'working', 'waiting', 'done', 'error', 'sad', 'stopped']
   const roles: Role[] = ['explorer', 'reviewer', 'tester', 'developer', 'designer', 'planner', 'general']
   const p = 4
   const cell = 12 * p + 40

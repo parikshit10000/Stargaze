@@ -5,15 +5,20 @@
 // using it): the server listens on a free port and sky.js gets that address
 // the same way the patcher gives it 48777 (the '__SERVER__' placeholder).
 //
-//   node vscode-extension/test/live-smoke.mjs        -> docs/preview/live-*.png
+//   node vscode-extension/test/live-smoke.mjs                 -> vscode-extension/test/out/live-*.png
+//   node vscode-extension/test/live-smoke.mjs --update-docs   -> docs/preview/live-*.png (the committed ones)
+//   node vscode-extension/test/live-smoke.mjs --no-png        -> server checks only
 //
 // For each step it POSTs the payload the mod would post (same keys as
 // mods/live-feedback/tests/live.test.tsx checks), checks GET /live, then
 // screenshots the panel with the strip drawn from the matching StripModel.
+// Just before each shot the page POSTs what the sky drew (its floor light,
+// meteors, aurora) to /report-<step>, and the test checks it.
+// Chromium comes from tools/find-chromium.mjs (never Chrome or Edge).
 import http from 'node:http'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -26,10 +31,15 @@ const require = createRequire(import.meta.url)
 const { createLive, createHandler } = require('../live-server.js')
 const { stripSvg } = await import(pathToFileURL(join(root, 'mods', 'live-feedback', 'hooks', 'art.ts')).href)
 
-const CHROME = process.env.CHROME_PATH ||
-  join(process.env.LOCALAPPDATA || 'C:/Users/ASUS/AppData/Local', 'ms-playwright', 'chromium-1252', 'chrome-win64', 'chrome.exe')
-const OUT = join(root, 'docs', 'preview')
-const wantPng = !process.argv.includes('--no-png') && existsSync(CHROME)
+const { findChromium, CHROMIUM_HINT } = await import(pathToFileURL(join(root, 'tools', 'find-chromium.mjs')).href)
+
+const RUN_START = Date.now()
+const CHROME = findChromium()
+// The committed pictures in docs/preview change only when asked for.
+const OUT = process.argv.includes('--update-docs') ? join(root, 'docs', 'preview') : join(here, 'out')
+const wantPng = !process.argv.includes('--no-png') && !!CHROME
+if (!CHROME && !process.argv.includes('--no-png')) console.log(CHROMIUM_HINT)
+if (wantPng) mkdirSync(OUT, { recursive: true })
 
 let fails = 0
 const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) fails++ }
@@ -43,8 +53,21 @@ const handler = createHandler({
   onLive: () => {},
 })
 const pages = new Map()
+const reports = new Map()           // step name -> what the sky drew, posted by the page
 const server = http.createServer((req, res) => {
-  const page = pages.get((req.url || '').split('?')[0])
+  const where = (req.url || '').split('?')[0]
+  const rep = /^\/report-([\w-]+)$/.exec(where)
+  if (rep && req.method === 'POST') {
+    let body = ''
+    req.setEncoding('utf8')
+    req.on('data', c => { if (body.length < 4096) body += c })
+    req.on('end', () => {
+      try { reports.set(rep[1], JSON.parse(body)) } catch { reports.set(rep[1], { bad: body.slice(0, 200) }) }
+      res.writeHead(204); res.end()
+    })
+    return
+  }
+  const page = pages.get(where)
   if (page) { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(page); return }
   handler(req, res)
 })
@@ -68,11 +91,17 @@ if(n.querySelectorAll)n.querySelectorAll('*').forEach(function(k){born.set(k,per
 setTimeout(function(){var t=performance.now();document.getAnimations().forEach(function(a){var el=a.effect&&a.effect.target;
 if(a.transitionProperty){a.finish();return}a.pause();a.currentTime=Math.max(0,t-(born.get(el)||t0))})},q)})();`
 
-function pageFor(strip) {
+// Just after the seek (and before the shot), tell the test what the sky drew.
+const REPORT = (name) => `(function(){var q=+(location.hash.match(/shot=(\\d+)/)||[])[1];if(!q)return;
+setTimeout(function(){var s=document.getElementById('cra-sky');fetch('/report-${name}',{method:'POST',
+headers:{'content-type':'application/json'},body:JSON.stringify({sky:!!s,glow:s?s.getAttribute('data-glow'):null,
+met:document.querySelectorAll('#cra-sky .cra-met').length,aurora:!!document.querySelector('#cra-sky .cra-aurora')})})},q+20)})();`
+
+function pageFor(strip, name) {
   const img = `<img id="strip" alt="${strip.alt.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(strip.svg)}">`
   const body = panel.replace(/<img id="strip"[^>]*>/, img)
   return `<!doctype html><html><head><meta charset="utf-8"><title>Live smoke</title>${style}</head>
-<body class="vscode-dark">${body}<script>${SEEK}</script><script>${skyHere}</script></body></html>`
+<body class="vscode-dark">${body}<script>${SEEK}</script><script>${REPORT(name)}</script><script>${skyHere}</script></body></html>`
 }
 // Chromium headless will not go narrower than ~500 px: frame a 420 px panel.
 const frame = (src) => `<!doctype html><html><body style="margin:0;background:#111">
@@ -89,15 +118,17 @@ const twoDone = two.map(x => ({ ...x, status: 'done', tokens: x.tokens * 6 }))
 const sm = (o) => ({ phase: 'idle', mood: 'neutral', turnStartedAt: T0, now: Date.now(), tasks: null, step: null, stepsSeen: [], helpers: { running: 0, total: 0 }, filesChanged: 0, ...o })
 
 const STEPS = [
-  { name: 'thinking', budget: 2500, post: { phase: 'thinking' },
+  { name: 'thinking', budget: 2500, glow: 'think', post: { phase: 'thinking' },
     strip: sm({ phase: 'thinking', step: 'think', stepsSeen: ['think'] }) },
-  { name: 'working', budget: 1900, post: { phase: 'working', tasks: { done: 3, total: 7 }, filesChanged: 2, event: 'task-done' },
+  { name: 'working', budget: 1900, glow: 'work', post: { phase: 'working', tasks: { done: 3, total: 7 }, filesChanged: 2, event: 'task-done' },
     strip: sm({ phase: 'working', tasks: seven(3, 3), step: 'edit', stepsSeen: ['think', 'read', 'edit'], filesChanged: 2 }) },
-  { name: 'helpers', budget: 3000, post: { phase: 'working', tasks: { done: 3, total: 7 }, filesChanged: 2, helpers: two, event: 'helper-start' },
+  { name: 'helpers', budget: 3000, glow: 'work', post: { phase: 'working', tasks: { done: 3, total: 7 }, filesChanged: 2, helpers: two, event: 'helper-start' },
     strip: sm({ phase: 'working', tasks: seven(3, 3), step: 'edit', stepsSeen: ['think', 'read', 'edit'], filesChanged: 2, helpers: { running: 2, total: 2 } }) },
-  { name: 'waiting', budget: 2500, post: { phase: 'waiting', waitingFor: 'permission', tasks: { done: 4, total: 7 }, filesChanged: 2, helpers: two, event: 'needs-you' },
+  { name: 'waiting', budget: 2500, glow: 'wait', post: { phase: 'waiting', waitingFor: 'permission', tasks: { done: 4, total: 7 }, filesChanged: 2, helpers: two, event: 'needs-you' },
     strip: sm({ phase: 'waiting', waitingFor: 'permission', tasks: seven(4, 4), filesChanged: 2, helpers: { running: 2, total: 2 } }) },
-  { name: 'done', budget: 1900, post: { phase: 'done', tasks: { done: 7, total: 7 }, filesChanged: 3, helpers: twoDone, event: 'tasks-done' },
+  // Sky moments wait 1.6 s after their event (the strip's cue plays first), so
+  // this shot needs more time: the aurora lasts 4 s from then.
+  { name: 'done', budget: 3000, moment: true, post: { phase: 'done', tasks: { done: 7, total: 7 }, filesChanged: 3, helpers: twoDone, event: 'tasks-done' },
     strip: sm({ phase: 'done', lastTurnMs: 134000, tasks: seven(7, -1), filesChanged: 3, helpers: { running: 0, total: 2 } }) },
 ]
 
@@ -121,7 +152,7 @@ for (const s of STEPS) {
 
   const strip = stripSvg(s.strip, { width: 396 })
   ok(strip.alt.startsWith('Claude status:'), `${s.name}: strip alt starts 'Claude status:' (the sky finds it by that)`)
-  pages.set(`/smoke-${s.name}.html`, pageFor(strip))
+  pages.set(`/smoke-${s.name}.html`, pageFor(strip, s.name))
   pages.set(`/frame-${s.name}.html`, frame(`/smoke-${s.name}.html#shot=${s.budget - 150}`))
   if (wantPng) {
     const png = join(OUT, `live-${s.name}.png`)
@@ -129,7 +160,14 @@ for (const s of STEPS) {
     await promisify(execFile)(CHROME, ['--headless', '--disable-gpu', '--hide-scrollbars', '--window-size=420,820',
       `--virtual-time-budget=${s.budget}`, `--user-data-dir=${prof}`, `--screenshot=${png}`, `${BASE}/frame-${s.name}.html`],
     { timeout: 60000 })
-    ok(existsSync(png), `${s.name}: screenshot ${png}`)
+    const st = existsSync(png) ? statSync(png) : null
+    ok(st && st.mtimeMs >= RUN_START && st.size > 10240,
+      `${s.name}: fresh screenshot over 10 KB (${st ? Math.round(st.size / 1024) + ' KB' : 'missing'}) ${png}`)
+    // What the sky drew, as the page reported it just before the shot.
+    const seen = reports.get(s.name)
+    ok(seen && seen.sky === true, `${s.name}: the page has #cra-sky (${JSON.stringify(seen)})`)
+    if (s.glow) ok(seen && seen.glow === s.glow, `${s.name}: floor light data-glow = '${s.glow}' (got '${seen && seen.glow}')`)
+    if (s.moment) ok(seen && (seen.aurora || seen.met >= 1), `${s.name}: the sky shows its moment (aurora ${seen && seen.aurora}, ${seen && seen.met} meteors)`)
   }
 }
 

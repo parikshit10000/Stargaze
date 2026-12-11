@@ -1,4 +1,9 @@
-const { JSDOM } = require('jsdom');
+let JSDOM;
+try { ({ JSDOM } = require('jsdom')); } catch (e) {
+  if (e && e.code !== 'MODULE_NOT_FOUND') throw e;
+  console.log('SKIP: jsdom not installed. Run npm install.');
+  process.exit(process.env.CI ? 1 : 0);
+}
 const fs = require('fs');
 const src = fs.readFileSync(require('path').join(__dirname, '..', 'inject', 'buttons.js'), 'utf8').replace('__SERVER__', 'http://127.0.0.1:48777');
 const row = '<div class="assistantActions_a" data-answer-actions><button class="copyResponseButton_a" aria-label="Copy response"></button></div>';
