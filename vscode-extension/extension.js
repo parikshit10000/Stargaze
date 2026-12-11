@@ -1,5 +1,5 @@
 const vscode = require('vscode');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -10,14 +10,24 @@ const os = require('os');
 // spawn processes. This extension therefore hosts a tiny localhost server.
 // The port is fixed because the patched CSP names it literally.
 const PORT = 48777;
-const MARKER = 'claude-read-aloud composer v2';
+const MARKER = 'claude-read-aloud composer v5';
 // The one place that says whether a reading is in progress. speak.py claims
 // this file when a run starts and drops it when the audio ends — whichever
 // entry point started it: this button, the hotkey, a slash command, the hook.
 const PIDFILE = path.join(os.tmpdir(), 'claude-read-aloud.pid');
+// What that reading is doing, as JSON: "loading" while it fetches the voice
+// (seconds of silence), then "playing" or "paused" with where in the audio it
+// is. Word timings for follow-along sit beside it, one file per chunk.
+const STATEFILE = path.join(os.tmpdir(), 'claude-read-aloud.state');
+// How to talk to a reading in progress: one word (pause, resume, toggle,
+// back, forward) that speak.py picks up within a few hundredths of a second.
+const CMDFILE = path.join(os.tmpdir(), 'claude-read-aloud.cmd');
 
-let playing = false;
+let phaseTimer = null;
 let status;
+let backItem;
+let stopItem;
+let painted = '';
 let server = null;
 let child = null;
 let selection = { text: '', at: 0 };
@@ -31,7 +41,7 @@ function findScript() {
   // looking for directories whose plugin manifest names "read-aloud". Old
   // version directories linger in the cache after updates, so collect every
   // match and take the highest path — version dirs sort lexically.
-  const roots = [path.join(os.homedir(), '.claude', 'plugins')];
+  const roots = [path.join(os.homedir(), '.claude', 'plugins'), path.join(os.homedir(), 'tools')];
   const matches = [];
   let visited = 0;
   while (roots.length && visited < 500) {
@@ -63,12 +73,32 @@ function pythonBin() {
   return process.platform === 'win32' ? 'python' : 'python3';
 }
 
-function setPlaying(on) {
-  playing = on;
-  status.text = on ? '$(mute) Stop reading' : '$(unmute) Read aloud';
-  status.command = on ? 'claudeReadAloud.stop' : 'claudeReadAloud.speak';
+// "Reading" with no sound yet, reading, and paused look the same from outside
+// and are not. Follow the reader itself, so the bar is right however the
+// reading began: this button, a hotkey, the chat box, or auto-read.
+function followReader() {
+  if (phaseTimer) return;
+  phaseTimer = setInterval(() => paintStatus(phase()), 400);
+}
+
+function paintStatus(state) {
+  if (state === painted) return;
+  painted = state;
+  status.text = state === 'loading' ? '$(loading~spin) Getting voice\u2026'
+    : state === 'playing' ? '$(debug-pause) Pause reading'
+    : state === 'paused' ? '$(play) Resume reading' : '$(unmute) Read aloud';
+  status.tooltip = state === 'loading' ? 'Getting the voice ready. Click to cancel.'
+    : state === 'playing' ? 'Reading aloud. Click to pause.'
+    : state === 'paused' ? 'Reading is paused. Click to carry on.'
+    : "Read Claude's last reply aloud";
+  status.command = state === 'idle' ? 'claudeReadAloud.speak'
+    : state === 'loading' ? 'claudeReadAloud.stop' : 'claudeReadAloud.togglePause';
   status.backgroundColor = new vscode.ThemeColor(
-    on ? 'statusBarItem.warningBackground' : 'statusBarItem.prominentBackground');
+    state === 'idle' ? 'statusBarItem.prominentBackground' : 'statusBarItem.warningBackground');
+  // Back and Stop only exist while there is something to go back in or stop.
+  const live = state === 'playing' || state === 'paused';
+  if (live) backItem.show(); else backItem.hide();
+  if (state === 'idle') stopItem.hide(); else stopItem.show();
 }
 
 function run(args, { stdinText, onExit } = {}) {
@@ -77,7 +107,6 @@ function run(args, { stdinText, onExit } = {}) {
     vscode.window.showErrorMessage(
       'claude-read-aloud plugin not found. Install it in Claude Code first, ' +
       'or set claudeReadAloud.script to the path of speak.py.');
-    setPlaying(false);
     return;
   }
   const p = spawn(pythonBin(), [script, ...args]);
@@ -89,7 +118,6 @@ function run(args, { stdinText, onExit } = {}) {
   p.stderr.on('data', d => { stderr += d.toString(); });
   p.on('error', e => {
     vscode.window.showErrorMessage(`Read aloud failed to start: ${e.message}`);
-    setPlaying(false);
   });
   p.on('exit', code => {
     if (code !== 0 && stderr.trim()) {
@@ -112,17 +140,68 @@ function isPlaying() {
   } catch { return false; }               // no file, or it died mid-reading
 }
 
+function readState() {
+  try { return JSON.parse(fs.readFileSync(STATEFILE, 'utf8')); }
+  catch { return null; }                    // not written yet, or mid-write
+}
+
+function phase() {
+  if (!isPlaying()) return 'idle';
+  const st = readState();
+  return st && (st.state === 'playing' || st.state === 'paused') ? st.state : 'loading';
+}
+
+function tell(word) {
+  if (!isPlaying()) return;
+  try { fs.writeFileSync(CMDFILE, word); } catch { /* next press will do */ }
+}
+
+// One reading's scratch audio and word timings. A reader killed on Windows
+// cannot tidy up after itself, and a long reply is tens of megabytes of WAV.
+function dropParts(pid) {
+  try {
+    const prefix = `claude-read-aloud-${pid}-`;
+    for (const f of fs.readdirSync(os.tmpdir())) {
+      if (f.startsWith(prefix)) { try { fs.unlinkSync(path.join(os.tmpdir(), f)); } catch { /* in use */ } }
+    }
+  } catch { /* nothing to drop */ }
+}
+
 function stopNow() {
   // Kill our own reader by handle, not through the pidfile: a reader still
   // starting up has not claimed the file yet, and a stop that only reads the
   // file would miss it and leave two voices running over each other.
-  if (child && child.exitCode === null) { try { child.kill('SIGTERM'); } catch { /* gone */ } }
+  if (child && child.exitCode === null) { try { killTree(child, child.pid); } catch { /* gone */ } }
   child = null;
   try {
     const pid = parseInt(fs.readFileSync(PIDFILE, 'utf8').trim(), 10);
-    if (pid) process.kill(pid, 'SIGTERM');
+    if (pid) { killTree(null, pid); dropParts(pid); }
     fs.unlinkSync(PIDFILE);
   } catch { /* nothing was reading */ }
+  try { fs.unlinkSync(CMDFILE); } catch { /* none */ }
+  // A reader killed on Windows cannot clear its own state, and a stale
+  // "playing" would make the next reading skip its loading sign.
+  try { fs.unlinkSync(STATEFILE); } catch { /* none */ }
+}
+
+// On Windows a "SIGTERM" is TerminateProcess on that ONE process: speak.py's
+// handler never runs, so the PowerShell player it spawned is orphaned and
+// keeps talking to the end of its chunk — the button says stopped, the voice
+// carries on. taskkill /T takes the reader and its player together.
+function killTree(handle, pid) {
+  if (process.platform !== 'win32') {
+    if (handle) handle.kill('SIGTERM'); else process.kill(pid, 'SIGTERM');
+    return;
+  }
+  if (!pid) return;
+  if (!handle) {
+    // A pid from the pidfile may be stale and since reused by something else.
+    // Only ever take down a Python process — never a stranger's tree.
+    const seen = spawnSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'],
+      { windowsHide: true, encoding: 'utf8' }).stdout || '';
+    if (!/^"py/i.test(seen.trim())) return;
+  }
+  spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
 }
 
 function projectArgs() {
@@ -135,16 +214,15 @@ function projectArgs() {
 // and asking for one is the plainest way a person says "stop that".
 function speakWith(args, stdinText) {
   stopNow();
-  setPlaying(true);
-  status.text = '$(loading~spin) Reading…';
   let mine;
   mine = run(args, {
     stdinText,
-    // Only the reading that is still current may reset the button: a reader we
+    // Only the reading that is still current may clear the handle: a reader we
     // just killed exits a moment later, and its exit is not the end of reading.
-    onExit: () => { if (child === mine) { child = null; setPlaying(false); } },
+    onExit: () => { if (child === mine) child = null; },
   });
   child = mine;
+  paintStatus(phase());
 }
 
 function speakTranscript() {
@@ -157,7 +235,7 @@ function speakText(text) {
 
 function stop() {
   stopNow();
-  setPlaying(false);
+  paintStatus('idle');
 }
 
 function runCapture(args) {
@@ -235,12 +313,34 @@ function ensureServer() {
       const text = Buffer.concat(body).toString('utf8').trim();
       if (route === '/status') {
         res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ playing: isPlaying() }));
+        const st = (isPlaying() && readState()) || {};
+        res.end(JSON.stringify({
+          playing: isPlaying(), phase: phase(), pid: st.pid, seq: st.seq,
+          chunk: st.chunk, chunks: st.chunks, pos: st.pos, t0: st.t0,
+          now: Date.now() / 1000,
+        }));
+        return;
+      }
+      if (route === '/words') {
+        // Word timings for one chunk of the reading in progress.
+        const st = readState();
+        const n = parseInt(((req.url || '').match(/[?&]chunk=(\d+)/) || [])[1], 10);
+        let body = null;
+        if (st && st.pid && n >= 0) {
+          try {
+            body = fs.readFileSync(
+              path.join(os.tmpdir(), `claude-read-aloud-${st.pid}-${n}.json`), 'utf8');
+          } catch { /* not synthesised yet */ }
+        }
+        if (body === null) { res.writeHead(404, cors); res.end(); return; }
+        res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
+        res.end(body);
         return;
       }
       if (route === '/speak' && req.method === 'POST' && text) speakText(text);
       else if (route === '/speak') speakTranscript();
       else if (route === '/stop') stop();
+      else if (['/pause', '/resume', '/toggle', '/back', '/forward'].includes(route)) tell(route.slice(1));
       else if (route === '/selection' && req.method === 'POST') {
         selection = { text, at: Date.now() };
       } else if (route === '/speak-selection') {
@@ -272,7 +372,14 @@ function claudeCodeExtDir() {
   if (override && fs.existsSync(path.join(override, 'webview', 'index.js'))) {
     return override;
   }
+  // The editor we are running in knows exactly where its own Claude Code lives
+  // (Cursor keeps it in ~/.cursor, not ~/.vscode).
+  const own = vscode.extensions.getExtension('anthropic.claude-code');
+  if (own && fs.existsSync(path.join(own.extensionPath, 'webview', 'index.js'))) {
+    return own.extensionPath;
+  }
   const bases = [
+    path.join(os.homedir(), '.cursor', 'extensions'),
     path.join(os.homedir(), '.vscode', 'extensions'),
     path.join(os.homedir(), '.vscode-insiders', 'extensions'),
     path.join(os.homedir(), '.vscode-server', 'extensions'),
@@ -301,7 +408,10 @@ function patchIsApplied() {
 
 function runPatcher(args, done) {
   const patcher = path.join(__dirname, 'patch-composer-button.py');
-  const p = spawn(pythonBin(), [patcher, ...args]);
+  const dir = claudeCodeExtDir();
+  const env = { ...process.env, PYTHONIOENCODING: 'utf-8' };
+  if (dir) env.CLAUDE_CODE_EXT_DIR = dir;
+  const p = spawn(pythonBin(), [patcher, ...args], { env });
   let out = '';
   p.stdout.on('data', d => { out += d.toString(); });
   p.stderr.on('data', d => { out += d.toString(); });
@@ -421,7 +531,10 @@ class ReadAloudViewProvider {
         await runCapture(['--set-speed', String(m.value)]).catch(err);
         break;
       case 'auto':
-        await runCapture(['--auto', m.value ? 'on' : 'off']).catch(err);
+        await runCapture(['--auto', ['on', 'short'].includes(m.value) ? m.value : 'off']).catch(err);
+        break;
+      case 'dictation':
+        await runCapture(['--set-dictation', m.value ? 'pause' : 'ignore']).catch(err);
         break;
       case 'composer':
         if (m.value) installComposerButton(); else removeComposerButton();
@@ -472,12 +585,19 @@ color:var(--vscode-foreground);padding:4px 2px">
   <option value="speechify">Speechify (API key)</option>
   <option value="elevenlabs">ElevenLabs (API key)</option>
   <option value="openai">OpenAI (API key)</option>
+  <option value="openrouter">OpenRouter (Fish Audio)</option>
 </select>
 <div class="hint" id="provHint"></div>
 <label for="speed">Speed <span id="speedv"></span></label>
 <input type="range" id="speed" min="0.7" max="1.5" step="0.05">
-<div class="row"><label style="display:inline"><input type="checkbox" id="auto">
- Read every reply automatically</label></div>
+<label for="auto">Read new replies automatically</label>
+<select id="auto">
+  <option value="off">Off (only when I ask)</option>
+  <option value="short">First lines of each reply</option>
+  <option value="on">Every reply, in full</option>
+</select>
+<div class="row"><label style="display:inline"><input type="checkbox" id="dictation">
+ Pause reading when I start dictating</label></div>
 <div class="row"><label style="display:inline"><input type="checkbox" id="composer">
  Speaker button inside the chat box</label></div>
 <script>
@@ -490,7 +610,8 @@ $('change').onclick = () => vs.postMessage({type:'changeVoice'});
 $('provider').onchange = e => vs.postMessage({type:'provider', value:e.target.value});
 $('speed').oninput = e => { $('speedv').textContent = e.target.value + '×'; };
 $('speed').onchange = e => vs.postMessage({type:'speed', value:parseFloat(e.target.value)});
-$('auto').onchange = e => vs.postMessage({type:'auto', value:e.target.checked});
+$('auto').onchange = e => vs.postMessage({type:'auto', value:e.target.value});
+$('dictation').onchange = e => vs.postMessage({type:'dictation', value:e.target.checked});
 $('composer').onchange = e => vs.postMessage({type:'composer', value:e.target.checked});
 window.addEventListener('message', ev => {
   const m = ev.data;
@@ -500,12 +621,13 @@ window.addEventListener('message', ev => {
   $('provider').value = c.provider;
   $('speed').value = c.speed || 1;
   $('speedv').textContent = (c.speed || 1) + '×';
-  $('auto').checked = !!c.auto_read;
+  $('auto').value = c.auto_mode || (c.auto_read ? 'on' : 'off');
+  $('dictation').checked = c.pause_on_dictation !== false;
   $('composer').checked = !!c.composer;
   let hint = '';
   if (c.provider === 'kokoro' && !c.kokoro_ready) {
     hint = 'Kokoro is not installed yet — <a href="#" id="kok">install it now</a> (~340MB, free).';
-  } else if (['speechify','elevenlabs','openai'].includes(c.provider) && !c.keys[c.provider]) {
+  } else if (['speechify','elevenlabs','openai','openrouter'].includes(c.provider) && !c.keys[c.provider]) {
     hint = 'No ' + c.provider + ' API key found — set ' + c.provider.toUpperCase() + '_API_KEY.';
   }
   $('provHint').innerHTML = hint;
@@ -521,13 +643,26 @@ vs.postMessage({type:'init'});
 function activate(context) {
   // Bottom-LEFT, highest priority: nearest the chat input, where eyes already are.
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100000);
-  setPlaying(false);
+  backItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99999);
+  backItem.text = '$(debug-step-back) 10s';
+  backItem.tooltip = 'Go back 10 seconds';
+  backItem.command = 'claudeReadAloud.back';
+  stopItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99998);
+  stopItem.text = '$(debug-stop)';
+  stopItem.tooltip = 'Stop reading';
+  stopItem.command = 'claudeReadAloud.stop';
+  paintStatus(phase());
   status.show();
+  followReader();
 
   context.subscriptions.push(
-    status,
+    status, backItem, stopItem,
+    { dispose: () => { if (phaseTimer) clearInterval(phaseTimer); phaseTimer = null; } },
     vscode.commands.registerCommand('claudeReadAloud.speak', speakTranscript),
     vscode.commands.registerCommand('claudeReadAloud.stop', stop),
+    vscode.commands.registerCommand('claudeReadAloud.togglePause', () => tell('toggle')),
+    vscode.commands.registerCommand('claudeReadAloud.back', () => tell('back')),
+    vscode.commands.registerCommand('claudeReadAloud.forward', () => tell('forward')),
     vscode.commands.registerCommand('claudeReadAloud.speakSelection', speakSelection),
     vscode.commands.registerCommand('claudeReadAloud.pickVoice', pickVoice),
     vscode.commands.registerCommand('claudeReadAloud.installComposerButton', installComposerButton),
@@ -550,7 +685,9 @@ function activate(context) {
 }
 
 function deactivate() {
-  if (playing) stop();
+  // A reading this window started ends with the window. One started elsewhere
+  // (another window, auto-read) is not ours to cut off.
+  if (child && child.exitCode === null) stopNow();
   if (server) { server.close(); server = null; }
 }
 

@@ -54,13 +54,20 @@ import wave
 HOME = pathlib.Path.home()
 PROJECTS = HOME / ".claude" / "projects"
 PIDFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.pid"
+# What the current reading is doing, for buttons that show it: "loading" from
+# the moment a run starts (fetching a voice is silent, and looks like nothing
+# happened), "playing" once the first sound is on its way to the speakers.
+STATEFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.state"
 # Scratch audio is named per process. Two readings overlap for a moment by
 # design — the one being stopped is still winding down while its replacement
 # synthesises — and one shared pair of filenames means the dying player reads
 # a file the new one is rewriting. That is heard as garble, not as a handover.
 PARTS = [pathlib.Path(tempfile.gettempdir()) / f"claude-read-aloud-{os.getpid()}-{i}.wav"
          for i in (0, 1)]
-PART_GLOB = "claude-read-aloud-*-[01].wav"
+PART_GLOB = "claude-read-aloud-*-*.*"      # audio and word timings, any reading
+# How buttons talk to a reading that is already running: one word in a file
+# (pause, resume, toggle, back, forward). Signals cannot do this on Windows.
+CMDFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.cmd"
 
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
@@ -86,11 +93,15 @@ DEFAULTS = {
     "provider": "system",   # system | speechify | elevenlabs | openai | command
     "voice": "",            # provider-specific voice name/id; "" = default
     "speed": 1.0,
-    "auto_read": False,     # Stop hook reads every reply when true
+    "auto_read": False,     # Stop hook: False = never, "short" = first lines, True = whole reply
+    "auto_sentences": 3,    # how many sentences "short" auto-read speaks
+    "pause_on_dictation": True,   # pause when a microphone comes on (Windows)
+    "audio_latency": 0.15,  # seconds from player to ear; follow-along waits this long
     "max_chars": 12000,     # hard cap; ~14 minutes of speech
     "chunk_chars": 1800,    # per-request size, under every provider's limit
     "first_chars": 260,     # first chunk is tiny: its size is the latency
-    "model": "",            # openai only; default tts-1
+    "model": "",            # openai: default tts-1; openrouter: default fish-audio/s3-pro:free
+    "pcm_rate": 44100,      # openrouter: sample rate of the raw PCM it returns
     "command": "",          # custom engine: template with {text} and/or {out}
     "api_keys": {},         # optional; env vars take precedence
 }
@@ -183,6 +194,17 @@ def spoken_form(md: str, max_chars: int) -> str:
         s = (cut[:end + 1] if end > max_chars // 2 else cut) \
             + " … I'll stop there — the rest is on screen."
     return s
+
+def first_lines(s: str, sentences: int) -> str:
+    """The opening of a reply: enough to know what it says, short enough to
+    hear every time. The rest stays on screen, one click away."""
+    parts = re.split(r"(?<=[.!?]) +", s)
+    out = ""
+    for part in parts[:max(1, sentences)]:
+        if out and len(out) + len(part) > 450:
+            break
+        out = f"{out} {part}".strip()
+    return out
 
 # ------------------------------------------------------------------------ chunking
 
@@ -295,6 +317,213 @@ def player_cmd(wav: pathlib.Path) -> list[str]:
         return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(wav)]
     return [p, "-q", str(wav)] if p == "aplay" else [p, str(wav)]
 
+class _WinAudio:
+    """The little of Windows Core Audio this plugin needs, standard library only.
+
+    Windows keeps a volume per program and exposes who is using each
+    microphone. Both are COM interfaces; with no third-party package allowed,
+    the calls go through raw vtables. Use from ONE thread: the constructor
+    initialises COM for the thread it runs on.
+    """
+
+    def __init__(self) -> None:
+        import ctypes
+        self.c = ctypes
+        self.ole32 = ctypes.OleDLL("ole32")
+
+        class GUID(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_ulong), ("b", ctypes.c_ushort),
+                        ("c", ctypes.c_ushort), ("d", ctypes.c_ubyte * 8)]
+        self._GUID = GUID
+        self.ole32.CoInitializeEx(None, 0)
+        self.devices = ctypes.c_void_p()                 # IMMDeviceEnumerator
+        self.ole32.CoCreateInstance(
+            ctypes.byref(self._guid("{BCDE0395-E52F-467C-8E3D-C4579291692E}")), None, 23,
+            ctypes.byref(self._guid("{A95664D2-9614-4F35-A746-DE8DB63617E6}")),
+            ctypes.byref(self.devices))
+        self.iid_manager = self._guid("{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}")  # IAudioSessionManager2
+        self.iid_control = self._guid("{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}")  # IAudioSessionControl2
+        self.iid_volume = self._guid("{87CE5498-68D6-44E5-9215-6DA47EF883D8}")   # ISimpleAudioVolume
+
+    def _guid(self, text: str):
+        g = self._GUID()
+        self.ole32.CLSIDFromString(self.c.c_wchar_p(text), self.c.byref(g))
+        return g
+
+    def _call(self, obj, index: int, *args):
+        """Call COM method number `index` in obj's vtable; raises OSError on failure."""
+        c = self.c
+        types = [c.c_float if isinstance(a, c.c_float)
+                 else c.c_int if isinstance(a, int)
+                 else c.c_void_p for a in args]
+        vtbl = c.cast(obj, c.POINTER(c.POINTER(c.c_void_p))).contents
+        return c.WINFUNCTYPE(c.HRESULT, c.c_void_p, *types)(vtbl[index])(obj, *args)
+
+    def _drop(self, *objs) -> None:
+        for o in objs:
+            if o:
+                try:
+                    self._call(o, 2)                     # IUnknown::Release
+                except OSError:
+                    pass
+
+    def _sessions(self, dev):
+        """Yield (pid, state, session) for each audio session on a device.
+
+        The caller must not keep `session` past the next step of the loop.
+        """
+        c, ref = self.c, self.c.byref
+        manager, sessions = c.c_void_p(), c.c_void_p()
+        try:
+            self._call(dev, 3, ref(self.iid_manager), 23, None, ref(manager))    # Activate
+            self._call(manager, 5, ref(sessions))                                # GetSessionEnumerator
+            count = c.c_int()
+            self._call(sessions, 3, ref(count))                                  # GetCount
+            for i in range(count.value):
+                session, control = c.c_void_p(), c.c_void_p()
+                try:
+                    self._call(sessions, 4, i, ref(session))                     # GetSession
+                    self._call(session, 0, ref(self.iid_control), ref(control))  # QueryInterface
+                    pid, state = c.c_ulong(), c.c_int()
+                    self._call(control, 14, ref(pid))                            # GetProcessId
+                    self._call(control, 3, ref(state))                           # GetState
+                    yield pid.value, state.value, session
+                except OSError:
+                    continue
+                finally:
+                    self._drop(control, session)
+        finally:
+            self._drop(sessions, manager)
+
+    def _own(self, pid: int, act):
+        """Run act(volume) on pid's playback session; returns its result or None."""
+        c, ref = self.c, self.c.byref
+        for role in (0, 1):                              # console, multimedia
+            dev = c.c_void_p()
+            try:
+                self._call(self.devices, 4, 0, role, ref(dev))   # GetDefaultAudioEndpoint(render)
+                for owner, _state, session in self._sessions(dev):
+                    if owner != pid:
+                        continue
+                    volume = c.c_void_p()
+                    self._call(session, 0, ref(self.iid_volume), ref(volume))
+                    try:
+                        return act(volume)
+                    finally:
+                        self._drop(volume)
+            except OSError:
+                continue
+            finally:
+                self._drop(dev)
+        return None
+
+    def volume_of(self, pid: int):
+        """pid's playback volume 0..1 (0 when muted), or None if it is not playing."""
+        c = self.c
+
+        def read(volume):
+            level, muted = c.c_float(), c.c_int()
+            self._call(volume, 4, c.byref(level))        # GetMasterVolume
+            self._call(volume, 6, c.byref(muted))        # GetMute
+            return 0.0 if muted.value else float(level.value)
+        return self._own(pid, read)
+
+    def restore_volume(self, pid: int) -> None:
+        c = self.c
+
+        def fix(volume):
+            self._call(volume, 3, c.c_float(1.0), None)  # SetMasterVolume
+            self._call(volume, 5, 0, None)               # SetMute(False)
+            return True
+        self._own(pid, fix)
+
+    def active_capture_pids(self) -> set:
+        """Programs recording from any microphone right now."""
+        c, ref = self.c, self.c.byref
+        found: set = set()
+        mics = c.c_void_p()
+        try:
+            self._call(self.devices, 3, 1, 1, ref(mics))         # EnumAudioEndpoints(capture, active)
+            count = c.c_int()
+            self._call(mics, 3, ref(count))                      # GetCount
+            for i in range(count.value):
+                dev = c.c_void_p()
+                try:
+                    self._call(mics, 4, i, ref(dev))             # Item
+                    for pid, state, _session in self._sessions(dev):
+                        if state == 1 and pid:                   # AudioSessionStateActive
+                            found.add(pid)
+                except OSError:
+                    continue
+                finally:
+                    self._drop(dev)
+        except OSError:
+            pass
+        finally:
+            self._drop(mics)
+        return found
+
+
+def _restore_player_volume_win(pid: int) -> None:
+    """Un-silence a player process if Windows remembers it at zero volume.
+
+    Windows keeps a volume per app, and keeps it after the app exits. Tools
+    that silence other audio for a moment (dictation apps do, while you talk)
+    set that volume to 0 and put it back afterwards — but a player that ends,
+    or is stopped, while silenced leaves 0 as the remembered value. Every
+    later player then starts silent: the reading "plays" for its full length
+    and nobody hears a word. A level the listener chose (anything above zero)
+    is left alone. Failure here must never cost the reading.
+    """
+    try:
+        audio = _WinAudio()
+        deadline = time.time() + 6                # the session exists once sound starts
+        while time.time() < deadline:
+            level = audio.volume_of(pid)
+            if level is not None:
+                if level < 0.01:
+                    audio.restore_volume(pid)
+                return
+            time.sleep(0.15)
+    except Exception:                             # noqa: BLE001 — deliberate
+        pass
+
+
+
+def set_state(state: str | None, **extra) -> None:
+    """Publish what this reading is doing (see STATEFILE); None clears it.
+
+    JSON: {"state": "loading" | "playing" | "paused", "pid": ...} plus, from the
+    Windows player, where it is: chunk, chunks, pos (seconds into the chunk)
+    and t0, the clock time at which second 0 of the chunk was (or would have
+    been) heard. A follower works out the current word from t0 alone.
+    """
+    try:
+        if state is None:
+            STATEFILE.unlink(missing_ok=True)
+            return
+        tmp = STATEFILE.with_suffix(".state.tmp")
+        tmp.write_text(json.dumps({"state": state, "pid": os.getpid(), **extra}))
+        for _ in range(5):                       # a reader may have it open this instant
+            try:
+                os.replace(tmp, STATEFILE)
+                return
+            except OSError:
+                time.sleep(0.01)
+    except OSError:
+        pass                                     # a label, never worth a failure
+
+
+def _spawn_player(cmd: list[str]) -> subprocess.Popen:
+    """Start a player process; on Windows, make sure it is not starting silent."""
+    set_state("playing")
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         **quiet_win())
+    if IS_WIN:
+        threading.Thread(target=_restore_player_volume_win, args=(p.pid,),
+                         daemon=True).start()
+    return p
+
 # ---------------------------------------------------------------------- providers
 
 
@@ -350,6 +579,49 @@ def make_synth(cfg: dict):
                  "speed": cfg["speed"] or 1.0},
                 {"Authorization": f"Bearer {key}"})
             out.write_bytes(fix_riff_sizes(audio))
+        return synth
+
+    if provider == "openrouter":
+        # OpenAI-compatible /audio/speech; Fish Audio and others behind one key.
+        # Fish returns mp3 or raw 16-bit mono PCM only (no wav), so take PCM and
+        # wrap it. Fish voices are reference ids from fish.audio; "" = default.
+        key = api_key(cfg, "openrouter")
+
+        import base64
+        import urllib.error
+        url = "https://openrouter.ai/api/v1/audio/speech"
+        headers = {"Authorization": f"Bearer {key}", "X-Title": "claude-read-aloud"}
+        timed = {"ok": True}                     # until a model says it has none
+
+        def rate_of(media_type: str) -> int:
+            m = re.search(r"rate=(\d+)", media_type or "")
+            return int(m.group(1)) if m else int(cfg.get("pcm_rate") or 44100)
+
+        def synth(text: str, out: pathlib.Path):
+            """Write a WAV; return [[word, start, end], ...] when the model times its words."""
+            payload = {"model": cfg["model"] or "fish-audio/s3-pro:free",
+                       "input": text, "response_format": "pcm",
+                       "speed": float(cfg["speed"] or 1.0)}
+            if cfg["voice"]:
+                payload["voice"] = cfg["voice"]
+            if timed["ok"]:
+                try:
+                    body = json.loads(http_json(
+                        url, {**payload, "timestamp_granularities": ["word"]}, headers))
+                    wrap_pcm(base64.b64decode(body["audio"]), out, rate_of(body.get("media_type")))
+                    return [[w["text"], float(w["start"]), float(w["end"])]
+                            for w in body.get("words") or []] or None
+                except urllib.error.HTTPError as e:
+                    # 400/404: this model or voice has no word timings, ever.
+                    # 413/502: this one clip was too long for a timed reply.
+                    if e.code not in (400, 404, 413, 502):
+                        raise
+                    if e.code in (400, 404):
+                        timed["ok"] = False
+                except (KeyError, ValueError):
+                    timed["ok"] = False          # not the JSON shape we were promised
+            wrap_pcm(http_json(url, payload, headers), out, int(cfg.get("pcm_rate") or 44100))
+            return None
         return synth
 
     if provider == "kokoro":
@@ -426,8 +698,7 @@ def speak_direct(text: str, cfg: dict) -> None:
 
     global _player
     claim()
-    _player = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, **quiet_win())
+    _player = _spawn_player(cmd)
     _player.wait()
     release()
 
@@ -540,10 +811,47 @@ def stop() -> None:
     if pid == os.getpid():
         return
     try:
-        os.kill(pid, signal.SIGTERM)
+        if IS_WIN:
+            _kill_tree_win(pid)
+        else:
+            os.kill(pid, signal.SIGTERM)
     except OSError:
         pass                                     # already gone, or not ours
     PIDFILE.unlink(missing_ok=True)
+    CMDFILE.unlink(missing_ok=True)
+    set_state(None)
+
+
+def _kill_tree_win(pid: int) -> None:
+    """Stop a reading on Windows: the reader AND the player it spawned.
+
+    os.kill here is TerminateProcess on that one process. The reader's SIGTERM
+    handler never runs, so the PowerShell player it started is orphaned and
+    keeps talking to the end of its chunk — up to two minutes after "stop".
+    taskkill /T takes the whole tree while the parent is still there to walk.
+    """
+    # A stale pidfile can name a pid Windows has since handed to something
+    # else. Only ever take down a Python process — never a stranger's tree.
+    seen = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                          capture_output=True, text=True, **quiet_win()).stdout
+    if not seen.strip().lower().startswith('"py'):
+        return
+    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                   capture_output=True, **quiet_win())
+    # The killed reader could not tidy up after itself; do it for it.
+    _drop_parts(pid)
+
+
+def _drop_parts(pid: int) -> None:
+    """Delete one reading's scratch audio and word timings."""
+    try:
+        for part in pathlib.Path(tempfile.gettempdir()).glob(f"claude-read-aloud-{pid}-*.*"):
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass                             # still open in a player on its way out
+    except OSError:
+        pass
 
 
 def claim() -> None:
@@ -556,6 +864,8 @@ def claim() -> None:
     """
     stop()
     PIDFILE.write_text(str(os.getpid()))
+    if _player is None:                          # a second claim mid-run changes nothing
+        set_state("loading")
     signal.signal(signal.SIGTERM, _on_term)
     _sweep_parts()
 
@@ -565,13 +875,11 @@ def release() -> None:
     try:
         if PIDFILE.read_text().strip() == str(os.getpid()):
             PIDFILE.unlink(missing_ok=True)
+            set_state(None)
     except (OSError, ValueError):
         pass
-    for part in PARTS:
-        try:
-            part.unlink(missing_ok=True)
-        except OSError:
-            pass
+    CMDFILE.unlink(missing_ok=True)
+    _drop_parts(os.getpid())
 
 
 def _on_term(_sig=None, _frm=None):
@@ -599,13 +907,20 @@ def play_chunked(text: str, cfg: dict, synth) -> None:
     global _player
     claim()                                      # never overlap two readings
 
-    chunks = chunk_text(text, int(cfg["first_chars"]), int(cfg["chunk_chars"]))
+    full = int(cfg["chunk_chars"])
+    if cfg["provider"] == "openrouter":
+        # Timed audio comes back as one JSON body capped at 10 MiB of sound,
+        # which is about 110 seconds here. 1200 characters stays well inside.
+        full = min(full, 1200)
+    chunks = chunk_text(text, int(cfg["first_chars"]), full)
+    if IS_WIN:
+        _play_chunked_win(chunks, cfg, synth)
+        release()
+        return
     synth(chunks[0], PARTS[0])
     for i in range(len(chunks)):
         cur = PARTS[i % 2]
-        _player = subprocess.Popen(
-            player_cmd(cur), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            **quiet_win())
+        _player = _spawn_player(player_cmd(cur))
         prefetch = None
         if i + 1 < len(chunks):
             prefetch = threading.Thread(
@@ -615,6 +930,269 @@ def play_chunked(text: str, cfg: dict, synth) -> None:
         if prefetch:
             prefetch.join()
     release()
+
+# ------------------------------------------------- Windows: a player with a transport
+#
+# The per-chunk PowerShell player can only start and die. Pause, skip and
+# "which word is being spoken right now" all need a player that can be asked
+# things, so on Windows the reader plays the audio itself, through winmm's MCI.
+# One process, one audio session for the whole reading.
+
+SKIP_MS = 10_000            # one press of back / forward
+PAUSE_LIMIT = 15 * 60       # a reading left paused this long has been forgotten
+
+
+def part_path(i: int, ext: str = "wav") -> pathlib.Path:
+    return pathlib.Path(tempfile.gettempdir()) / f"claude-read-aloud-{os.getpid()}-{i}.{ext}"
+
+
+def send_command(word: str) -> bool:
+    """Ask the running reading to pause / resume / toggle / back / forward."""
+    if not PIDFILE.exists():
+        return False
+    CMDFILE.write_text(word)
+    return True
+
+
+def take_command() -> str:
+    try:
+        word = CMDFILE.read_text().strip()
+        CMDFILE.unlink(missing_ok=True)
+        return word
+    except OSError:
+        return ""
+
+
+def estimate_words(text: str, seconds: float) -> list:
+    """Word timings when the voice gives none: share the clip out by length.
+
+    Longer words take longer to say and punctuation is a pause. Rough, but it
+    keeps a highlight within a word or two of the voice, which is what a
+    reader following along needs.
+    """
+    tokens = text.split()
+    if not tokens or seconds <= 0:
+        return []
+    weights = [len(t) + (7 if t[-1] in ".!?" else 3 if t[-1] in ",;:" else 1) for t in tokens]
+    scale = seconds / sum(weights)
+    out, at = [], 0.0
+    for tok, w in zip(tokens, weights):
+        pause = (6 if tok[-1] in ".!?" else 2 if tok[-1] in ",;:" else 0) * scale
+        out.append([tok, round(at, 3), round(at + w * scale - pause, 3)])
+        at += w * scale
+    return out
+
+
+def wav_seconds(path: pathlib.Path) -> float:
+    with wave.open(str(path)) as w:
+        return w.getnframes() / float(w.getframerate() or 1)
+
+
+class _Mci:
+    """winmm's MCI wave player: play, pause, seek, and report position."""
+
+    def __init__(self) -> None:
+        import ctypes
+        self._buf = ctypes.create_unicode_buffer(256)
+        self._send = ctypes.windll.winmm.mciSendStringW
+        self._open = False
+
+    def cmd(self, text: str) -> str:
+        err = self._send(text, self._buf, 255, None)
+        if err:
+            raise OSError(f"audio player refused '{text.split()[0]}' (mci error {err})")
+        return self._buf.value
+
+    def load(self, path: pathlib.Path) -> int:
+        """Open a WAV; returns its length in milliseconds."""
+        self.close()
+        self.cmd(f'open "{path}" type waveaudio alias cra')
+        self._open = True
+        self.cmd("set cra time format milliseconds")
+        return int(self.cmd("status cra length"))
+
+    def play(self, from_ms: int) -> None:
+        self.cmd(f"play cra from {max(0, int(from_ms))}")
+
+    def halt(self) -> None:
+        self.cmd("stop cra")
+
+    def pos(self) -> int:
+        return int(self.cmd("status cra position"))
+
+    def playing(self) -> bool:
+        return self.cmd("status cra mode") == "playing"
+
+    def close(self) -> None:
+        if self._open:
+            try:
+                self.cmd("close cra")
+            except OSError:
+                pass
+            self._open = False
+
+
+class _DictationWatch(threading.Thread):
+    """Notices when the listener starts talking to a dictation app.
+
+    Two signs, either is enough. A microphone that was idle is now in use by
+    another program; or our own volume has just been pulled to zero, which is
+    what dictation apps do to everything else while they listen. The reading
+    pauses rather than talking over the person, or into silence.
+
+    The same thread mends a volume left at zero by an earlier reading that was
+    cut off while silenced: Windows remembers a volume per program, so without
+    this every later reading would "play" in total silence.
+    """
+
+    def __init__(self, enabled: bool) -> None:
+        super().__init__(daemon=True)
+        self.enabled = enabled
+        self._fired = threading.Event()
+        self._unduck = threading.Event()
+
+    def take(self) -> bool:
+        """True once per event: dictation has just started."""
+        if self._fired.is_set():
+            self._fired.clear()
+            return True
+        return False
+
+    def unduck(self) -> None:
+        """The listener asked for sound again: make sure there is some."""
+        self._unduck.set()
+
+    def run(self) -> None:
+        try:
+            audio = _WinAudio()
+            me = os.getpid()
+            known = audio.active_capture_pids()      # mics already busy are not news
+            seen_own = False
+            while True:
+                time.sleep(0.25)
+                level = audio.volume_of(me)
+                if level is not None:
+                    silent = level < 0.01
+                    if not seen_own:
+                        seen_own = True
+                        if silent:                   # left over from a reading cut off mid-dictation
+                            audio.restore_volume(me)
+                    elif self._unduck.is_set():
+                        self._unduck.clear()
+                        if silent:
+                            audio.restore_volume(me)
+                    elif silent and self.enabled:
+                        self._fired.set()
+                active = audio.active_capture_pids()
+                if self.enabled and (active - known - {me}):
+                    self._fired.set()
+                known = active
+        except Exception:                        # noqa: BLE001 — a watcher must never cost the reading
+            pass
+
+
+def _play_chunked_win(chunks: list, cfg: dict, synth) -> None:
+    n = len(chunks)
+    ready = [threading.Event() for _ in chunks]
+    errors: list = [None] * n
+    at = {"i": 0}
+    gate = threading.Condition()
+
+    def fetch() -> None:
+        # Stay one chunk ahead of the voice and no further: a reading stopped
+        # after ten seconds should not have paid for ten minutes of speech.
+        for j in range(n):
+            with gate:
+                while j > at["i"] + 1:
+                    gate.wait(0.5)
+            try:
+                timed = synth(chunks[j], part_path(j))
+                words = timed or estimate_words(chunks[j], wav_seconds(part_path(j)))
+                part_path(j, "json").write_text(
+                    json.dumps({"chunk": j, "exact": bool(timed), "words": words}),
+                    encoding="utf-8")
+            except Exception as e:               # noqa: BLE001 — reported by the player loop
+                errors[j] = e
+            ready[j].set()
+
+    threading.Thread(target=fetch, daemon=True).start()
+    watch = _DictationWatch(bool(cfg.get("pause_on_dictation", True)))
+    watch.start()
+    mci = _Mci()
+    # Sound leaves the speakers a little after the player reports it: buffers,
+    # and for Bluetooth a radio link. The highlight is told to wait that long.
+    lag = float(cfg.get("audio_latency", 0.15))
+    seq = 0
+    i, start, paused = 0, 0, False
+
+    def publish(state: str, pos_ms: int) -> None:
+        nonlocal seq
+        seq += 1
+        set_state(state, chunk=i, chunks=n, seq=seq, pos=round(pos_ms / 1000, 3),
+                  t0=round(time.time() - pos_ms / 1000 + lag, 3))
+
+    try:
+        while 0 <= i < n:
+            with gate:
+                at["i"] = i
+                gate.notify_all()
+            if not ready[i].is_set():
+                publish("loading", 0)
+                while not ready[i].wait(0.1):
+                    take_command()               # nothing to pause yet; drop it
+            if errors[i] is not None:
+                raise errors[i]
+            length = mci.load(part_path(i))
+            if start < 0:                        # "back" out of the next chunk: count from the end
+                start = length + start
+            pos = max(0, min(start, length - 50))
+            if paused:
+                paused_at = time.time()
+                publish("paused", pos)
+            else:
+                mci.play(pos)
+                publish("playing", pos)
+            began, told, nxt = time.time(), time.time(), None
+
+            while nxt is None:
+                time.sleep(0.04)
+                word = take_command()
+                if watch.take() and not paused:
+                    word = "pause"
+                if not paused:
+                    pos = mci.pos()
+                if word in ("pause", "toggle") and not paused:
+                    mci.halt()
+                    paused, paused_at = True, time.time()
+                    publish("paused", pos)
+                elif word in ("resume", "toggle") and paused:
+                    watch.unduck()
+                    mci.play(pos)
+                    paused, began = False, time.time()
+                    publish("playing", pos)
+                elif word in ("back", "forward"):
+                    target = pos + (SKIP_MS if word == "forward" else -SKIP_MS)
+                    if target < 0 and i > 0:
+                        nxt = (i - 1, target)            # negative: from the end of that chunk
+                    elif target >= length - 50:
+                        nxt = (i + 1, 0)
+                    else:
+                        pos = max(0, target)
+                        if not paused:
+                            mci.play(pos)
+                            began = time.time()
+                        publish("paused" if paused else "playing", pos)
+                elif not paused and not mci.playing() and time.time() - began > 0.3:
+                    nxt = (i + 1, 0)                     # this chunk has played out
+                elif paused and time.time() - paused_at > PAUSE_LIMIT:
+                    return
+                elif not paused and time.time() - told > 1.0:
+                    told = time.time()
+                    publish("playing", pos)              # keeps followers from drifting
+            mci.close()
+            i, start = nxt
+    finally:
+        mci.close()
 
 # --------------------------------------------------------------------------- modes
 
@@ -634,11 +1212,12 @@ def hook_mode() -> int:
     """Stop-hook entry: exit fast and NEVER fail — Claude's flow comes first."""
     try:
         event = json.loads(sys.stdin.read() or "{}")
-        if not load_config().get("auto_read"):
+        mode = load_config().get("auto_read")
+        if not mode:
             return 0
         path = event.get("transcript_path", "")
         if path and pathlib.Path(path).exists():
-            detach(["--transcript", path])
+            detach(["--transcript", path] + (["--first-lines"] if mode == "short" else []))
     except Exception as e:                        # noqa: BLE001 — deliberate
         print(f"read-aloud hook: {e}", file=sys.stderr)
     return 0
@@ -772,12 +1351,15 @@ def list_voices(cfg: dict) -> int:
 def show_status(cfg: dict) -> None:
     keys = {p: ("env" if os.environ.get(f"{p.upper()}_API_KEY")
                 else "config" if cfg.get("api_keys", {}).get(p) else "—")
-            for p in ("speechify", "elevenlabs", "openai")}
+            for p in ("speechify", "elevenlabs", "openai", "openrouter")}
     print(f"config    : {config_path()}")
     print(f"provider  : {cfg['provider']}"
           + (f"  (voice: {cfg['voice']})" if cfg["voice"] else "  (default voice)"))
     print(f"speed     : {cfg['speed']}")
-    print(f"auto_read : {'on — every reply is spoken' if cfg['auto_read'] else 'off'}")
+    auto = cfg["auto_read"]
+    print("auto_read : " + ("short — the first lines of every reply are spoken" if auto == "short"
+                            else "on — every reply is spoken" if auto else "off"))
+    print(f"dictation : {'pause the reading when a microphone comes on' if cfg.get('pause_on_dictation', True) else 'keep reading'}")
     print(f"api keys  : " + "  ".join(f"{p}:{s}" for p, s in keys.items()))
 
 
@@ -802,11 +1384,19 @@ def main() -> int:
                     help="save this voice to the config")
     ap.add_argument("--set-provider", dest="set_provider",
                     choices=["system", "kokoro", "speechify", "elevenlabs",
-                             "openai", "command"])
+                             "openai", "openrouter", "command"])
     ap.add_argument("--set-speed", dest="set_speed", type=float)
     ap.add_argument("--get-config", action="store_true", dest="get_config",
                     help="print effective config as JSON (for UI panels)")
-    ap.add_argument("--auto", choices=["on", "off"])
+    ap.add_argument("--auto", choices=["on", "off", "short"],
+                    help="read every reply: whole (on), first lines (short), or never (off)")
+    ap.add_argument("--first-lines", action="store_true", dest="first_lines",
+                    help="speak only the opening sentences")
+    ap.add_argument("--set-dictation", dest="set_dictation", choices=["pause", "ignore"],
+                    help="what a reading does when a microphone comes on")
+    for word in ("pause", "resume", "toggle", "back", "forward"):
+        ap.add_argument(f"--{word}", action="store_true",
+                        help=f"{word} the reading in progress")
     ap.add_argument("--print", action="store_true", dest="print_only")
     args = ap.parse_args()
 
@@ -815,6 +1405,12 @@ def main() -> int:
     if args.stop:
         stop()
         return 0
+    for word in ("pause", "resume", "toggle", "back", "forward"):
+        if getattr(args, word):
+            if not send_command(word):
+                print("nothing is being read", file=sys.stderr)
+                return 1
+            return 0
 
     if args.setup:
         return setup_kokoro()
@@ -825,10 +1421,13 @@ def main() -> int:
         print(json.dumps({
             "provider": cfg["provider"], "voice": cfg["voice"],
             "speed": cfg["speed"], "auto_read": bool(cfg["auto_read"]),
+            "auto_mode": ("short" if cfg["auto_read"] == "short"
+                          else "on" if cfg["auto_read"] else "off"),
+            "pause_on_dictation": bool(cfg.get("pause_on_dictation", True)),
             "kokoro_ready": all(p.exists() for p in (vp, model, vb, runner)),
             "keys": {p: bool(os.environ.get(f"{p.upper()}_API_KEY")
                              or cfg.get("api_keys", {}).get(p))
-                     for p in ("speechify", "elevenlabs", "openai")},
+                     for p in ("speechify", "elevenlabs", "openai", "openrouter")},
         }))
         return 0
     if args.set_provider:
@@ -859,9 +1458,16 @@ def main() -> int:
         show_status(cfg)
         return 0
     if args.auto:
-        cfg["auto_read"] = args.auto == "on"
+        cfg["auto_read"] = "short" if args.auto == "short" else args.auto == "on"
         save_config(cfg)
-        print(f"auto-read {'on — every reply will be spoken' if cfg['auto_read'] else 'off'}")
+        print("auto-read " + ("short — the first lines of every reply will be spoken"
+                              if args.auto == "short"
+                              else "on — every reply will be spoken" if cfg["auto_read"] else "off"))
+        return 0
+    if args.set_dictation:
+        cfg["pause_on_dictation"] = args.set_dictation == "pause"
+        save_config(cfg)
+        print(f"when a microphone comes on: {args.set_dictation}")
         return 0
 
     if args.detach:
@@ -890,6 +1496,8 @@ def main() -> int:
         raw = last_reply(t)
 
     text = spoken_form(raw, int(cfg["max_chars"]))
+    if args.first_lines:
+        text = first_lines(text, int(cfg.get("auto_sentences", 3)))
     if not text:
         print("nothing to speak", file=sys.stderr)
         return 1
@@ -900,11 +1508,17 @@ def main() -> int:
     # Claimed before the engine is built, not after: loading a 300MB model or
     # waiting on a cloud voice is exactly the window a second click lands in.
     claim()
-    synth = make_synth(cfg)
-    if synth is None:
-        speak_direct(text, cfg)
-    else:
-        play_chunked(text, cfg, synth)
+    try:
+        synth = make_synth(cfg)
+        if synth is None:
+            speak_direct(text, cfg)
+        else:
+            play_chunked(text, cfg, synth)
+    except Exception as e:                        # noqa: BLE001
+        # One plain line, not a traceback: it is shown to the listener as-is.
+        release()
+        print(f"read-aloud: {e}", file=sys.stderr)
+        return 1
     return 0
 
 

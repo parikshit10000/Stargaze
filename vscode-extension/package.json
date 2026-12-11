@@ -1,6 +1,6 @@
 {
   "name": "claude-read-aloud-button",
-  "displayName": "Claude Read Aloud \u2014 Buttons",
+  "displayName": "Claude Read Aloud — Buttons",
   "description": "Buttons and hotkeys for the claude-read-aloud plugin: status bar, Claude Code toolbar, right-click \"Read aloud\", and an optional in-chat composer button.",
   "version": "0.2.0",
   "publisher": "MichaelGifford",
@@ -49,6 +49,18 @@
       {
         "command": "claudeReadAloud.removeComposerButton",
         "title": "Claude Read Aloud: Remove in-chat button (restore originals)"
+      },
+      {
+        "command": "claudeReadAloud.togglePause",
+        "title": "Claude Read Aloud: Pause or resume reading"
+      },
+      {
+        "command": "claudeReadAloud.back",
+        "title": "Claude Read Aloud: Go back 10 seconds"
+      },
+      {
+        "command": "claudeReadAloud.forward",
+        "title": "Claude Read Aloud: Skip forward 10 seconds"
       }
     ],
     "keybindings": [
@@ -61,6 +73,21 @@
         "key": "ctrl+alt+x",
         "mac": "cmd+alt+x",
         "command": "claudeReadAloud.stop"
+      },
+      {
+        "key": "ctrl+alt+p",
+        "mac": "cmd+alt+p",
+        "command": "claudeReadAloud.togglePause"
+      },
+      {
+        "key": "ctrl+alt+,",
+        "mac": "cmd+alt+,",
+        "command": "claudeReadAloud.back"
+      },
+      {
+        "key": "ctrl+alt+.",
+        "mac": "cmd+alt+.",
+        "command": "claudeReadAloud.forward"
       }
     ],
     "views": {
