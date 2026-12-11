@@ -10,7 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const Module = require('module');
 const { spawnSync } = require('child_process');
-const { createLive, createHandler, STALE_MS } = require('../live-server');
+const { createLive, createHandler, sid, STALE_MS } = require('../live-server');
 const { findReader, compareVersions, NOT_FOUND } = require('../find-plugin');
 
 let fails = 0, passes = 0;
@@ -65,7 +65,7 @@ async function partOne() {
     selectionText: () => sel.text,
     live,
     liveConfig: () => ({ enabled: true, animations: false, dim: 30, flash: true }),
-    onLive: (p, prev) => seenLive.push([p.seq, p.phase, prev && prev.phase]),
+    onLive: (p, ...rest) => seenLive.push([p.seq, p.phase, rest.length]),
   }));
   const port = srv.address().port;
   const WEBVIEW = 'vscode-webview://0abc123';
@@ -130,7 +130,7 @@ async function partOne() {
   r = await get();
   ok(JSON.stringify(r.json.state) === before, 'state unchanged after bad posts');
   ok(seenLive.length === 4, 'onLive called once per accepted post: ' + JSON.stringify(seenLive));
-  ok(seenLive[1][0] === 3 && seenLive[1][2] === 'thinking', 'onLive gets the previous state too');
+  ok(seenLive[1][0] === 3 && seenLive[1][2] === 0, 'onLive gets the payload alone (no unused prev)');
 
   // ring buffer of 50
   for (let i = 0; i < 60; i++) await post(payload({ session: 'ring', seq: 10 + i, phase: 'working', event: 'task-done' }));
@@ -264,6 +264,7 @@ function stubVscode(settings) {
   class ThemeColor { constructor(id) { this.id = id; } }
   const vscode = {
     __items: items, __commands: commands, __executed: executed, __warnings: [], __onConfig: null,
+    __infos: [], __status: [], __output: [],
     ThemeColor,
     StatusBarAlignment: { Left: 1, Right: 2 },
     ConfigurationTarget: { Global: 1 },
@@ -276,7 +277,9 @@ function stubVscode(settings) {
         return it;
       },
       registerWebviewViewProvider: () => ({ dispose() {} }),
-      showInformationMessage: async () => undefined,
+      showInformationMessage: async (...a) => { vscode.__infos.push(a[0]); return undefined; },
+      setStatusBarMessage: (text) => { vscode.__status.push(text); return { dispose() {} }; },
+      createOutputChannel: () => ({ appendLine: l => vscode.__output.push(l), dispose() {} }),
       showWarningMessage: async (...a) => { vscode.__warnings.push(a[0]); return undefined; },
       showErrorMessage: async (...a) => { vscode.__warnings.push(a[0]); return undefined; },
     },
@@ -636,11 +639,336 @@ function partThree() {
   fs.rmSync(tmpCfg, { recursive: true, force: true });
 }
 
+// ------------------------------------------------------------ one sky per session
+async function partSessions() {
+  console.log('--- each panel asks for its own session');
+  let clock = 5_000_000;
+  const live = createLive({ now: () => clock });
+  const srv = await listen(createHandler({
+    status: () => ({}), words: () => null, speakText() {}, speakTranscript() {}, stop() {}, tell() {},
+    setSelection() {}, selectionText: () => '', live, liveConfig: () => ({ enabled: true, animations: true, dim: 0, flash: true }),
+  }));
+  const port = srv.address().port;
+  const get = q => request(port, 'GET', '/live' + q, undefined, { Origin: 'vscode-webview://x' });
+  const post = b => request(port, 'POST', '/live', b, { 'Content-Type': 'application/json' });
+  const A = 'aaaaaaaa-1111-2222-3333-444444444444', B = 'bbbbbbbb-1111-2222-3333-444444444444';
+  await post(payload({ session: A, seq: 1, phase: 'working', event: 'task-done' }));
+  await post(payload({ session: B, seq: 1, phase: 'waiting', event: 'needs-you' }));
+  await post(payload({ session: A, seq: 2, phase: 'done', event: 'reply-done' }));
+  await post(payload({ session: B, seq: 2, phase: 'waiting' }));
+  let r = await get('?since=0&session=' + A);
+  ok(r.code === 200 && r.json.state && r.json.state.session === A && r.json.state.phase === 'done',
+    '?session=A: A\'s own state, though B posted last');
+  ok(r.json.events.map(e => e.kind).join(',') === 'task-done,reply-done' && r.json.events.every(e => e.session === A) && r.json.lastId === 3,
+    '?session=A: only A\'s events, lastId still the global one: ' + JSON.stringify(r.json.events.map(e => e.id)));
+  r = await get('?since=0&session=' + B);
+  ok(r.json.state.session === B && r.json.state.phase === 'waiting' && r.json.events.length === 1 && r.json.events[0].kind === 'needs-you',
+    '?session=B: B\'s state and only B\'s event');
+  r = await get('?since=1&session=' + A);
+  ok(r.json.events.length === 1 && r.json.events[0].id === 3, 'since still counts with a session: ' + r.json.events.map(e => e.id));
+  r = await get('?since=0');
+  ok(r.json.state.session === B && r.json.events.length === 3 && r.json.lastId === 3,
+    'no session param: today\'s reply (last writer wins, every event)');
+  r = await get('?since=0&session=nobody');
+  ok(r.json.state === null && r.json.events.length === 0 && r.json.lastId === 3, 'an unknown session: state null, no events');
+  r = await get('?since=0&session=' + encodeURIComponent('<a b="' + A + '">'));
+  ok(r.json.state === null || r.json.state.session !== A, 'odd characters are dropped, never matched loosely');
+  r = await get('?since=0&session=');
+  ok(r.json.state.session === B && r.json.events.length === 3, 'an empty session param: today\'s reply');
+  // A session id with odd characters is matched by its sid (letters, digits, dashes, at most 40).
+  await post(payload({ session: 'C:/x y/' + 'z'.repeat(50), seq: 1, phase: 'thinking', event: 'error' }));
+  r = await get('?since=0&session=' + sid('C:/x y/' + 'z'.repeat(50)));
+  ok(r.json.state && r.json.state.phase === 'thinking' && r.json.events.length === 1 && sid('C:/x y/zz') === 'Cxyzz' &&
+     sid('C:/x y/' + 'z'.repeat(50)).length === 40, 'sid(): letters, digits, dashes, cut at 40, and the strip\'s id finds it');
+  // Stale: the same 30 minutes as today, per session.
+  clock += STALE_MS - 1000;
+  await post(payload({ session: B, seq: 3, phase: 'idle' }));
+  clock += 2000;
+  r = await get('?since=0&session=' + A);
+  ok(r.json.state === null, 'A quiet for 30 minutes: its state is null');
+  r = await get('?since=0&session=' + B);
+  ok(r.json.state && r.json.state.phase === 'idle', 'B posted lately: still there');
+  // At most 64 sessions are kept: the oldest goes first.
+  for (let i = 0; i < 70; i++) await post(payload({ session: 'many-' + i, seq: 1, phase: 'working' }));
+  r = await get('?since=0&session=many-0');
+  const r69 = await get('?since=0&session=many-69');
+  ok(r.json.state === null && r69.json.state && r69.json.state.session === 'many-69', 'capped at 64 sessions: the oldest is dropped');
+  const res = live.post(payload({ session: 'p', seq: 1, phase: 'idle' }), 10);
+  ok(res.code === 204 && !('prev' in res), 'post() result has no unused prev');
+  await new Promise(res2 => srv.close(res2));
+}
+
+// ------------------------------------------------------------ a second window, no Python, an old holder
+// A fresh copy of extension.js with its own vscode stub (another window).
+// TEMP/TMP point at a scratch folder first, so its pid and state files are
+// its own and no real reading is ever stopped.
+function loadExt(settings, port) {
+  process.env.CRA_TEST_PORT = String(port);
+  const vscode = stubVscode(settings);
+  delete require.cache[require.resolve('../extension.js')];
+  const load = Module._load;
+  Module._load = function (req, ...rest) { return req === 'vscode' ? vscode : load.call(this, req, ...rest); };
+  try {
+    const ext = require('../extension.js');
+    const subs = [];
+    return { ext, vscode, T: ext.__test, subs,
+      activate() { ext.activate({ subscriptions: subs, globalState: { get: () => true, update: async () => {} } }); },
+      close() { ext.deactivate(); for (const s of subs) { try { s.dispose(); } catch { /* stub */ } } } };
+  } finally { Module._load = load; }
+}
+
+async function freePort() {
+  const probe = await listen(() => {});
+  const port = probe.address().port;
+  await new Promise(r => probe.close(r));
+  return port;
+}
+
+async function partWindows() {
+  console.log('--- a second window, no Python, an older window holding the port');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cra-win-'));
+  const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
+  process.env.TEMP = process.env.TMP = process.env.TMPDIR = tmp;
+  // A stand-in reader: node itself as "python", a script that writes what it is given.
+  const heard = path.join(tmp, 'heard.txt');
+  const reader = path.join(tmp, 'reader.js');
+  fs.writeFileSync(reader, `let t='';process.stdin.on('data',d=>t+=d);process.stdin.on('end',()=>require('fs').writeFileSync(${JSON.stringify(heard)},t));`);
+  const port = await freePort();
+  const base = { composerButton: false, 'notify.statusBar': true, 'notify.flashTaskbar': false, python: process.execPath, script: reader };
+  const A = loadExt({ ...base }, port);
+  A.activate();
+  await sleep(150);
+  ok(A.T.serverUp(), 'window A holds the port');
+  const B = loadExt({ ...base }, port);
+  B.T.setRetryDelay(60_000);
+  B.activate();
+  await sleep(400);
+  ok(!B.T.serverUp(), 'window B finds the port taken');
+  ok(B.vscode.__status.length === 0, 'A answers /live: B shows no "reload" hint: ' + JSON.stringify(B.vscode.__status));
+  let r = await request(port, 'POST', '/selection', 'words from the panel', { 'Content-Type': 'text/plain' });
+  ok(r.code === 204, 'the panel posts its selection to the window holding the port (A)');
+  const spoken = await B.T.speakSelection();
+  const t0 = Date.now();
+  while (!fs.existsSync(heard) && Date.now() - t0 < 5000) await sleep(50);
+  ok(spoken === true && fs.existsSync(heard) && fs.readFileSync(heard, 'utf8') === 'words from the panel',
+    'right-click "Read aloud" in window B: A reads the text');
+  ok(!B.vscode.__infos.some(m => /Nothing to read/.test(m)), 'and B shows no message');
+  await request(port, 'POST', '/selection', '', { 'Content-Type': 'text/plain' });
+  const none = await B.T.speakSelection();
+  ok(none === false && B.vscode.__infos.filter(m => /Nothing to read/.test(m)).length === 1,
+    'nothing selected: B shows today\'s message');
+  A.close();
+  await sleep(100);
+  const gone = await B.T.speakSelection();
+  ok(gone === false && B.vscode.__infos.filter(m => /Nothing to read/.test(m)).length === 2,
+    'no window answers at all: today\'s message, no error');
+  B.close();
+
+  // No Python at all: one plain message, and nothing thrown.
+  const C = loadExt({ ...base, 'notify.statusBar': false, python: 'cra-no-such-python-9z' }, port);
+  C.activate();
+  let thrown = 0;
+  const onThrow = () => { thrown++; };
+  process.on('uncaughtException', onThrow);
+  C.T.speakText('Hello there');
+  await sleep(400);
+  C.T.speakText('Hello again');
+  await sleep(400);
+  process.removeListener('uncaughtException', onThrow);
+  const said = C.vscode.__warnings.filter(m => /Python was not found/.test(m));
+  ok(thrown === 0, 'no Python: nothing thrown (no uncaught exception)');
+  ok(said.length === 1 && said[0] === C.T.PY_MISSING && C.vscode.__warnings.length === 1,
+    'no Python: exactly one plain message, even after two clicks: ' + JSON.stringify(C.vscode.__warnings));
+  C.close();
+  if (process.platform === 'win32') {
+    // Windows' own "python" that only points at the Microsoft Store exits 9009.
+    const stub = path.join(tmp, 'store-stub.js');
+    fs.writeFileSync(stub, "process.stderr.write('Python was not found; run without arguments to install from the Microsoft Store\\n');process.exit(9009);");
+    const S = loadExt({ ...base, 'notify.statusBar': false, script: stub }, port);
+    S.activate();
+    S.T.speakText('Hello there');
+    await sleep(600);
+    S.T.speakText('Hello again');
+    await sleep(600);
+    ok(S.vscode.__warnings.length === 1 && S.vscode.__warnings[0] === S.T.PY_MISSING,
+      'the Microsoft Store stub (exit 9009) counts as no Python: one plain message: ' + JSON.stringify(S.vscode.__warnings));
+    S.close();
+  }
+
+  // After an update, an older build may still hold the port: it has no /live.
+  const oldPort = await freePort();
+  const old = http.createServer((q, s) => { s.writeHead(404); s.end(); });
+  await new Promise(res => old.listen(oldPort, '127.0.0.1', res));
+  const D = loadExt({ ...base }, oldPort);
+  D.T.setRetryDelay(100);
+  D.activate();
+  const t1 = Date.now();
+  while (!D.vscode.__status.length && Date.now() - t1 < 3000) await sleep(30);
+  await sleep(500);                            // a few retries hit the port again meanwhile
+  ok(D.vscode.__status.length === 1 && D.vscode.__status[0] === 'Read aloud: reload your other windows to finish the update',
+    'an older window holds the port (404 on /live): one quiet status-bar hint: ' + JSON.stringify(D.vscode.__status));
+  ok(D.vscode.__output.some(l => /older build/.test(l)) && D.vscode.__warnings.length === 0 && D.vscode.__infos.length === 0,
+    'it is in the output channel too, and there is no popup');
+  D.close();
+  old.close(); old.closeAllConnections();
+
+  // Status bar "Done" uses the mod's own measure, like the strip.
+  const E = loadExt({ ...base, 'notify.flashTaskbar': false }, await freePort());
+  E.activate();
+  await sleep(150);
+  const item = E.T.liveItem();
+  E.T.onLive(JSON.parse(payload({ session: 'e', seq: 1, phase: 'done', lastTurnMs: 134_600, turnStartedAt: Date.now() - 999_000 })));
+  ok(item.visible && item.text === '$(check) Done \u00b7 2:14', 'lastTurnMs 134600: "Done \u00b7 2:14" (rounded down, as the strip): ' + item.text);
+  E.T.onLive(JSON.parse(payload({ session: 'e', seq: 2, phase: 'thinking' })));
+  E.T.onLive(JSON.parse(payload({ session: 'e', seq: 3, phase: 'done', lastTurnMs: 59_500 })));
+  ok(item.text === '$(check) Done \u00b7 0:59', 'lastTurnMs 59500: "0:59": ' + item.text);
+  E.T.onLive(JSON.parse(payload({ session: 'e', seq: 4, phase: 'thinking' })));
+  E.T.onLive(JSON.parse(payload({ session: 'e', seq: 5, phase: 'done', turnStartedAt: Date.now() - 134_000 })));
+  ok(item.text === '$(check) Done \u00b7 2:14', 'no lastTurnMs (an older mod): counted from the turn start as before');
+  ok(E.T.fmtClock(134_600) === '2:14' && E.T.fmtClock(59_999) === '0:59' && E.T.fmtClock(3_725_900) === '1:02:05', 'fmtClock rounds down');
+  E.close();
+
+  Object.assign(process.env, saved);
+  for (const k of Object.keys(saved)) if (saved[k] === undefined) delete process.env[k];
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// ------------------------------------------------------------ finding Claude Code, and the uninstall
+function partUninstall() {
+  console.log('--- find-claude-code.js and uninstall.js');
+  const { listAll, pickOne, versionOf } = require('../find-claude-code');
+  const savedOverride = process.env.CLAUDE_CODE_EXT_DIR;
+  delete process.env.CLAUDE_CODE_EXT_DIR;
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cra-home-'));
+  const copy = (base, name) => {
+    const d = path.join(fakeHome, base, 'extensions', name);
+    fs.mkdirSync(path.join(d, 'webview'), { recursive: true });
+    return d;
+  };
+  const old = copy('.cursor', 'anthropic.claude-code-2.1.99-win32-x64');
+  const cur = copy('.cursor', 'anthropic.claude-code-2.1.345-win32-x64');
+  const srvCopy = copy('.vscode-server', 'anthropic.claude-code-2.1.400');
+  const foreign = copy('.vscode', 'anthropic.claude-code-2.1.300');
+  fs.mkdirSync(path.join(fakeHome, '.cursor', 'extensions', 'anthropic.claude-code-9.9.9'));   // no webview: not a copy
+  // Originals with bytes that must survive exactly: CRLF, a BOM-less UTF-8 dash, a high byte.
+  const orig = tag => ({
+    wv: Buffer.concat([Buffer.from(`/* ${tag} webview */\r\nvar a=1;\n\u2014 end`, 'utf8'), Buffer.from([0xff, 0x00, 0x0a])]),
+    ej: Buffer.from(`/* ${tag} */ h=\`worker-src \${e.cspSource}\`;\r\n`, 'utf8'),
+  });
+  const patch = (dir, o) => {
+    const wv = path.join(dir, 'webview', 'index.js'), ej = path.join(dir, 'extension.js');
+    fs.writeFileSync(wv + '.cra-orig', o.wv);
+    fs.writeFileSync(ej + '.cra-orig', o.ej);
+    fs.writeFileSync(wv, Buffer.concat([o.wv, Buffer.from('\n;/* claude-read-aloud composer v6 0123456789ab */\n(function(){})();')]));
+    fs.writeFileSync(ej, Buffer.from(o.ej.toString('utf8').replace('${e.cspSource}`', '${e.cspSource}; connect-src http://127.0.0.1:48777`')));
+  };
+  for (const d of [old, cur, srvCopy, foreign]) fs.writeFileSync(path.join(d, 'webview', 'index.js'), 'stock;');
+  const curO = orig('cur'), srvO = orig('srv');
+  patch(cur, curO);
+  patch(srvCopy, srvO);
+  // Not ours: 2.1.99 is stock, with a leftover backup we must not touch.
+  fs.writeFileSync(path.join(old, 'webview', 'index.js.cra-orig'), 'someone else\'s backup');
+  // Another tool's patch on top of ours: hands off.
+  patch(foreign, orig('foreign'));
+  fs.appendFileSync(path.join(foreign, 'webview', 'index.js'), '\n/* claude-tts-button */');
+  const foreignBefore = fs.readFileSync(path.join(foreign, 'webview', 'index.js'));
+
+  ok(versionOf('anthropic.claude-code-2.1.345-win32-x64').join('.') === '2.1.345', 'versionOf reads the version before the platform');
+  const all = listAll({ homeDir: fakeHome });
+  ok(all.length === 4 && all.some(c => c.dir === srvCopy && c.server) && !all.some(c => /9\.9\.9/.test(c.dir)),
+    'listAll: every copy, servers included, folders without webview/index.js skipped: ' + all.map(c => path.basename(c.dir)).join(', '));
+  ok(pickOne({ homeDir: fakeHome }) === cur, 'pickOne: 2.1.345 in .cursor (not 2.1.99 by letters, not the newer server copy)');
+  const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cra-home0-'));
+  ok(pickOne({ homeDir: emptyHome }) === null, 'pickOne: nothing installed -> null');
+  const onlySrv = fs.mkdtempSync(path.join(os.tmpdir(), 'cra-home1-'));
+  const s1 = path.join(onlySrv, '.vscode-server', 'extensions', 'anthropic.claude-code-2.0.1');
+  fs.mkdirSync(path.join(s1, 'webview'), { recursive: true });
+  fs.writeFileSync(path.join(s1, 'webview', 'index.js'), '');
+  ok(pickOne({ homeDir: onlySrv }) === s1, 'pickOne: a server copy when no editor has one');
+  // A copy the editor marked in extensions/.obsolete (about to be deleted) is
+  // skipped, as the patcher skips it: both always pick the same copy.
+  const obsHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cra-home2-'));
+  const obsBase = path.join(obsHome, '.vscode', 'extensions');
+  for (const v of ['2.1.300', '2.1.310']) {
+    fs.mkdirSync(path.join(obsBase, 'anthropic.claude-code-' + v, 'webview'), { recursive: true });
+    fs.writeFileSync(path.join(obsBase, 'anthropic.claude-code-' + v, 'webview', 'index.js'), '');
+  }
+  fs.writeFileSync(path.join(obsBase, '.obsolete'), JSON.stringify({ 'anthropic.claude-code-2.1.310': true }));
+  ok(pickOne({ homeDir: obsHome }) === path.join(obsBase, 'anthropic.claude-code-2.1.300') &&
+    listAll({ homeDir: obsHome }).length === 1, 'a copy named in extensions/.obsolete is skipped');
+  fs.writeFileSync(path.join(obsBase, '.obsolete'), 'not json');
+  ok(pickOne({ homeDir: obsHome }) === path.join(obsBase, 'anthropic.claude-code-2.1.310'), 'an unreadable .obsolete skips nothing');
+
+  // extension.js's fallback (the editor could not say) uses the same rule.
+  const savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = process.env.USERPROFILE = fakeHome;
+  const T = require('../extension.js').__test;
+  const picked = T.claudeCodeExtDir();
+  Object.assign(process.env, savedHome);
+  for (const k of Object.keys(savedHome)) if (savedHome[k] === undefined) delete process.env[k];
+  ok(picked === cur, 'extension.js claudeCodeExtDir() falls back to pickOne(): ' + picked);
+
+  // The uninstall hook, run as the editor runs it: plain node, in the extension folder.
+  const env = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome };
+  delete env.CLAUDE_CODE_EXT_DIR;
+  const run = spawnSync(process.execPath, ['./uninstall.js'], { cwd: path.join(__dirname, '..'), env, encoding: 'utf8' });
+  ok(run.status === 0, 'node uninstall.js exits 0: ' + (run.stdout || '').trim().split('\n').length + ' lines');
+  const same = (f, b) => fs.readFileSync(f).equals(b);
+  ok(same(path.join(cur, 'webview', 'index.js'), curO.wv) && same(path.join(cur, 'extension.js'), curO.ej),
+    '2.1.345: both files equal the originals byte for byte');
+  ok(same(path.join(srvCopy, 'webview', 'index.js'), srvO.wv) && same(path.join(srvCopy, 'extension.js'), srvO.ej),
+    'the server copy too');
+  ok(!fs.existsSync(path.join(cur, 'webview', 'index.js.cra-orig')) && !fs.existsSync(path.join(cur, 'extension.js.cra-orig')) &&
+     !fs.existsSync(path.join(srvCopy, 'extension.js.cra-orig')), 'the backups are gone');
+  ok(fs.readFileSync(path.join(old, 'webview', 'index.js'), 'utf8') === 'stock;' &&
+     fs.readFileSync(path.join(old, 'webview', 'index.js.cra-orig'), 'utf8') === 'someone else\'s backup',
+    'a copy without our marker is untouched (its file and its backup)');
+  ok(same(path.join(foreign, 'webview', 'index.js'), foreignBefore) && fs.existsSync(path.join(foreign, 'webview', 'index.js.cra-orig')),
+    'a copy with the claude-tts-button patch is left alone');
+  // A backup that is not clean is never copied back.
+  patch(cur, curO);
+  fs.writeFileSync(path.join(cur, 'webview', 'index.js.cra-orig'), 'x;/* claude-read-aloud composer v6 aaa */');
+  const before = fs.readFileSync(path.join(cur, 'webview', 'index.js'));
+  const run2 = spawnSync(process.execPath, ['./uninstall.js'], { cwd: path.join(__dirname, '..'), env, encoding: 'utf8' });
+  ok(run2.status === 0 && same(path.join(cur, 'webview', 'index.js'), before) && same(path.join(cur, 'extension.js'), curO.ej),
+    'a backup that holds our own marker is not copied back (the clean extension.js backup still is)');
+  // Never throws, whatever it finds.
+  const { uninstall } = require('../uninstall.js');
+  let threw = false;
+  try { uninstall({ list: () => { throw new Error('boom'); } }); uninstall({ list: () => [{ dir: path.join(fakeHome, 'nope') }, null] }); } catch { threw = true; }
+  ok(!threw, 'uninstall() never throws');
+
+  for (const d of [fakeHome, emptyHome, onlySrv, obsHome]) fs.rmSync(d, { recursive: true, force: true });
+  if (savedOverride !== undefined) process.env.CLAUDE_CODE_EXT_DIR = savedOverride;
+
+  // The package: the hook is wired up, and the links point at this project.
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  ok(pkg.scripts && pkg.scripts['vscode:uninstall'] === 'node ./uninstall.js', 'package.json runs node ./uninstall.js on uninstall');
+  const links = JSON.stringify([pkg.repository, pkg.bugs, pkg.homepage]);
+  ok(!/michaelpgifford/i.test(links) && /parikshit10000\/claude-read-aloud/.test(pkg.repository.url) &&
+     /issues$/.test(pkg.bugs.url) && pkg.homepage === 'https://github.com/parikshit10000/claude-read-aloud',
+    'repository, bugs and homepage point at parikshit10000/claude-read-aloud: ' + links);
+  ok(pkg.version === '0.5.0' && pkg.name === 'claude-read-aloud-button' && pkg.publisher === 'MichaelGifford',
+    'version 0.5.0; name and publisher (the extension ID) unchanged');
+  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cra-vsix-')), 'x.vsix');
+  const py = process.platform === 'win32' ? 'python' : 'python3';
+  const b = spawnSync(py, [path.join(__dirname, '..', 'tools', 'build_vsix.py'), '--out', out], { encoding: 'utf8' });
+  if (b.error) console.log('(python not found: vsix check skipped)');
+  else {
+    ok(b.status === 0 && /extension\/uninstall\.js/.test(b.stdout) && /extension\/find-claude-code\.js/.test(b.stdout),
+      'the .vsix carries extension/uninstall.js and extension/find-claude-code.js');
+    fs.rmSync(path.dirname(out), { recursive: true, force: true });
+  }
+}
+
 (async () => {
   try {
     await partOne();
+    await partSessions();
     await partTwo();
     partThree();
+    await partWindows();
+    partUninstall();
   } catch (e) {
     fails++;
     console.log('FAIL threw: ' + (e && e.stack || e));

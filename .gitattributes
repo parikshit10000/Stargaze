@@ -1,4 +1,13 @@
+# One line ending everywhere: LF in the repo and in every checkout, on every
+# machine (Windows included). The patcher hashes inject/*.js as raw bytes, so
+# a CRLF checkout would give another hash than an LF one.
+* text=auto eol=lf
+
+# Binary: never touch the bytes.
+*.png binary
+*.vsix binary
+*.webm binary
+
 # Pictures and pages made by tools: GitHub folds them in diffs and language stats.
 # (A bare attribute is "set"; GitHub reads it the same as =true.)
 docs/preview/** linguist-generated
-*.png binary

@@ -77,7 +77,7 @@ function boot(opts) {
   w.document.getElementById('strip').getBoundingClientRect = () => rect(t.stripTop == null ? t.formTop - 76 : t.stripTop, 70);
   // The server: a reply built from `t.state`, `t.config`, `t.events`.
   t.state = payload(); t.config = { enabled: true, animations: true, dim: 0, flash: true }; t.events = []; t.nextId = 1;
-  t.emit = (kind, ageMs) => t.events.push({ id: t.nextId++, kind, at: Date.now() - (ageMs || 0), session: 's1' });
+  t.emit = (kind, ageMs, session) => t.events.push({ id: t.nextId++, kind, at: Date.now() - (ageMs || 0), session: session || 's1' });
   w.fetch = (url, o) => {
     t.fetches.push(url);
     t.fetchOpts.push(o || {});
@@ -253,6 +253,99 @@ function boot(opts) {
     p.close();
   }
 
+  // ---------------------------------------------------------------- a chat full of text: gutter star, then a bloom
+  {
+    const p = boot(); await sleep(80);
+    const count = s => p.$$('#cra-sky ' + s).length;
+    const words = p.$('[data-testid="assistant-message"] p');
+    const W = 420;
+    // Text fills the column 24..396 px, top to bottom: every diagonal path crosses it.
+    let gutters = true;
+    p.w.document.elementsFromPoint = (x, y) => {
+      if (gutters ? (x >= 24 && x <= W - 24) : !(y >= 300 && y <= 340 && x >= 100 && x <= 300)) return [words, p.$('#root'), p.w.document.body];
+      return [p.$('#root'), p.w.document.body];
+    };
+    p.t.emit('task-done');
+    const t0 = p.t.events[p.t.events.length - 1].at;
+    const fell = await watch(() => count('.cra-met.cra-fall') === 1, 3200, t0);
+    const star = p.$('#cra-sky .cra-met.cra-fall');
+    ok(fell >= 1595 && count('.cra-met') === 1 && count('.cra-met.cra-spark') === 0,
+      'every diagonal crosses text: task-done makes one falling star instead, after the strip cue (' + fell + ' ms)');
+    ok(star && (star.style.left === '6px' || star.style.left === (W - 8) + 'px') && star.style.animationDuration === '900ms',
+      'it drops down a side gutter (left ' + (star && star.style.left) + ', ' + (star && star.style.animationDuration) + ')');
+    const css = p.$('#cra-sky style').textContent;
+    ok(/@keyframes cra-fall-l\{0%\{transform:rotate\(265deg\)[^@]*translateX\(-140px\)/.test(css) && /rotate\(275deg\)/.test(css),
+      'falling star: about 265/275 degrees, 140 px of travel');
+    await sleep(1300);
+    ok(count('.cra-met') === 0, 'and it is gone after it falls');
+    gutters = false;                           // now the gutters hold text too; only a gap between messages is clear
+    p.t.emit('task-done');
+    const bl = await watch(() => count('.cra-bloom') === 1, 3200, Date.now());
+    const b = p.$('#cra-sky .cra-bloom');
+    const bx = b ? parseFloat(b.style.left) + 6 : -1, by = b ? parseFloat(b.style.top) + 6 : -1;
+    ok(bl > 0 && count('.cra-met') === 0, 'no clear path at all: a star blooms instead (' + bl + ' ms)');
+    ok(bx >= 106 && bx <= 294 && by >= 306 && by <= 334, 'in the clear spot, its 12x12 box off the words (' + bx + ', ' + by + ')');
+    ok(/@keyframes cra-bloom\{0%\{transform:scale\(\.6\)[^}]*\}50%\{transform:scale\(1\.4\)[^}]*\}100%\{transform:scale\(1\)/.test(css) &&
+      /\.cra-bloom\{[^}]*animation:cra-bloom \.6s ease-out 1 both/.test(css), 'bloom: 0.6 -> 1.4 -> 1 over 600 ms, once');
+    await sleep(1500);
+    ok(count('.cra-bloom') === 1, 'and the star stays a little brighter');
+    p.t.emit('task-done');
+    await watch(() => false, 2200, Date.now());
+    ok(count('.cra-bloom') === 1, 'another bloom replaces it: one at a time');
+    p.t.state = payload({ phase: 'thinking', turnStartedAt: 9000 }); await sleep(1100);
+    ok(count('.cra-bloom') === 0, 'a new turn: the star is ordinary again');
+    p.w.document.elementsFromPoint = () => [words, p.$('#root'), p.w.document.body];
+    p.t.emit('task-done');
+    ok(await watch(() => count('.cra-met,.cra-bloom') > 0, 2600, Date.now()) < 0, 'text truly everywhere: nothing plays');
+    p.close();
+    const q = boot({ reduce: true }); await sleep(80);
+    q.t.stripTop = 2000;
+    q.w.document.elementsFromPoint = (x, y) => (x >= 24 && x <= W - 24 ? [q.$('[data-testid="assistant-message"] p')] : []);
+    q.t.emit('task-done'); q.t.emit('reply-done');
+    ok(await watch(() => q.$$('#cra-sky .cra-met,#cra-sky .cra-bloom').length > 0, 2600, Date.now()) < 0,
+      'reduced motion: no falling star and no bloom either');
+    q.close();
+  }
+
+  // ---------------------------------------------------------------- each panel follows its own session
+  {
+    const p = boot(); await sleep(80);
+    const strip = p.$('#strip');
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 82"><g id="cra-s-aaa"><text>Working</text></g></svg>';
+    strip.setAttribute('src', 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg));
+    p.t.stripTop = 2000;                       // the strip is in the page but scrolled off: reply-done may play
+    await sleep(1100);
+    const last = () => p.t.fetches[p.t.fetches.length - 1];
+    ok(/[?&]session=aaa(&|$)/.test(last()) && /since=\d+/.test(last()), 'the strip names session aaa: the poll asks for it: ' + last());
+    // This fake server ignores the question (like an older companion): the sky checks for itself.
+    p.t.state = payload({ session: 'bbb', phase: 'waiting', contextPct: 90 }); await sleep(1100);
+    ok(p.$('#cra-sky').dataset.phase !== 'waiting' && p.stars() === 40, "another session's state is not this panel's picture");
+    p.w.document.elementsFromPoint = () => [];
+    p.t.emit('reply-done', 0, 'bbb');
+    ok(await watch(() => p.$$('#cra-sky .cra-met').length > 0, 2800, Date.now()) < 0, 'an event from session bbb does not play here');
+    p.t.state = payload({ session: 'aaa', phase: 'working', contextPct: 40 }); await sleep(1100);
+    ok(p.$('#cra-sky').dataset.phase === 'working' && p.stars() === 118, "this panel's own session draws: " + p.$('#cra-sky').dataset.phase);
+    p.t.emit('reply-done', 0, 'aaa');
+    ok(await watch(() => p.$$('#cra-sky .cra-met.cra-shoot').length === 1, 3200, Date.now()) > 0, 'an event from aaa plays');
+    // A redraw with no id (an older mod): every session, as before (never a stale sid).
+    strip.setAttribute('src', 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"/>'));
+    await sleep(1100);
+    ok(!/session=/.test(last()), 'a strip picture with no id: no session in the poll: ' + last());
+    // The id comes back: so does the session.
+    strip.setAttribute('src', 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg));
+    await sleep(1100);
+    ok(/session=aaa/.test(last()), 'the id is back: the poll asks for aaa again');
+    // A new chat in this panel (after /clear): its strip is not up yet. The
+    // sky must not keep asking for the chat that is gone.
+    strip.remove();
+    await sleep(1100);
+    ok(!/session=/.test(last()), 'no strip on the page: no session in the poll (not the old one): ' + last());
+    p.close();
+    const q = boot(); await sleep(1100);
+    ok(q.t.fetches.length > 0 && q.t.fetches.every(u => !/session=/.test(u)), 'a strip with no picture id: no session in the poll (every session, as before)');
+    q.close();
+  }
+
   // ---------------------------------------------------------------- reduced motion / animations off
   {
     const p = boot({ reduce: true }); await sleep(80);
@@ -370,10 +463,14 @@ function boot(opts) {
     ok(sky.classList.contains('cra-touch'), 'dictation (recording) holds it too');
     p.$('fieldset').removeAttribute('data-recording'); await sleep(2200);
     ok(!sky.classList.contains('cra-touch'), 'and lets go when dictation stops');
-    p.w.document.dispatchEvent(new p.w.CustomEvent('cra:listening', { detail: true }));
-    ok(sky.classList.contains('cra-touch'), 'a cra:listening event holds it');
-    p.w.document.dispatchEvent(new p.w.CustomEvent('cra:listening', { detail: false })); await sleep(1700);
-    ok(!sky.classList.contains('cra-touch'), 'cra:listening false lets go');
+    const stopRec = p.w.document.createElement('button');
+    stopRec.setAttribute('aria-label', 'Stop recording');
+    p.$('fieldset').appendChild(stopRec); await sleep(1100);
+    ok(sky.classList.contains('cra-touch'), 'the panel\'s "Stop recording" button (dictation on) holds it too');
+    p.$('fieldset').removeChild(stopRec); await sleep(2200);
+    ok(!sky.classList.contains('cra-touch'), 'and lets go when it goes');
+    // (Built from parts, so a search of the repo for the old names finds nothing here either.)
+    ok(!new RegExp('cra' + ':listening|__cra' + 'Listening').test(SRC), 'the old listening event and window flag are gone from sky.js');
     p.close();
   }
 

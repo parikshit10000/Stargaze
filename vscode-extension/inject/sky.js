@@ -245,6 +245,25 @@
     '@keyframes cra-spark{0%{transform:rotate(215deg) translateX(0);opacity:0}' +
       '15%{opacity:.6}65%{opacity:.6}100%{transform:rotate(215deg) translateX(-170px);opacity:0}}' +
     '#cra-sky .cra-met.cra-shower::before{width:70px}' +
+    // A falling star: when every diagonal path crosses text, a short, nearly
+    // straight drop down a side gutter (the left one leans right, the right
+    // one left, so both stay off the words).
+    '#cra-sky .cra-met.cra-fall{width:1.5px;height:1.5px;box-shadow:0 0 5px 1px rgba(255,255,255,.26);' +
+      'animation-duration:.9s;animation-timing-function:ease-in}' +
+    '#cra-sky .cra-met.cra-fall::before{width:40px;background:linear-gradient(90deg,rgba(255,255,255,.55),rgba(255,255,255,0))}' +
+    '#cra-sky .cra-met.cra-fall-l{transform:rotate(265deg);animation-name:cra-fall-l}' +
+    '#cra-sky .cra-met.cra-fall-r{transform:rotate(275deg);animation-name:cra-fall-r}' +
+    '@keyframes cra-fall-l{0%{transform:rotate(265deg) translateX(0);opacity:0}' +
+      '15%{opacity:.85}70%{opacity:.85}100%{transform:rotate(265deg) translateX(-140px);opacity:0}}' +
+    '@keyframes cra-fall-r{0%{transform:rotate(275deg) translateX(0);opacity:0}' +
+      '15%{opacity:.85}70%{opacity:.85}100%{transform:rotate(275deg) translateX(-140px);opacity:0}}' +
+    // A star bloom: with no clear path at all, one star in a clear spot swells
+    // once (0.6 -> 1.4 -> 1, 600 ms) and then stays a little brighter until
+    // the next turn.
+    '#cra-sky .cra-bloom{position:absolute;width:12px;height:12px;' +
+      'background:radial-gradient(circle,rgba(255,255,255,.9) 0,rgba(255,255,255,.9) 1.1px,rgba(236,242,255,.22) 2px,rgba(236,242,255,0) 6px);' +
+      'opacity:.8;transform:scale(1);animation:cra-bloom .6s ease-out 1 both}' +
+    '@keyframes cra-bloom{0%{transform:scale(.6);opacity:0}50%{transform:scale(1.4);opacity:1}100%{transform:scale(1);opacity:.8}}' +
     '#cra-sky .cra-met.cra-shoot{box-shadow:0 0 0 1px rgba(255,255,255,.08),0 0 8px 2px rgba(255,255,255,.34)}' +
     '#cra-sky .cra-met.cra-shoot::before{width:120px}' +
     '#cra-sky .cra-aurora{position:absolute;left:-40%;width:180%;top:-8%;height:40%;opacity:0;filter:blur(12px);' +
@@ -327,12 +346,40 @@
     return null;
   }
 
-  // Dictation: the panel marks its composer while recording. A flag or a
-  // `cra:listening` event from the buttons script counts too.
-  var heardListening = false;
+  // Dictation: the panel marks its composer while recording.
   function isListening() {
-    if (window.__craListening === true || heardListening) return true;
     return !!document.querySelector('fieldset[data-recording="true"],button[aria-label="Stop recording"]');
+  }
+
+  // Which session this panel shows. The status strip carries it in its picture
+  // as id="cra-s-<sid>" (letters, digits, dashes, at most 40), so each panel
+  // asks the server for its own session and its sky follows its own chat. The
+  // picture is decoded only when its src changes. No strip (a new chat whose
+  // strip is not up yet), or a strip with no id (an older mod): no session,
+  // every session as before. Never an older sid: after a /clear it would
+  // name the chat that is gone.
+  var stripSrc = null, stripSid = '';
+  function sidOf(session) {
+    return typeof session === 'string' ? session.replace(/[^A-Za-z0-9-]/g, '').slice(0, 40) : '';
+  }
+  function stripSession() {
+    var s = findStrip();
+    var src = s ? s.getAttribute('src') : null;
+    if (!src) return '';
+    if (src !== stripSrc) {
+      stripSrc = src;
+      stripSid = '';
+      var comma = src.indexOf(',');
+      var text = '';
+      if (comma > 0) {
+        try {
+          text = /;base64$/i.test(src.slice(0, comma)) ? atob(src.slice(comma + 1)) : decodeURIComponent(src.slice(comma + 1));
+        } catch (e) { text = ''; }
+      }
+      var m = text.match(/id="cra-s-([A-Za-z0-9-]{1,40})"/);
+      if (m) stripSid = m[1];
+    }
+    return stripSid;
   }
 
   // ------------------------------------------------------------- state
@@ -403,6 +450,7 @@
     fadeTimer = resizeTimer = pumpTimer = touchTimer = null;
     queue = [];
     cons = {}; gone = {}; slots = [];
+    bloomEl = null; bloomTurn = null;
     flowOn = false;
     touching = false;
     floorWhere = 'his';
@@ -600,35 +648,102 @@
 
   // How far each kind of meteor travels (its keyframes' translateX).
   var TRAVEL = { 'cra-shoot': 500, 'cra-shower': 500, 'cra-spark': 170 };
-  // rotate(215deg) translateX(-d) moves the head by d along this direction.
-  var MET_DX = -Math.cos(215 * Math.PI / 180), MET_DY = -Math.sin(215 * Math.PI / 180);
+  // rotate(a) translateX(-d) moves the head by d along (-cos a, -sin a).
+  function heading(deg) { var a = deg * Math.PI / 180; return { dx: -Math.cos(a), dy: -Math.sin(a) }; }
+  var DIAG = heading(215);
+  // The gutter drop: 140 px, nearly straight down, leaning in from each edge.
+  var FALL = { dist: 140, ms: 900, left: heading(265), right: heading(275) };
 
-  // Would a meteor from (x, y) cross anything to read? 8 points along its
-  // path; points outside the layer do not count (nothing is drawn there).
-  function pathFree(x, y, dist, size) {
+  // Would a meteor from (x, y), heading (dx, dy) for dist px, cross anything
+  // to read? 8 points along its path; points outside the layer do not count
+  // (nothing is drawn there).
+  function pathFree(x, y, dir, dist, size) {
     for (var i = 0; i < 8; i++) {
-      var t = i / 7, px = x + MET_DX * dist * t, py = y + MET_DY * dist * t;
+      var t = i / 7, px = x + dir.dx * dist * t, py = y + dir.dy * dist * t;
       if (px < 0 || py < 0 || px > size.w || py > size.h) continue;
       if (!spotFree(px, py)) return false;
     }
     return true;
   }
 
-  // A meteor on a clear path: up to 6 seeded start points, else none (null).
+  function putMeteor(cls, x, y, delay, dur) {
+    var m = div('cra-met ' + cls, parts.fx);
+    m.style.left = x + 'px';
+    m.style.top = y + 'px';
+    if (delay) m.style.animationDelay = delay + 'ms';
+    if (dur) m.style.animationDuration = dur + 'ms';
+    return m;
+  }
+
+  // A meteor on a clear path. First up to 6 seeded diagonal starts (the
+  // classic look); in a chat full of text those all cross words, so then a
+  // short falling star down a side gutter, scanning down for a clear run.
+  // null when there is no clear path anywhere.
   function meteor(cls, r, size, delay, dur) {
     var dist = TRAVEL[cls] || 500;
     for (var tries = 0; tries < 6; tries++) {
       var x = Math.round(size.w * (-0.05 + r() * 0.75));
       var y = Math.round(size.h * (-0.04 + r() * 0.32));
-      if (!pathFree(x, y, dist, size)) continue;
-      var m = div('cra-met ' + cls, parts.fx);
-      m.style.left = x + 'px';
-      m.style.top = y + 'px';
-      if (delay) m.style.animationDelay = delay + 'ms';
-      if (dur) m.style.animationDuration = dur + 'ms';
-      return m;
+      if (pathFree(x, y, DIAG, dist, size)) return putMeteor(cls, x, y, delay, dur);
+    }
+    return gutterStar(r, size, delay);
+  }
+
+  function gutterStar(r, size, delay) {
+    var sides = r() < 0.5 ? ['left', 'right'] : ['right', 'left'];
+    var drop = Math.ceil(FALL.dist * FALL.left.dy);
+    var top = HEADER_PX + 4, bottom = size.h - drop - 4;
+    if (bottom < top) return null;
+    var steps = Math.floor((bottom - top) / 20) + 1;
+    var first = Math.floor(r() * steps);         // start the scan at a seeded row, so it is not always the same spot
+    for (var s = 0; s < 2; s++) {
+      var side = sides[s], dir = FALL[side];
+      var x = side === 'left' ? 6 : size.w - 8;
+      for (var k = 0; k < steps; k++) {
+        var y = top + ((first + k) % steps) * 20;
+        if (!pathFree(x, y, dir, FALL.dist, size)) continue;
+        return putMeteor('cra-fall cra-fall-' + side.charAt(0), x, y, delay, FALL.ms);
+      }
     }
     return null;
+  }
+
+  // The last resort: one star brightens in place. A star of the sky itself
+  // where its 12x12 spot is clear, else any clear 12x12 spot. One at a time;
+  // it stays a little brighter until the next turn.
+  var bloomEl = null, bloomTurn = null;
+  function boxFree(x, y) {
+    return spotFree(x, y) && spotFree(x - 6, y - 6) && spotFree(x + 6, y - 6) &&
+      spotFree(x - 6, y + 6) && spotFree(x + 6, y + 6);
+  }
+  function bloom(r, size) {
+    var at = null, n = Math.max(0, Math.min(starN, STAR_TOTAL));
+    var start = Math.floor(r() * Math.max(1, n));
+    for (var i = 0; i < n && i < 60 && !at; i++) {
+      var s = STARS[(start + i) % n], sx = Math.round(s.x * size.w), sy = Math.round(s.y * size.h);
+      if (sx > 8 && sx < size.w - 8 && sy < size.h - 8 && boxFree(sx, sy)) at = { x: sx, y: sy };
+    }
+    if (!at) {
+      var cols = Math.max(1, Math.floor((size.w - 16) / 24)), rows = Math.max(1, Math.floor((size.h - HEADER_PX - 16) / 24));
+      var off = Math.floor(r() * cols * rows);
+      for (var j = 0; j < cols * rows && !at; j++) {
+        var c = (off + j) % (cols * rows);
+        var gx = 8 + (c % cols) * 24 + 6, gy = HEADER_PX + 8 + Math.floor(c / cols) * 24 + 6;
+        if (boxFree(gx, gy)) at = { x: gx, y: gy };
+      }
+    }
+    if (!at) return null;
+    if (bloomEl) bloomEl.remove();
+    bloomEl = div('cra-bloom', parts.fx);
+    bloomEl.style.left = (at.x - 6) + 'px';
+    bloomEl.style.top = (at.y - 6) + 'px';
+    bloomTurn = live && live.turnStartedAt != null ? live.turnStartedAt : null;
+    return bloomEl;
+  }
+
+  // A new turn: the bloomed star goes back to being an ordinary one.
+  function settleBloom(turn) {
+    if (bloomEl && turn !== bloomTurn) { bloomEl.remove(); bloomEl = null; }
   }
 
   // Is the status strip on screen? Then it already says "done" (it hops),
@@ -649,14 +764,14 @@
     if (kind === 'reply-done') {
       if (stripOnScreen()) return 0;
       m = meteor('cra-shoot', r, size, 0, 1200);
-      if (!m) return 0;
+      if (!m) return bloom(r, size) ? 600 : 0;
       made.push(m);
       dropLater(made, 1500);
       return 900;
     }
     if (kind === 'task-done') {
       m = meteor('cra-spark', r, size, 0, 800);
-      if (!m) return 0;
+      if (!m) return bloom(r, size) ? 600 : 0;
       made.push(m);
       dropLater(made, 1000);
       return 450;
@@ -868,6 +983,7 @@
     setStyle(parts.cool, 'opacity', bad ? '1' : '0');
     floor(phase);
     syncCons(s.helpers, s.turnStartedAt == null ? null : s.turnStartedAt);
+    settleBloom(s.turnStartedAt == null ? null : s.turnStartedAt);
     flow(phase === 'working' && moving && !touching);
   }
 
@@ -916,6 +1032,7 @@
     if (!wanted()) return;
     if (isListening()) touch();
     if (root) layout();
+    var asked = stripSession();
     inflight = true;
     var mine = ++reqNo;
     var ctl = null;
@@ -943,7 +1060,7 @@
     try {
       var opts = { mode: 'cors', cache: 'no-store' };
       if (ctl) opts.signal = ctl.signal;
-      p = fetch(SERVER + '/live?since=' + lastId, opts);
+      p = fetch(SERVER + '/live?since=' + lastId + (asked ? '&session=' + encodeURIComponent(asked) : ''), opts);
     } catch (e) { p = Promise.reject(e); }
     Promise.resolve(p).then(function (r) {
       if (!r || r.ok === false) throw new Error('bad reply');
@@ -951,12 +1068,15 @@
     }).then(function (j) {
       if (!settled()) return;
       fails = 0;
-      run(function () { onReply(j); });
+      run(function () { onReply(j, asked); });
       schedule();
     }, failed);
   }
 
-  function onReply(j) {
+  // asked: the session this poll asked for ('' for every session). An older
+  // server ignores the question and answers for every session, so its state
+  // and events are checked here too: another session's never play.
+  function onReply(j, asked) {
     if (!j || typeof j !== 'object') return;
     var c = j.config || {};
     cfg = { enabled: c.enabled !== false, animations: c.animations !== false, dim: num(c.dim, 0) };
@@ -969,7 +1089,8 @@
       return;
     }
     ensureLayer();
-    live = j.state && typeof j.state === 'object' ? j.state : null;
+    var st = j.state && typeof j.state === 'object' ? j.state : null;
+    if (!asked || !st || sidOf(st.session) === asked) live = st;
     layout();
     render();
     var at = num(j.now, now());
@@ -979,7 +1100,7 @@
       lastId = ev.id;
       var age = at - num(ev.at, 0);
       if (age > STALE_MS) continue;
-      if (live && ev.session && live.session && ev.session !== live.session) continue;
+      if (asked ? sidOf(ev.session) !== asked : (live && ev.session && live.session && ev.session !== live.session)) continue;
       moment(ev.kind, ev.id, Math.max(0, CUE_GAP_MS - age));   // after the strip's own cue
     }
     if (top > lastId) lastId = top;
@@ -1002,10 +1123,6 @@
     if (dead || !document.body) return;
     listen(document, 'input', onType, { capture: true, passive: true });
     listen(document, 'keydown', onType, { capture: true, passive: true });
-    listen(document, 'cra:listening', function (e) {
-      heardListening = !!(e && e.detail !== false && e.detail !== 0);
-      if (heardListening) touch();
-    });
     listen(document, 'visibilitychange', function () { if (!document.hidden) schedule(0); });
     listen(window, 'resize', function () { if (root) layout(); });
     if (motionQuery && motionQuery.addEventListener) {

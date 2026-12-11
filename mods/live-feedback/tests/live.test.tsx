@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { isTypedByPerson } from '../hooks/register'
+import { foundFrom, isTypedByPerson, snagText, stripModel, waitPhrase } from '../hooks/register'
 
 // Hooks registered with `on` here sit beneath the plugin and stand for the
 // engine: each `$` call is answered `{ value }`, each event by its own result.
@@ -57,7 +57,22 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[] } = {})
     /** While set, a tool call waits on it (a permission prompt is up). */
     gate: Promise<void> | undefined
     listCalls: number
-  } = { fetchFails: opts.fetchFails ?? false, surfaces: opts.surfaces, noAgentId: false, gate: undefined, listCalls: 0 }
+    /** The next this many posts are refused outright (the companion is reloading). */
+    rejectNext: number
+    /** What $.command.list() names. */
+    commands: string[]
+    /** Commands run through $.command.run. */
+    ran: string[]
+  } = {
+    fetchFails: opts.fetchFails ?? false,
+    surfaces: opts.surfaces,
+    noAgentId: false,
+    gate: undefined,
+    listCalls: 0,
+    rejectNext: 0,
+    commands: ['compact', 'clear', 'helpers'],
+    ran: [],
+  }
   const clock = mock.clock(on, { now: START })
   if (opts.surfaces) on('session.surfaces', () => ({ value: (state.surfaces ?? []) as never }))
 
@@ -78,6 +93,10 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[] } = {})
   })
   on('http.fetch', (_, e) => {
     requests.push({ url: e.url, method: e.init?.method, timeoutMs: e.init?.timeoutMs })
+    if (state.rejectNext > 0) {
+      state.rejectNext -= 1
+      throw new Error('connection refused')
+    }
     if (state.fetchFails) return { value: { status: 503, ok: false, headers: {}, text: '' } }
     posts.push(JSON.parse(String(e.init?.body)) as Posted)
     return { value: { status: 204, ok: true, headers: {}, text: '' } }
@@ -88,6 +107,12 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[] } = {})
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('session.attach', (_, e) => ({ clientId: e.clientId }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('command.list', () => ({ value: state.commands.map(name => ({ name, description: name, source: 'builtin' })) as never }))
+  on('command.run', (_, e) => {
+    state.ran.push(e.command)
+    return { text: 'ok' }
+  })
   on('agent.report', (_, e) => ({ text: e.text }))
   on('agent.spawn', () => {
     spawned += 1
@@ -98,6 +123,7 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[] } = {})
     if (String(e.tool) === 'Bash' && String((e as { command?: string }).command).includes('fail')) {
       return { isError: true, result: 'exit 1', text: 'exit 1' }
     }
+    if ((e as { old_string?: string }).old_string === 'fail') return { isError: true, result: 'no match', text: 'no match' }
     if (String(e.tool) === 'TaskCreate') {
       const subject = (e as { subject?: string }).subject ?? 'Task'
       return { result: { task: { id: `t-${subject.length}`, subject } } }
@@ -142,21 +168,39 @@ const spawn = ($: Engine, description: string, subagentType = 'general-purpose')
     fork: false,
   })
 
+type Viewport = { columns: number; rows: number; isFullscreen?: boolean }
+
 /** Mounts the band on a surface and reads what it drew. */
-async function band($: Engine, surface: (typeof ALL)[number]) {
-  const ui = await $.ui.mount({ ...BAND, surface })
+async function band($: Engine, surface: (typeof ALL)[number], o: { viewport?: Viewport; bodyColumns?: number } = {}) {
+  const ui = await $.ui.mount({
+    ...BAND,
+    props: { ...BAND.props, ...(o.bodyColumns !== undefined ? { bodyColumns: o.bodyColumns } : {}) },
+    ...(o.viewport ? { viewport: o.viewport } : {}),
+    surface,
+  })
   const texts = (await ui.findAll({ type: 'Text' })).map((x: { text: string }) => x.text)
   const svg = await ui.find({ type: 'Svg' })
   const button = await ui.find({ type: 'Button', key: 'helpers' })
+  const room = await ui.find({ type: 'Button', key: 'room' })
   const progress = await ui.find({ text: /Task \d+ of \d+/ })
   await ui.unmount()
   return {
     text: texts.join('\n'),
     alt: svg ? String(svg.props.alt) : undefined,
+    svg: svg ? String(svg.props.source) : undefined,
     hasButton: button !== undefined,
+    buttonLabel: button ? String(button.props.label) : undefined,
+    hasRoom: room !== undefined,
     progress: progress?.text,
   }
 }
+
+/** A surface that docks panes beside the chat (the terminal's fullscreen layout, a wide desktop). */
+const DOCKS: Viewport = { columns: 160, rows: 48, isFullscreen: true }
+/** The narrow VS Code panel, or the terminal's main screen: a pane would push the chat away. */
+const INLINE: Viewport = { columns: 60, rows: 40, isFullscreen: false }
+
+const viewBoxWidth = (svg: string | undefined) => Number(/viewBox="0 0 ([\d.]+) /.exec(svg ?? '')?.[1])
 
 const last = (w: World) => w.posts[w.posts.length - 1] as Posted
 
@@ -166,7 +210,7 @@ test('the band stays hidden until something happens, on every surface', async ($
   for (const surface of ALL) {
     const b = await band($, surface)
     expect(b.alt).toBeUndefined()
-    expect(b.text).not.toMatch(/Resting|Thinking|Working/)
+    expect(b.text).not.toMatch(/Resting|Ready|Thinking|Working/)
   }
 })
 
@@ -211,7 +255,7 @@ test('a turn: thinking, working with a step trail, done, then a quiet idle strip
   await w.clock.advance(20_100)
   expect(last(w).phase).toBe('idle')
   const idle = await band($, 'terminal')
-  expect(idle.text).toMatch(/Resting/)
+  expect(idle.text).toMatch(/› Ready · your turn · last: 0:12 · 1 file changed/)
   for (const surface of DRAWN) expect((await band($, surface)).alt).toMatch(/^Claude status:/)
 })
 
@@ -314,6 +358,7 @@ test('helpers: none, one, five; the pane opens once a turn; reports and refreshe
   const w = world(on)
   await begin($, w)
   await submit($, 'look around')
+  await band($, 'desktop', { viewport: DOCKS }) // panes dock beside the chat here
 
   // None: no button, and the pane says so.
   for (const surface of DRAWN) expect((await band($, surface)).hasButton).toBe(false)
@@ -378,6 +423,38 @@ test('helpers: none, one, five; the pane opens once a turn; reports and refreshe
   await spawn($, 'Fix the bug')
   await w.clock.settle()
   expect(w.opens).toHaveLength(3)
+})
+
+test("a running helper card's clock moves with no news from the helper", async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'look around')
+  await spawn($, 'Explore the codebase', 'Explore')
+  w.agents.push({ id: 'agent-1', status: 'running', taskStatus: 'running', tokenCount: 500, tokenSamples: [], label: 'Reading src/a.ts' })
+  await w.clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const card = async () => String((await ui.findAll({ type: 'Svg' }))[1]?.props.alt)
+  const first = await card()
+  expect(first).toMatch(/Working 0:0\d/)
+  // Nothing changes for 5 s (no new tokens): the still card still shows the time going on.
+  await w.clock.advance(5000)
+  const later = await card()
+  expect(later).not.toBe(first)
+  expect(later).toMatch(/Working 0:0[5-9]/)
+  // Claude's own turn ends while the helper runs on: the clock still moves (every 2 s).
+  await finish($, 'answer')
+  await w.clock.advance(2500) // past the Done picture's own one redraw (1.7 s)
+  const afterTurn = await card()
+  await w.clock.advance(4100)
+  expect(await card()).not.toBe(afterTurn)
+  // Once it is done, the card stands still.
+  await $.agent.report({ agentId: 'agent-1', subagentType: 'Explore', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'Found it.' })
+  w.agents.length = 0
+  await w.clock.settle()
+  const done = await card()
+  await w.clock.advance(5000)
+  expect(await card()).toBe(done)
+  await ui.unmount()
 })
 
 test('error reasons end the turn in the error state; a failed tool only shows a note', async ($, on) => {
@@ -566,10 +643,11 @@ test('a failed step shows on line 2 while Claude works on', async ($, on) => {
   await submit($, 'run it')
   await $.tool.call({ tool: 'Bash', command: 'fail now' })
   await w.clock.advance(300)
-  expect((await band($, 'terminal')).text).toMatch(/× A step failed: Bash/)
-  for (const surface of DRAWN) expect((await band($, surface)).alt).toMatch(/A step failed: Bash/)
+  expect((await band($, 'terminal')).text).toMatch(/× That command didn't work/)
+  for (const surface of DRAWN) expect((await band($, surface)).alt).toMatch(/That command didn't work/)
+  for (const surface of ALL) expect(JSON.stringify(await band($, surface))).not.toMatch(/Bash|step failed/)
   await w.clock.advance(6100)
-  expect((await band($, 'terminal')).text).not.toMatch(/A step failed/)
+  expect((await band($, 'terminal')).text).not.toMatch(/didn't work/)
 })
 
 test('helper tokens: one measure, not two added together', async ($, on) => {
@@ -610,10 +688,10 @@ test('pressing Stop is calm: idle, "Stopped · as you asked", no error, gone aft
   expect(term.text).not.toMatch(/Something went wrong|it was stopped/)
   for (const surface of DRAWN) expect((await band($, surface)).alt).toMatch(/^Claude status:/)
 
-  // 20 s on, the plain resting strip, posted once more.
+  // 20 s on, the plain "your turn" strip (no receipt after a Stop), posted once more.
   await w.clock.advance(20_100)
-  expect((await band($, 'terminal')).text).toMatch(/Resting/)
-  expect((await band($, 'terminal')).text).not.toMatch(/Stopped/)
+  expect((await band($, 'terminal')).text).toMatch(/› Ready · your turn$/m)
+  expect((await band($, 'terminal')).text).not.toMatch(/Stopped|last:/)
 
   // A new prompt clears it at once.
   await submit($, 'again')
@@ -781,13 +859,17 @@ test('plain words: what Claude is doing now', async ($, on) => {
   await w.clock.advance(1600)
   await $.tool.call({ tool: 'TodoWrite', todos: [{ content: 'a', activeForm: 'a', status: 'in_progress' }] })
   expect((await band($, 'terminal')).text).toMatch(/· Using figma/)
-  // A phrase younger than 1.5 s is not replaced.
+  // A phrase younger than 1.5 s is not replaced at once: the newer one waits its turn.
   await $.tool.call({ tool: 'Read', file_path: '/w/one.ts' })
   await w.clock.advance(1600)
   await $.tool.call({ tool: 'Read', file_path: '/w/two.ts' })
   await w.clock.advance(500)
   await $.tool.call({ tool: 'Read', file_path: '/w/three.ts' })
   expect((await band($, 'terminal')).text).toMatch(/· Reading two\.ts/)
+  await w.clock.advance(900)
+  expect((await band($, 'terminal')).text).toMatch(/· Reading two\.ts/)
+  await w.clock.advance(200) // two.ts is 1.6 s old now
+  expect((await band($, 'terminal')).text).toMatch(/· Reading three\.ts/)
   // Cleared when the turn ends.
   await finish($, 'answer')
   expect((await band($, 'terminal')).text).not.toMatch(/Reading/)
@@ -847,7 +929,12 @@ test('"Needs you" says what it asks: an edit, a run, a question', async ($, on) 
   expect((await waitDuring({ tool: 'WebFetch', url: 'https://x.y', prompt: 'p' }, 'permission prompt')).posted).toBe('OK to open a web page?')
   expect((await waitDuring({ tool: 'WebSearch', query: 'crab facts' }, 'permission prompt')).posted).toBe('OK to look up "crab facts" online?')
   expect((await waitDuring({ tool: 'ExitPlanMode', plan: 'x' }, 'permission prompt')).posted).toBe('OK to start on the plan?')
-  expect((await waitDuring({ tool: 'SomeTool' }, 'permission prompt')).posted).toBe('OK to use SomeTool?')
+  const unknown = await waitDuring({ tool: 'SomeTool' }, 'permission prompt')
+  expect(unknown.posted).toBe('OK to go ahead?') // never the raw tool name
+  expect(JSON.stringify(unknown)).not.toMatch(/SomeTool/)
+  const read = await waitDuring({ tool: 'Read', file_path: 'C:/work/app/extension.js' }, 'permission prompt')
+  expect(read.posted).toBe('OK to read extension.js?')
+  expect(read.alt).toMatch(/OK to read extension\.js\?/)
   const ask = await waitDuring(
     { tool: 'AskUserQuestion', questions: [{ header: 'Colour', question: 'Which colour should the strip use?', options: [] }] },
     'input needed',
@@ -864,4 +951,379 @@ test('"Needs you" says what it asks: an edit, a run, a question', async ($, on) 
   await w.clock.settle()
   expect(last(w).waitingText).toBeUndefined()
   expect((await band($, 'terminal')).text).toMatch(/Needs you · approve a step/)
+})
+
+// ---- round 2
+
+test('the Helpers pane opens by itself only where it docks beside the chat', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+
+  // No viewport said yet: unknown, so it stays shut; the button opens it.
+  await submit($, 'look around')
+  await spawn($, 'Explore the codebase', 'Explore')
+  await w.clock.settle()
+  expect(w.opens).toEqual([])
+  for (const surface of DRAWN) expect((await band($, surface)).hasButton).toBe(true)
+
+  // The narrow VS Code panel (or the terminal's main screen): still shut.
+  await finish($, 'answer')
+  await submit($, 'again')
+  await band($, 'vscode', { viewport: INLINE })
+  await spawn($, 'Review the change')
+  await spawn($, 'Check the docs')
+  await w.clock.settle()
+  expect(w.opens).toEqual([])
+  // While helpers run, the button says how many.
+  expect((await band($, 'vscode', { viewport: INLINE })).buttonLabel).toBe('Helpers · 2 working')
+
+  // Docked beside the chat: once a turn, however many helpers.
+  await finish($, 'answer')
+  await submit($, 'and more')
+  await band($, 'desktop', { viewport: DOCKS })
+  await spawn($, 'Run the tests')
+  await spawn($, 'Design the look')
+  await w.clock.settle()
+  expect(w.opens).toEqual(['helpers'])
+  await finish($, 'answer')
+  await submit($, 'next turn')
+  await spawn($, 'Plan the work')
+  await w.clock.settle()
+  expect(w.opens).toEqual(['helpers', 'helpers'])
+})
+
+test('a width of 0 columns is "not measured yet": the default width is drawn', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  const zero = await band($, 'desktop', { bodyColumns: 0 })
+  const sixty = await band($, 'desktop', { bodyColumns: 60 })
+  expect(viewBoxWidth(sixty.svg)).toBe(432)
+  expect(viewBoxWidth(zero.svg)).toBe(viewBoxWidth(sixty.svg))
+  // A measured viewport stands in when the body has no width yet.
+  const wide = await band($, 'desktop', { bodyColumns: 0, viewport: { columns: 100, rows: 40 } })
+  expect(viewBoxWidth(wide.svg)).toBe(720)
+})
+
+test('a step phrase held back shows once the last one has had its 1.5 s', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await $.tool.call({ tool: 'Read', file_path: 'C:/work/app/extension.js' })
+  await w.clock.advance(600)
+  await $.tool.call({ tool: 'Bash', command: 'npm test', description: 'Run the tests' })
+  expect((await band($, 'desktop')).alt).toMatch(/Reading extension\.js/)
+  await w.clock.advance(1500)
+  const later = await band($, 'desktop')
+  expect(later.alt).toMatch(/Run the tests/)
+  expect(later.alt).not.toMatch(/Reading extension/)
+
+  // A held phrase never shows after the turn ended.
+  await $.tool.call({ tool: 'Read', file_path: 'C:/work/app/a.ts' })
+  await w.clock.advance(200)
+  await $.tool.call({ tool: 'Read', file_path: 'C:/work/app/b.ts' })
+  await finish($, 'answer')
+  await w.clock.advance(3000)
+  expect((await band($, 'desktop')).alt).not.toMatch(/Reading b\.ts/)
+})
+
+test('permission questions use plain words, never a tool name', () => {
+  const ask = (tool: string, input: Record<string, unknown> = {}) => waitPhrase(tool, input, 'permission')
+  expect(ask('Read', { file_path: 'C:\\work\\app\\extension.js' })).toBe('OK to read extension.js?')
+  expect(ask('Read')).toBe('OK to read a file?')
+  for (const t of ['Grep', 'Glob', 'LS']) expect(ask(t, { pattern: 'x' })).toBe('OK to search files?')
+  for (const t of ['Agent', 'Task']) expect(ask(t, { description: 'x' })).toBe('OK to send out a helper?')
+  expect(ask('Skill', { skill: 'read-aloud:speak' })).toBe('OK to use the speak skill?')
+  expect(ask('Skill', { command: '/voice-setup' })).toBe('OK to use the voice-setup skill?')
+  expect(ask('Skill')).toBe('OK to use a skill?')
+  for (const t of ['SomeTool', 'KillShell', 'NotebookRead', 'BashOutput']) expect(ask(t)).toBe('OK to go ahead?')
+  expect(ask('mcp__plugin_figma_figma__use_figma')).toBe('OK to use figma?')
+})
+
+test('a prompt queued while Claude worked starts a fresh strip turn when it runs', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'build it')
+  await state($, 'busy')
+  await $.tool.call({ tool: 'Edit', file_path: 'C:/work/app/a.ts', old_string: 'a', new_string: 'b' })
+  await w.clock.advance(5000)
+  // Typed while Claude works: it joins the running turn (no new strip turn yet).
+  await ($ as Engine).prompt.submit({ text: 'and add a test', wait: false, turnId: 'turn-1' })
+  await w.clock.advance(300)
+  expect(last(w).phase).toBe('working')
+  expect(last(w).filesChanged).toBe(1)
+  await finish($, 'answer')
+  await w.clock.advance(300)
+  expect(last(w).phase).toBe('done')
+
+  // The queued prompt runs as the next turn: the strip starts over.
+  await w.clock.advance(2000)
+  const at = START + 5000 + 300 + 300 + 2000
+  await ($ as Engine).turn.start({ text: 'and add a test', turnId: 'turn-2' })
+  await w.clock.advance(300)
+  expect(last(w).phase).toBe('thinking')
+  expect(last(w).turnStartedAt).toBe(at)
+  expect(last(w).filesChanged).toBe(0)
+  expect((await band($, 'terminal')).text).toMatch(/Thinking · 0:00/)
+
+  // A turn already under way is left alone, and so is a helper's own turn.
+  await ($ as Engine).turn.start({ text: '', turnId: 'turn-3' })
+  await ($ as Engine).turn.start({ text: 'x', turnId: 'turn-4', agentId: 'agent-1' })
+  await w.clock.advance(300)
+  expect(last(w).turnStartedAt).toBe(at)
+})
+
+test('a post the companion missed is sent again once, with the latest state', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await w.clock.advance(300)
+  const sent = w.posts.length
+  w.state.rejectNext = 1 // the companion is reloading
+  await state($, 'waiting', 'permission prompt')
+  await w.clock.settle()
+  expect(w.posts.length).toBe(sent) // that one was lost
+  await w.clock.advance(10_000)
+  expect(w.posts.length).toBe(sent)
+  await w.clock.advance(250)
+  expect(w.posts.length).toBe(sent + 1)
+  expect(last(w).phase).toBe('waiting')
+  expect(last(w).waitingFor).toBe('permission')
+  // Taken: nothing more is owed.
+  await w.clock.advance(30_000)
+  expect(w.posts.length).toBe(sent + 1)
+})
+
+test('with no companion at all, catch-up posts stop after about a minute', async ($, on) => {
+  const w = world(on, { fetchFails: true })
+  await begin($, w)
+  await submit($, 'go')
+  await w.clock.advance(300)
+  for (let i = 0; i < 20; i++) await w.clock.advance(10_000)
+  const tries = w.requests.length
+  expect(tries).toBeLessThanOrEqual(8)
+  await w.clock.advance(120_000)
+  expect(w.requests.length).toBe(tries)
+})
+
+test('a step that fails mid-turn says so in plain words', async ($, on) => {
+  const cases: [string, Record<string, unknown>, string][] = [
+    ['Bash', { command: 'x' }, "That command didn't work"],
+    ['PowerShell', {}, "That command didn't work"],
+    ['Edit', { file_path: 'src/a.ts' }, "Couldn't change a.ts"],
+    ['Write', { file_path: 'C:\\w\\notes.md' }, "Couldn't change notes.md"],
+    ['MultiEdit', {}, "Couldn't change a file"],
+    ['NotebookEdit', { notebook_path: '/w/n.ipynb' }, "Couldn't change n.ipynb"],
+    ['Read', { file_path: '/w/speak.py' }, "Couldn't open speak.py"],
+    ['Grep', {}, 'Search found nothing'],
+    ['Glob', {}, 'Search found nothing'],
+    ['LS', {}, 'Search found nothing'],
+    ['WebFetch', {}, "A web page didn't open"],
+    ['WebSearch', {}, "A web page didn't open"],
+    ['mcp__x__y', {}, "One step didn't work"],
+    ['SomeTool', {}, "One step didn't work"],
+  ]
+  for (const [tool, input, want] of cases) expect([tool, snagText(tool, input)]).toEqual([tool, want])
+
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await $.tool.call({ tool: 'Edit', file_path: 'src/a.ts', old_string: 'fail', new_string: 'b' })
+  await w.clock.advance(300)
+  const term = await band($, 'terminal')
+  expect(term.text).toMatch(/Couldn't change a\.ts/)
+  expect((await band($, 'desktop')).alt).toMatch(/Couldn't change a\.ts/)
+  expect(term.text).not.toMatch(/\bEdit\b|step failed/)
+  expect(last(w).phase).toBe('working') // a note, not a phase change
+})
+
+test('done posts carry lastTurnMs, the same as the strip says', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await w.clock.advance(134_000)
+  await finish($, 'answer')
+  await w.clock.settle()
+  expect(last(w)).toMatchObject({ phase: 'done', event: 'reply-done', lastTurnMs: 134_000 })
+  expect((await band($, 'terminal')).text).toMatch(/took 2:14/)
+  expect((await band($, 'desktop')).alt).toMatch(/2:14/)
+  // Not on other phases.
+  await submit($, 'more')
+  await w.clock.advance(300)
+  expect(last(w).lastTurnMs).toBeUndefined()
+})
+
+test('the strip model carries the session id, the chat fill and the wait time', async ($, on) => {
+  const base = {
+    phase: 'waiting', mood: 'neutral', moodAge: 0, turnStartedAt: START, tasks: null, step: null, stepsSeen: [],
+    files: [], contextPct: 46, touched: true, turn: 1, paneTurn: -1, waitingFor: 'permission', waitingSince: START + 5000,
+  } as const
+  const m = stripModel(base as never, { running: 0, total: 0 }, START + 9000, 'sess-1')
+  expect(m.session).toBe('sess-1')
+  expect(m.contextPct).toBe(46)
+  expect(m.waitingSince).toBe(START + 5000)
+  expect(m.waitingSinceText).toMatch(/\d{1,2}.\d\d/)
+  expect(stripModel({ ...base, phase: 'working' } as never, { running: 0, total: 0 }, START).waitingSince).toBeUndefined()
+  expect(stripModel({ ...base, phase: 'idle', dozing: true } as never, { running: 0, total: 0 }, START).dozing).toBe(true)
+  expect(stripModel({ ...base, phase: 'done', dozing: true } as never, { running: 0, total: 0 }, START).dozing).toBeUndefined()
+  expect(stripModel(base as never, { running: 0, total: 0 }, START).session).toBeUndefined()
+
+  // Drawn: the strip carries this session's id, so each panel's sky follows its own session.
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  for (const surface of DRAWN) expect((await band($, surface)).svg).toContain('cra-s-sess-1')
+})
+
+test('a wait keeps when it began, and redraws once a minute in', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await w.clock.advance(4000)
+  await state($, 'waiting', 'permission prompt')
+  await w.clock.settle()
+  expect((await band($, 'terminal')).text).not.toMatch(/since/)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const source = async () => String((await ui.find({ type: 'Svg' }))?.props.source)
+  const first = await source()
+  await w.clock.advance(59_000)
+  expect(await source()).toBe(first) // the in-SVG timer runs by itself: no redraws
+  await w.clock.advance(1_100)
+  expect(await source()).not.toBe(first) // one redraw, a minute in
+  const second = await source()
+  // The terminal says since when (the time the wait began, in the person's own clock format).
+  const since = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date(START + 4000))
+  expect((await band($, 'terminal')).text).toContain(`Needs you · approve a step · since ${since}`)
+  await w.clock.advance(60_000)
+  expect(await source()).toBe(second) // and only one
+  await ui.unmount()
+  // A new wait starts its own clock.
+  await state($, 'busy')
+  await w.clock.settle()
+  expect((await band($, 'terminal')).text).not.toMatch(/since/)
+  await state($, 'waiting', 'permission prompt')
+  await w.clock.settle()
+  expect((await band($, 'terminal')).text).not.toMatch(/since/)
+})
+
+test('ten quiet minutes after a turn the crab dozes; a new prompt wakes it', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await w.clock.advance(2000)
+  await finish($, 'answer')
+  await w.clock.advance(9 * 60_000)
+  const awake = /› Ready · your turn · last: 0:02/
+  expect((await band($, 'terminal')).text).toMatch(awake)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const before = String((await ui.find({ type: 'Svg' }))?.props.source)
+  await w.clock.advance(61_000)
+  expect((await band($, 'terminal')).text).toMatch(/z Ready · your turn · last: 0:02/)
+  // Exactly one redraw: the dozing picture is drawn and then left alone.
+  const dozing = String((await ui.find({ type: 'Svg' }))?.props.source)
+  expect(dozing).not.toBe(before) // the crab fell asleep
+  await w.clock.advance(30 * 60_000)
+  expect(String((await ui.find({ type: 'Svg' }))?.props.source)).toBe(dozing)
+  await ui.unmount()
+  // A screen joining wakes it too (and it may doze again later).
+  await ($ as Engine).session.attach({ surface: 'vscode', clientId: 'vscode:default' })
+  await w.clock.settle()
+  expect((await band($, 'terminal')).text).toMatch(awake)
+  await w.clock.advance(10 * 60_000 + 1000)
+  expect((await band($, 'terminal')).text).toMatch(/z Ready/)
+  await submit($, 'wake up')
+  await w.clock.settle()
+  expect((await band($, 'terminal')).text).toMatch(/Thinking/)
+})
+
+test('a helper\'s card says what it found', async ($, on) => {
+  expect(foundFrom('completed', '## Result\nFound the bug in `src/live-server.js` at line 40. More text.')).toMatch(/^Found the bug in live-server\.js/)
+  expect(foundFrom('completed', 'See [the docs](https://example.com/docs/page.html) and **C:\\work\\app\\speak.py** now.')).toBe('See the docs and speak.py now')
+  expect(foundFrom('completed', 'Read https://example.com/a/b/notes.html. Then more.')).toBe('Read notes.html')
+  expect(foundFrom('completed', '- 3 bugs in the parser\n- 1 in the lexer')).toBe('3 bugs in the parser')
+  expect(foundFrom('completed', 'and/or stays as it is.')).toBe('and/or stays as it is')
+  const long = foundFrom('completed', 'The status strip draws every phase with a calm colour and the crab walks the bar while Claude works on')
+  expect(long!.length).toBeLessThanOrEqual(70)
+  expect(long).toMatch(/…$/)
+  expect(long).not.toMatch(/\s…$/)
+  expect(foundFrom('completed', '')).toBeUndefined()
+  expect(foundFrom('failed', 'boom')).toBe('Stopped early')
+  expect(foundFrom('stopped', undefined)).toBe('Stopped early')
+
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'look around')
+  await spawn($, 'Explore the codebase', 'Explore')
+  await spawn($, 'Review the change')
+  await w.clock.settle()
+  await $.agent.report({
+    agentId: 'agent-1', subagentType: 'Explore', provider: { plugin: 'engine', tier: 'core' }, status: 'completed',
+    text: '## Result\nFound the bug in `src/live-server.js` at line 40. More text.',
+  })
+  // The list said "done" first: the report still fills in what it found.
+  w.agents.push({ id: 'agent-2', status: 'completed', taskStatus: 'completed', tokenCount: 10, tokenSamples: [], label: 'x' })
+  await w.clock.advance(2100)
+  await $.agent.report({ agentId: 'agent-2', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'Looks good.' })
+  await w.clock.settle()
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const rows = (await term.findAll({ type: 'Text' })).map((x: { text: string }) => x.text)
+  await term.unmount()
+  expect(rows.find(x => x.startsWith('Explore the codebase'))).toMatch(/· done · Found the bug in live-server\.js at line 40$/)
+  expect(rows.find(x => x.startsWith('Review the change'))).toMatch(/· done · Looks good$/)
+  // Never sent to the companion.
+  expect(JSON.stringify(w.posts)).not.toMatch(/Found the bug|found/)
+})
+
+test('"Make room" shows when the chat is nearly full and Claude is not mid-turn', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  const measure = (percent: number) =>
+    $.session.measure({ context: { window: 200_000, tokens: percent * 2000, percent }, rateLimits: [], changed: ['context'] })
+  await submit($, 'go')
+  await measure(90)
+  await w.clock.advance(300)
+  for (const surface of DRAWN) expect((await band($, surface)).hasRoom).toBe(false) // working
+  await finish($, 'answer')
+  await w.clock.settle()
+  for (const surface of DRAWN) expect((await band($, surface)).hasRoom).toBe(true) // done
+  expect((await band($, 'terminal')).hasRoom).toBe(false)
+  const ui = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  await ui.press({ key: 'room' })
+  await ui.unmount()
+  await w.clock.settle()
+  expect(w.state.ran).toEqual(['compact'])
+  await w.clock.advance(20_100) // done fades to idle: still there
+  expect((await band($, 'desktop')).hasRoom).toBe(true)
+  await measure(60)
+  await w.clock.settle()
+  expect((await band($, 'desktop')).hasRoom).toBe(false)
+})
+
+test('"Make room" stays away when the session has no /compact', async ($, on) => {
+  const w = world(on)
+  w.state.commands = ['clear']
+  await begin($, w)
+  await submit($, 'go')
+  await $.session.measure({ context: { window: 200_000, tokens: 190_000, percent: 95 }, rateLimits: [], changed: ['context'] })
+  await finish($, 'answer')
+  await w.clock.settle()
+  expect((await band($, 'desktop')).hasRoom).toBe(false)
+})
+
+test('a running helper with nothing new is not posted every 2 s', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'look around')
+  await spawn($, 'Explore the codebase', 'Explore')
+  w.agents.push({ id: 'agent-1', status: 'running', taskStatus: 'running', tokenCount: 500, tokenSamples: [], label: 'Reading' })
+  await w.clock.advance(2100)
+  const before = w.posts.length
+  await w.clock.advance(2000)
+  await w.clock.advance(2000)
+  expect(w.posts.length).toBe(before)
+  const agent = w.agents[0]
+  if (agent) agent.tokenCount = 900
+  await w.clock.advance(2000)
+  expect(w.posts.length).toBe(before + 1)
+  expect((last(w).helpers as { tokens: number }[])[0]?.tokens).toBe(900)
 })

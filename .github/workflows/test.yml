@@ -1,0 +1,83 @@
+# Runs the tests on Linux, Windows and macOS, and builds the companion
+# extension (.vsix) on each. Nothing here publishes or releases anything.
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.9"      # the oldest Python we promise
+          - os: windows-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install the test tools (jsdom)
+        run: npm install --no-audit --no-fund
+
+      - name: Drawing code
+        run: npm run -s test:art
+
+      - name: In-chat buttons
+        run: npm run -s test:buttons
+
+      - name: Sky
+        run: npm run -s test:sky
+
+      - name: Local server
+        run: npm run -s test:server
+
+      - name: Patcher
+        run: npm run -s test:patcher
+
+      - name: End to end (server checks, no pictures)
+        run: node vscode-extension/test/live-smoke.mjs --no-png
+
+      - name: Build the .vsix
+        run: npm run -s build:vsix
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claude-read-aloud-button-${{ matrix.os }}
+          path: vscode-extension/dist/claude-read-aloud-button.vsix
+          if-no-files-found: error
+
+  mods:
+    # The mod tests need the Claude Code CLI. Allowed to fail: the mod test
+    # kit is new and may change under us.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Claude Code
+        run: npm i -g @anthropic-ai/claude-code
+
+      - name: Mods and the marketplace file
+        run: npm run -s test:mods

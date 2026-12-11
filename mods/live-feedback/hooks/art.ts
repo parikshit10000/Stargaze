@@ -472,10 +472,10 @@ function glassDefs(col: string): string {
     `<linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".08"/><stop offset=".5" stop-color="#ffffff" stop-opacity="0"/></linearGradient>`
 }
 /** Glass card: glow, dark translucent fill, colour wash, top sheen, 1 px border at 60%. */
-function glass(x: number, y: number, w: number, h: number, col: string, glowCls: string, glowOpacity: number): string {
+function glass(x: number, y: number, w: number, h: number, col: string, glowCls: string, glowOpacity: number, id = ''): string {
   const r = 12
   const box = `x="${n2(x)}" y="${n2(y)}" width="${n2(w)}" height="${n2(h)}" rx="${r}"`
-  return `<g class="${glowCls}" opacity="${n2(glowOpacity)}"><rect ${box} fill="none" stroke="${col}" stroke-width="3" filter="url(#blur)"/></g>` +
+  return `<g${id ? ` id="${id}"` : ''} class="${glowCls}" opacity="${n2(glowOpacity)}"><rect ${box} fill="none" stroke="${col}" stroke-width="3" filter="url(#blur)"/></g>` +
     `<rect ${box} fill="${GLASS}" fill-opacity=".72"/>` +
     `<rect ${box} fill="url(#tint)"/>` +
     `<rect ${box} fill="url(#sheen)"/>` +
@@ -506,6 +506,26 @@ function chip(right: number, cy: number, label: string, size: number, icon: stri
  * each a strip of glyphs moved by a steps() animation, started in the past
  * with a negative delay. The still position is the time at render.
  */
+/** Width of the in-SVG clock at `elapsed` s: "0:45", "12:34", "1:02:03". */
+function timerWidth(elapsed: number, size: number): number {
+  const S = Math.floor(Math.max(0, elapsed))
+  const dw = 0.539 * size
+  const cw = 0.217 * size
+  return S < 600 ? 3 * dw + cw : S < 3600 ? 4 * dw + cw : 5 * dw + 2 * cw
+}
+
+/**
+ * A clock that runs inside the SVG with no redraws: one column per digit,
+ * each a strip of glyphs moved by a steps() animation, started in the past
+ * with a negative delay. The still position is the time at render.
+ *
+ * Columns, left to right: hours (with its colon), minutes tens, minutes
+ * ones, ":", seconds tens, seconds ones. The whole row slides left so the
+ * columns not needed yet sit outside an outer clip: under 10 minutes the
+ * hours and minutes tens are out of view, under an hour the hours are.
+ * The slide (`tsh`) is a step-end keyframe over a 36000 s (10 hour) cycle,
+ * so "59:59" turns into "1:00:00" with no redraw.
+ */
 function timer(x: number, y: number, size: number, elapsed: number, fill: string): { svg: string; css: string; width: number } {
   const dw = 0.539 * size
   const cw = 0.217 * size
@@ -513,29 +533,40 @@ function timer(x: number, y: number, size: number, elapsed: number, fill: string
   const S = Math.floor(elapsed)
   // +0.05 s keeps each step boundary off a float edge (12 s must read 12, not 11)
   const d = `-${n2(Math.floor(elapsed * 10) / 10 + 0.05)}s`
-  const col = (cx: number, glyphs: string[], cur: number, cls: string): string =>
-    `<g transform="translate(${n2(cx)},0)" clip-path="url(#tclip)"><g class="${cls}" transform="translate(0,${n2(-cur * L)})">` +
-    glyphs.map((g, i) => (g ? `<text x="${n2(dw / 2)}" y="${n2(i * L)}" text-anchor="middle">${g}</text>` : '')).join('') +
+  const col = (cx: number, glyphs: string[], cur: number, cls: string, clip = 'tclip', colon = false): string =>
+    `<g transform="translate(${n2(cx)},0)" clip-path="url(#${clip})"><g class="${cls}" transform="translate(0,${n2(-cur * L)})">` +
+    glyphs.map((g, i) => `<text x="${n2(dw / 2)}" y="${n2(i * L)}" text-anchor="middle">${g}</text>` +
+      (colon ? `<text x="${n2(dw + cw / 2)}" y="${n2(i * L)}" text-anchor="middle">:</text>` : '')).join('') +
     '</g></g>'
   const ten = '0123456789'.split('')
   const six = '012345'.split('')
-  const svg = `<clipPath id="tclip"><rect x="-1" y="${n2(-0.92 * size)}" width="${n2(dw + 2)}" height="${n2(L)}"/></clipPath>` +
-    `<g transform="translate(${n2(x)},${n2(y)})" font-size="${n2(size)}" fill="${fill}">` +
-    `<g class="tsh" transform="translate(${S < 600 ? n2(-dw) : 0},0)">` +
-    col(0, ['', '1', '2', '3', '4', '5'], Math.floor(S / 600) % 6, 'tmt') +
-    col(dw, ten, Math.floor(S / 60) % 10, 'tmo') +
-    `<text x="${n2(2 * dw + cw / 2)}" y="0" text-anchor="middle">:</text>` +
-    col(2 * dw + cw, six, Math.floor(S / 10) % 6, 'tst') +
-    col(3 * dw + cw, ten, S % 10, 'tso') +
-    '</g></g>'
+  const hw = dw + cw // hours digit and its colon
+  // how far the row is slid left at render: hours and minutes tens out of view under 10 minutes
+  const shift = S < 600 ? hw + dw : S < 3600 ? hw : 0
+  const width = timerWidth(elapsed, size)
+  const top = n2(-0.92 * size)
+  const svg = `<clipPath id="tclip"><rect x="-1" y="${top}" width="${n2(dw + 2)}" height="${n2(L)}"/></clipPath>` +
+    `<clipPath id="thclip"><rect x="-1" y="${top}" width="${n2(hw + 2)}" height="${n2(L)}"/></clipPath>` +
+    `<clipPath id="tout"><rect x="-0.5" y="${n2(-1.2 * size)}" width="${n2(5 * dw + 2 * cw + 2)}" height="${n2(1.8 * size)}"/></clipPath>` +
+    `<g transform="translate(${n2(x)},${n2(y)})" font-size="${n2(size)}" fill="${fill}"><g clip-path="url(#tout)">` +
+    `<g class="tsh" transform="translate(${n2(-shift)},0)">` +
+    col(0, ten, Math.floor(S / 3600) % 10, 'tmt thr', 'thclip', true) +
+    col(hw, six, Math.floor(S / 600) % 6, 'tmt') +
+    col(hw + dw, ten, Math.floor(S / 60) % 10, 'tmo') +
+    `<text x="${n2(hw + 2 * dw + cw / 2)}" y="0" text-anchor="middle">:</text>` +
+    col(hw + 2 * dw + cw, six, Math.floor(S / 10) % 6, 'tst') +
+    col(hw + 3 * dw + cw, ten, S % 10, 'tso') +
+    '</g></g></g>'
   const css = `@keyframes ta{from{transform:translateY(0)}to{transform:translateY(${n2(-10 * L)}px)}}` +
     `@keyframes tb{from{transform:translateY(0)}to{transform:translateY(${n2(-6 * L)}px)}}` +
-    `@keyframes tsh{0%{transform:translateX(${n2(-dw)}px)}16.6667%{transform:translateX(0)}100%{transform:translateX(0)}}` +
+    // 600 s and 3600 s of a 36000 s cycle
+    `@keyframes tsh{0%{transform:translateX(${n2(-(hw + dw))}px)}1.6667%{transform:translateX(${n2(-hw)}px)}10%{transform:translateX(0)}100%{transform:translateX(0)}}` +
     `.tso{animation:ta 10s steps(10) ${d} infinite}.tst{animation:tb 60s steps(6) ${d} infinite}` +
     `.tmo{animation:ta 600s steps(10) ${d} infinite}.tmt{animation:tb 3600s steps(6) ${d} infinite}` +
-    `.tsh{animation:tsh 3600s step-end ${d} infinite}`
-  // Width at render (under 10 minutes the empty tens column is shifted away).
-  return { svg, css, width: (S < 600 ? 3 : 4) * dw + cw }
+    // the hours column is spared by the reduced-motion rule as a .tmt (see RM); this rule wins by weight
+    `.tmt.thr{animation:ta 36000s steps(10) ${d} infinite}` +
+    `.tsh{animation:tsh 36000s step-end ${d} infinite}`
+  return { svg, css, width }
 }
 
 // ---------------------------------------------------------------- strip
@@ -568,26 +599,73 @@ function taskLine(tasks: Task[], phase: Phase): [string, string] {
 
 /**
  * Done, no task list: "Changed extension.js, speak.py +1" (as many names as
- * fit in `max` px, "+N" for the rest), or "No files changed".
+ * fit in `max` px, "+N" for the rest), or "No files changed". `tail` (quiet
+ * words such as "chat nearly full") goes on the end; room is kept for it
+ * first, so a name gives way to "+N" before the tail does.
  */
-function receiptLine(names: string[], total: number, x: number, y: number, size: number, max: number): string {
+function receiptLine(names: string[], total: number, x: number, y: number, size: number, max: number, tail = ''): string {
   const at = `x="${n2(x)}" y="${n2(y)}" font-size="${size}"`
-  if (total <= 0) return `<text ${at} fill="${INK3}">No files changed</text>`
+  const tailW = tail ? textWidth(` · ${tail}`, size) : 0
+  const tailSvg = tail ? `<tspan fill="${INK3}">${esc(` · ${tail}`)}</tspan>` : ''
+  if (total <= 0) return `<text ${at} fill="${INK3}">No files changed${tail && textWidth('No files changed', size) + tailW <= max ? tailSvg : ''}</text>`
   const headW = textWidth('Changed', size, true) + textWidth(' ', size)
   const more = (k: number): string => (total > k ? ` +${total - k}` : '')
-  let k = names.length
-  let shown = ''
-  for (; k >= 1; k--) {
-    const s = names.slice(0, k).join(', ')
-    if (headW + textWidth(s, size) + textWidth(more(k), size) <= max) { shown = s; break }
+  const pick = (room: number): [string, number] | null => {
+    for (let k = names.length; k >= 1; k--) {
+      const s = names.slice(0, k).join(', ')
+      if (headW + textWidth(s, size) + textWidth(more(k), size) <= room) return [s, k]
+    }
+    return null
   }
-  if (!shown && names.length) {
-    k = 1
-    shown = fit(names[0] ?? '', size, false, max - headW - textWidth(more(1), size))
-  }
+  let got = tail ? pick(max - tailW) : null
+  const withTail = !!got
+  if (!got) got = pick(max)
+  if (!got && names.length) got = [fit(names[0] ?? '', size, false, max - headW - textWidth(more(1), size)), 1]
+  const [shown, k] = got ?? ['', 0]
   if (!shown) return `<text ${at} fill="${INK2}">${esc(fit(`${plural(total, 'file', 'files')} changed`, size, false, max))}</text>`
   return `<text ${at}><tspan class="s6" fill="${INK}">Changed</tspan><tspan fill="${INK2}"> ${esc(shown)}</tspan>` +
-    (more(k) ? `<tspan fill="${INK3}">${esc(more(k))}</tspan>` : '') + '</text>'
+    (more(k) ? `<tspan fill="${INK3}">${esc(more(k))}</tspan>` : '') + (withTail ? tailSvg : '') + '</text>'
+}
+
+// ---------------------------------------------------------------- chat fill (pixel weather)
+
+// 12 x 12 pictures in the crab's pixel style: how full the chat is, as weather.
+// Y sun, H sun shine, O sun shade, W cloud, w cloud shine, G cloud shade,
+// D rain cloud, d its shade, B rain.
+type Weather = 'sun' | 'part' | 'cloud' | 'rain'
+const E12 = '............'
+const CLOUD_ROWS = ['.....WWW....', '....WwwWW...', '..WWWwWWWW..', '.WwWWWWWWWW.', 'WWWWWWWWWWWW', 'WWWWWWWWWWWW', '.GGGGGGGGGG.']
+const WEATHER: Record<Weather, string[]> = {
+  sun: ['.....YY.....', '.Y........Y.', E12, '....YYYY....', '...YHHYYY...', 'Y..YHYYYO..Y', 'Y..YYYYYO..Y', '...YYYYOO...', '....YOOO....', E12, '.Y........Y.', '.....YY.....'],
+  part: [E12, '.......YYY..', '......YHHYY.', '......YHYYYO', '...WWWYYYYYO', '..WwwWWWYYO.', '.WwWWWWWWW..', 'WWWWWWWWWWW.', 'WWWWWWWWWWW.', '.GGGGGGGGG..', E12, E12],
+  cloud: [E12, E12, ...CLOUD_ROWS, E12, E12, E12],
+  rain: [...CLOUD_ROWS.map((r) => r.replace(/[Ww]/g, 'D').replace(/G/g, 'd')), E12, '...B...B..B.', '..B...B..B..', E12, '.B...B......'],
+}
+const WEATHER_PAL: Record<string, string> = {
+  Y: '#F6CB4C', H: '#FFF1B8', O: '#E3A33A', W: '#E9EDF3', w: '#FFFFFF', G: '#A7B0BF', D: '#B9C1CE', d: '#8C95A5', B: '#6FA8F2',
+}
+/** sun under 50%, sun and cloud 50-74, cloud 75-89, rain 90 and up. */
+export function weatherOf(pct: number): Weather {
+  return pct < 50 ? 'sun' : pct < 75 ? 'part' : pct < 90 ? 'cloud' : 'rain'
+}
+function weatherIcon(pct: number): string {
+  const w = weatherOf(pct)
+  return `<g class="wx-${w}" shape-rendering="crispEdges">${pixels(WEATHER[w], 0, WEATHER_PAL, 1)}</g>`
+}
+
+/**
+ * A step that failed while Claude carries on: a small amber bent arrow
+ * ("went round it"), pixel style, 10 x 8 cells. Calm, not the red X.
+ */
+const SNAG_ROWS = ['AA........', 'AA........', 'AA....A...', 'AA....AA..', 'AAAAAAAAA.', 'AAAAAAAAAA', '......AA..', '......A...']
+const SNAG_COLOUR = '#E8A945'
+function snagMark(x: number, y: number, p: number): string {
+  return `<g class="snag" transform="translate(${n2(x)},${n2(y)})" shape-rendering="crispEdges">${pixels(SNAG_ROWS, 0, { A: SNAG_COLOUR }, p)}</g>`
+}
+
+/** The session id as the strip carries it: letters, digits and dashes, at most 40 (live-server.js uses the same rule). */
+function sidOf(session: unknown): string {
+  return typeof session === 'string' ? session.replace(/[^A-Za-z0-9-]/g, '').slice(0, 40) : ''
 }
 
 export function stripSvg(m: StripModel, o: { width: number }): Out {
@@ -625,8 +703,21 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
   const askLine = waitingText
     ? mm.waitingFor === 'permission' ? 'Choose Yes or No in the chat' : mm.waitingFor === 'question' ? 'Pick an answer in the chat' : ''
     : ''
+  // the short form for line 1 when the question itself takes line 2
+  const askShort = mm.waitingFor === 'permission' ? 'Yes or No?' : mm.waitingFor === 'question' ? 'pick an answer' : ''
+  const question = waitingText.replace(/^Claude asks:\s*/i, '') || waitingText
+  // The wait's own clock: counts the wait, then goes still after a minute.
+  const waitStart = phase === 'waiting' && typeof mm.waitingSince === 'number' && Number.isFinite(mm.waitingSince) ? mm.waitingSince : null
+  const waitS = waitStart != null ? Math.max(0, (num(mm.now) - waitStart) / 1000) : 0
+  const waitLong = waitStart != null && waitS >= 60
+  const sinceText = clean(mm.waitingSinceText, 24)
+  const waitWords = waitLong ? (sinceText ? `waiting since ${sinceText}` : 'still waiting') : ''
   // Done with no task list: which files changed, in place of the step labels.
   const filesLine = phase === 'done' && !tasks && fileList != null
+  // How full the chat is (the context window), as a chip with a pixel weather icon.
+  const pct = typeof mm.contextPct === 'number' && Number.isFinite(mm.contextPct) ? Math.round(clamp(mm.contextPct, 0, 100)) : null
+  const nearlyFull = pct != null && pct >= 85 && (phase === 'done' || (phase === 'idle' && !stopped))
+  const sid = sidOf(mm.session)
 
   // ---- words
   let title = ''
@@ -641,6 +732,8 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
         const last = `last: ${fmtClock(lastTook ?? 0)}`
         tails = files > 0 ? [`${last} · ${plural(files, 'file', 'files')} changed`, last] : [last]
       }
+      // "chat nearly full" is the more useful word, so it outlasts "last: 2:14"
+      if (nearlyFull) tails = [...tails.map((t) => `${t} · chat nearly full`), 'chat nearly full']
     }
   }
   if (phase === 'thinking') title = 'Thinking'
@@ -655,13 +748,20 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
     if (mm.lastTurnMs != null && Number.isFinite(mm.lastTurnMs)) parts.push(`took ${fmtClock(num(mm.lastTurnMs))}`)
     if (files > 0) parts.push(`${plural(files, 'file', 'files')} changed`)
     detail = parts.join(' · ')
+    if (nearlyFull) tails = ['chat nearly full']
   }
   if (phase === 'error') { title = 'Something went wrong'; detail = clean(mm.errorText, 200) }
-  // A tool that failed mid-turn: shown on line 2 for its few seconds (red, with an x)
+  const altDetail = detail
+  // Narrow and waiting with words: line 1 says how to answer, line 2 holds the question whole.
+  let twoLine = !!waitingText && W < 440
+  if (twoLine) detail = askShort
+  // A tool that failed mid-turn: shown on line 2 for its few seconds, calm (amber snag, grey words)
   const stepError = phase === 'thinking' || phase === 'working' ? clean(mm.errorText, 200) : ''
   const clockText = fmtClock(elapsed * 1000)
   const inlineTimer = phase === 'thinking' || phase === 'working'
-  const chipText = running > 0 ? plural(running, 'helper', 'helpers') : total > 0 && phase !== 'idle' ? `${plural(total, 'helper', 'helpers')} done` : ''
+  const helperChip = running > 0 ? plural(running, 'helper', 'helpers') : total > 0 && phase !== 'idle' ? `${plural(total, 'helper', 'helpers')} done` : ''
+  // off unless asked for: the sky already shows how full the chat is (owner, 11 Dec)
+  const chatChip = pct != null && mm.chatChip === true ? `Chat ${pct}% full` : ''
 
   // ---- alt (full words, not cut)
   const named = (): string => {
@@ -685,8 +785,10 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
     }
   }
   // "Needs you · OK to edit a.js? Choose Yes or No in the chat, 2:14 so far."
-  const ask = askLine ? `${/[?.!:…]$/.test(detail) ? ' ' : '. '}${askLine}` : ''
-  const altParts = [`${title}${detail ? ` · ${detail}` : ''}${ask}${inlineTimer || phase === 'waiting' ? `, ${clockText} so far` : ''}`]
+  const ask = askLine ? `${/[?.!:…]$/.test(altDetail) ? ' ' : '. '}${askLine}` : ''
+  const clockAlt = inlineTimer ? `${clockText} so far`
+    : phase === 'waiting' ? (waitStart == null ? `${clockText} so far` : waitLong ? waitWords : `waiting ${fmtClock(waitS * 1000)}`) : ''
+  const altParts = [`${title}${altDetail ? ` · ${altDetail}` : ''}${ask}${clockAlt ? `, ${clockAlt}` : ''}`]
   if (stopped) altParts.splice(0, 1, 'Stopped, as you asked', 'Nothing is lost', 'Say what to do next')
   if (receipt) altParts.push(`Last reply took ${fmtClock(lastTook ?? 0)}${files > 0 ? ` and changed ${named()}` : ''}`)
   if (narr && stepError) altParts.push(narr)
@@ -694,6 +796,7 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
   else if (line2Alt) altParts.push(line2Alt)
   if (running > 0) altParts.push(`${plural(running, 'helper', 'helpers')} working`)
   else if (total > 0 && !stopped) altParts.push(`${plural(total, 'helper', 'helpers')} finished`)
+  if (pct != null) altParts.push(`Chat ${pct}% full`)
   if (bad) altParts.push('Things seem hard right now')
   const alt = clean(`Claude status: ${altParts.join('. ')}.`, 400)
 
@@ -710,27 +813,48 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
 
   let defs = glassDefs(col)
   let css = glowCss(phase === 'waiting' ? 3.6 : 4, elapsed) + crabCss(1.2, elapsed)
-  let body = glass(M, M, W - 2 * M, H - 2 * M, col, phase === 'thinking' || phase === 'waiting' ? 'breathe' : 'glow', idle ? 0.25 : 0.6)
+  // breathing while thinking, and through the first minute of a wait; a long wait is a still picture
+  const breathe = phase === 'thinking' || (phase === 'waiting' && !waitLong)
+  let body = glass(M, M, W - 2 * M, H - 2 * M, col, breathe ? 'breathe' : 'glow', idle ? 0.25 : 0.6, sid ? `cra-s-${sid}` : '')
 
-  // chip on the right of line 1 (dropped on narrow strips when the words need the room)
+  // chips on the right of line 1: the chat chip at the far right (it stays put),
+  // the helpers chip beside it. Narrow strips show one chip, and drop it when
+  // the words need the room.
   const sep = ' · '
   const sepW1 = textWidth(sep, fs1)
-  const timerW = inlineTimer ? 4 * 0.539 * fs1 + 0.217 * fs1 : 0
+  // room kept for the clock: the width it grows into within the hour, or its real width past one
+  const timerW = inlineTimer ? Math.max(4 * 0.539 * fs1 + 0.217 * fs1, timerWidth(elapsed, fs1)) : 0
   const slot = 12 * p + 16
   const needText = textWidth(title, fs1, true) + (detail ? sepW1 + textWidth(detail, fs1) : 0) + (inlineTimer ? sepW1 + timerW : 0)
   const iconP = 1.5
-  const icon = `<g shape-rendering="crispEdges">${pixels(ROWS.stand ?? [], 0, crabPalette(CRAB_ORANGE), iconP)}</g>`
+  const crabIcon = `<g shape-rendering="crispEdges">${pixels(ROWS.stand ?? [], 0, crabPalette(CRAB_ORANGE), iconP)}</g>`
+  type ChipSpec = { label: string; icon: string; iconW: number }
+  const helperSpec: ChipSpec | null = helperChip ? { label: helperChip, icon: crabIcon, iconW: 12 * iconP } : null
+  const chatSpec: ChipSpec | null = chatChip && pct != null ? { label: chatChip, icon: weatherIcon(pct), iconW: 12 } : null
+  const chipW = (c: ChipSpec): number => 10 + c.iconW + 6 + textWidth(c.label, 13) + 10
+  const rowW = (list: ChipSpec[]): number => list.reduce((a, c, i) => a + chipW(c) + (i ? 6 : 0), 0)
+  const fits = (list: ChipSpec[]): boolean => needText <= x1 - rowW(list) - 10 - slot - x0
+  // one chip on narrow strips: helpers while any run, else the chat from 70% full, else today's helpers chip
+  const single = running > 0 ? helperSpec : chatSpec && pct != null && pct >= 70 ? chatSpec : helperSpec
+  const both = [chatSpec, helperSpec].filter((c): c is ChipSpec => !!c)
+  let chips: ChipSpec[] = []
+  if (W >= 480) chips = both
+  else if (W >= 440 && both.length && fits(both)) chips = both
+  else if (single && fits([single])) chips = [single]
   let chipSvg = ''
   let right = x1
-  if (chipText) {
-    const c = chip(x1, y1 - fs1 * 0.33, chipText, 13, icon, 12 * iconP)
-    const availWith = x1 - c.w - 10 - slot - x0
-    if (needText <= availWith || W >= 480) {
-      chipSvg = c.svg
-      right = x1 - c.w - 10
-    }
+  for (const c of chips) {
+    const made = chip(right, y1 - fs1 * 0.33, c.label, 13, c.icon, c.iconW)
+    chipSvg += made.svg
+    right -= made.w + 6
   }
+  if (chips.length) right = right + 6 - 10
   const avail = right - slot - x0
+  // Wide, but the question would be cut on line 1: it takes line 2 whole as well.
+  if (!twoLine && waitingText && textWidth(title, fs1, true) + sepW1 + textWidth(waitingText, fs1) > avail) {
+    twoLine = true
+    detail = askShort
+  }
   const titleT = fit(title, fs1, true, avail)
   let used = textWidth(titleT, fs1, true)
   let detailT = ''
@@ -760,9 +884,9 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
   }
   const textEnd = x0 + used
 
-  // ---- idle: one quiet line, crab asleep at the right
+  // ---- idle: one quiet line, the crab awake at the right (asleep only when dozing)
   if (idle) {
-    const pose: Pose = stopped ? 'stopped' : bad ? 'sad' : 'asleep'
+    const pose: Pose = stopped ? 'stopped' : bad ? 'sad' : mm.dozing === true ? 'asleep' : 'listening'
     const cx = Math.max(textEnd + 10, right - slot + 2)
     // the standing crab (stopped) sits a little lower so its sign clears the top edge
     const cy = H - M - (stopped ? 4 : 6) - 8 * p
@@ -774,6 +898,11 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
   const barW = x1 - x0
   let segs: Seg[] = []
   let continuous: { frac: number; act: [number, number] | null; n: number } | null = null
+  // No task list: the crab stands at the furthest step reached, so a Read after a Run does not send it back.
+  const reached = step ? [...steps, step] : steps
+  const far = reached.length ? STEPS[Math.max(...reached.map((s) => STEPS.indexOf(s)))] ?? null : null
+  // Done with no task list: one solid bar, the crab resting at its end (no empty, unlabelled piece).
+  const solidDone = phase === 'done' && !tasks
   if (tasks && tasks.length > 12) {
     const n = tasks.length
     const done = tasks.filter((t) => t.status === 'completed').length
@@ -784,7 +913,7 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
       ? tasks.map((t) => (t.status === 'completed' ? 'done' : t.status === 'in_progress' && phase !== 'done' ? 'active' : 'todo'))
       : STEPS.map((s) => {
         if (phase === 'done') return steps.includes(s) || s === 'reply' || s === 'think' ? 'done' : 'todo'
-        if (s === step && phase !== 'error') return 'active'
+        if (s === far && phase !== 'error') return 'active'
         return steps.includes(s) || s === step ? 'done' : 'todo'
       })
     const n = states.length
@@ -799,7 +928,10 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
   let lead = x0
   let active: { x: number; w: number } | null = null
   const flagAt: number[] = []
-  if (continuous) {
+  if (solidDone) {
+    bar += `<rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}" fill="url(#gfill)"/>`
+    lead = x1
+  } else if (continuous) {
     const fw = barW * continuous.frac
     bar += `<rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}" fill="#ffffff" fill-opacity=".09"/>`
     defs += `<clipPath id="barclip"><rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}"/></clipPath>`
@@ -879,26 +1011,44 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
   // ---- line 2
   let line2 = ''
   let right2 = x1
+  let clock2 = ''
   if (phase === 'waiting') {
-    const tw = 3 * 0.539 * fs2 + 0.217 * fs2 + (elapsed >= 600 ? 0.539 * fs2 : 0)
-    const t2 = timer(x1 - tw, y2, fs2, elapsed, INK3)
-    line2 += t2.svg
-    css += t2.css
+    // the clock on the right: the turn's time as before, or the wait's own
+    // ("waiting 0:45", ticking), still after a minute ("waiting since 14:02")
+    const lead2 = waitStart != null && !waitLong ? 'waiting ' : ''
+    const tw = waitLong ? textWidth(waitWords, fs2) : textWidth(lead2, fs2) + timerWidth(waitStart != null ? waitS : elapsed, fs2)
+    if (waitLong) {
+      clock2 = `<text x="${n2(x1)}" y="${y2}" font-size="${fs2}" text-anchor="end" fill="${INK3}">${esc(waitWords)}</text>`
+    } else {
+      const t2 = timer(x1 - tw + textWidth(lead2, fs2), y2, fs2, waitStart != null ? waitS : elapsed, INK3)
+      clock2 = (lead2 ? `<text x="${n2(x1 - tw)}" y="${y2}" font-size="${fs2}" fill="${INK3}">waiting</text>` : '') + t2.svg
+      css += t2.css
+    }
     right2 = x1 - tw - 12
+    // the whole question comes first: when it does not fit beside the clock, the clock gives way (the alt keeps it)
+    if (twoLine && textWidth(question, fs2, true) > right2 - x0) {
+      clock2 = ''
+      right2 = x1
+    }
+    line2 += clock2
   }
   if (stepError) {
-    const r = 6.5
-    line2 += badge(x0 + r, y2 - fs2 * 0.36, 'failed', r) +
-      `<text x="${n2(x0 + 2 * r + 7)}" y="${y2}" font-size="${fs2}" fill="${lighten(STATE_COLOURS.error, 0.55)}">${esc(fit(stepError, fs2, false, right2 - x0 - 2 * r - 7))}</text>`
+    // calm: a small amber bent arrow and grey words (red is for a turn that ended badly)
+    const sp = 1.4
+    line2 += snagMark(x0, y2 - fs2 * 0.36 - 4 * sp, sp) +
+      `<text x="${n2(x0 + 10 * sp + 7)}" y="${y2}" font-size="${fs2}" fill="${INK2}">${esc(fit(stepError, fs2, false, right2 - x0 - 10 * sp - 7))}</text>`
   } else if (errorLine2) {
     line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" fill="${lighten(STATE_COLOURS.error, 0.55)}">${esc(fit(detail, fs2, false, x1 - x0))}</text>`
+  } else if (twoLine) {
+    // the question itself, whole when it fits, bold
+    line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" class="b" fill="${INK}">${esc(fit(question, fs2, true, right2 - x0))}</text>`
   } else if (askLine) {
     // where to answer, beside the running timer
     line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" class="s6" fill="${INK}">${esc(fit(askLine, fs2, true, right2 - x0))}</text>`
   } else if (narr) {
     line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" fill="${INK2}">${esc(fit(narr, fs2, false, right2 - x0))}</text>`
   } else if (filesLine) {
-    line2 += receiptLine(fileList ?? [], files, x0, y2, fs2, x1 - x0)
+    line2 += receiptLine(fileList ?? [], files, x0, y2, fs2, x1 - x0, nearlyFull && !tailT ? 'chat nearly full' : '')
   } else if (tasks) {
     const [a, b] = taskLine(tasks, phase)
     const aT = fit(a, fs2, true, right2 - x0)
@@ -1003,7 +1153,14 @@ function badge(cx: number, cy: number, st: HelperStatus, r = 7.5): string {
   return `<circle cx="${n2(cx)}" cy="${n2(cy)}" r="${n2(r)}" fill="${fill}" stroke="${GLASS}" stroke-width="2"/>` + mark
 }
 
-export function helperCardSvg(x: Helper, o: { width: number; now: number }): Out {
+/**
+ * One helper's card. A running card is a still picture: the crab stands, the
+ * bar is a short pill and a dotted rest ("not finished"), and the clock is
+ * plain text that the pane's 2 s refresh moves. `moving: true` draws the
+ * older moving card (bobbing crab, gliding pill, ticking clock), kept as an
+ * alternative for the gallery.
+ */
+export function helperCardSvg(x: Helper, o: { width: number; now: number; moving?: boolean }): Out {
   const W = clampW(o?.width)
   const H = 88
   const hx = (x ?? {}) as Partial<Helper>
@@ -1021,6 +1178,9 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number }): Out
   const model = hx.model ? shortModel(clean(hx.model, 80)) : ''
   const activity = clean(hx.activity, 160)
   const samples = Array.isArray(hx.samples) ? hx.samples.map((s) => num(s)) : []
+  // what the helper found (done: "Found: ..."; failed or stopped: as given, "Stopped early")
+  const found = st === 'running' ? '' : clean(hx.found, 300)
+  const moving = o?.moving === true && st === 'running'
 
   const M = 4
   const p = 3
@@ -1049,13 +1209,48 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number }): Out
   // Card crabs do not walk (several cards at once would be a lot of motion):
   // a running one stands and bobs slowly; a finished one is still.
   const still = crab(pose, rc, p, role === 'general' ? null : role, false, false)
-  body += `<g transform="translate(${ax},${crabTop})">${st === 'running' ? `<g class="bob">${still}</g>` : still}</g>`
+  body += `<g transform="translate(${ax},${crabTop})">${moving ? `<g class="bob">${still}</g>` : still}</g>`
   // the badge sits on the halo's lower right, off the crab and clear of the text
   body += badge(ax + 12 * p + 6, crabTop + 8 * p - 2, st, 7)
 
   // line 1: title
   body += `<text x="${tx}" y="${y1}" font-size="${fs}" class="b" fill="${INK}">${esc(fit(title, fs, true, xr - tx))}</text>`
 
+  const sep = ' · '
+  const sw = Math.round(clamp(W * 0.2, 56, 150))
+  const sx = xr - sw
+  if (found) {
+    // line 2: what it found, the whole width; line 3: model, status and time, then tokens and cost when they fit
+    const fc = st === 'done' ? lighten(STATE_COLOURS.done, 0.3) : st === 'failed' ? lighten(STATE_COLOURS.error, 0.3) : INK3
+    if (st === 'done') {
+      const head = 'Found:'
+      const headW = textWidth(head + ' ', fs2, true)
+      const f = fit(found, fs2, false, xr - tx - headW)
+      body += `<text x="${tx}" y="${y2}" font-size="${fs2}"><tspan class="s6" fill="${fc}">${head}</tspan>` +
+        (f ? `<tspan fill="${INK}"> ${esc(f)}</tspan>` : '') + '</text>'
+    } else {
+      body += `<text x="${tx}" y="${y2}" font-size="${fs2}" fill="${fc}">${esc(fit(found, fs2, false, xr - tx))}</text>`
+    }
+    const room = sx - 10 - tx
+    // "Stopped early" already says it: line 3 then starts at the time
+    const said = found.toLowerCase().startsWith(STATUS_WORD[st].toLowerCase())
+    const stat = said ? fmtClock(elapsed * 1000) : `${STATUS_WORD[st]} · ${fmtClock(elapsed * 1000)}`
+    const bw = model ? textWidth(model, 13) + 14 : 0
+    const withBadge = model && bw + 10 + textWidth(stat, fs2) <= room
+    let cx3 = tx
+    if (withBadge) {
+      body += `<rect x="${tx}" y="${y3 - 14.5}" width="${n2(bw)}" height="20" rx="6" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".18"/>` +
+        `<text x="${tx + 7}" y="${y3}" font-size="13" fill="${INK2}">${esc(model)}</text>`
+      cx3 += bw + 10
+    }
+    let line = stat
+    for (const more of [`${fmtTokens(tokens)} tokens`, cost]) {
+      if (more && textWidth(line + sep + more, fs2) <= sx - 10 - cx3) line += sep + more
+      else break
+    }
+    body += `<text x="${n2(cx3)}" y="${y3}" font-size="${fs2}" fill="${INK3}">${esc(fit(line, fs2, false, sx - 10 - cx3))}</text>`
+    body += sparkline(sx, y3 - 13, sw, 16, samples, rc)
+  } else {
   // line 2: model badge, time, activity
   let cx2 = tx
   if (model) {
@@ -1064,12 +1259,18 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number }): Out
       `<text x="${tx + 7}" y="${y2}" font-size="13" fill="${INK2}">${esc(model)}</text>`
     cx2 += bw + 10
   }
-  const sep = ' · '
   if (st === 'running') {
-    const t = timer(cx2, y2, fs2, elapsed, '#DADDE3')
-    body += t.svg
-    css += t.css
-    cx2 += t.width
+    if (moving) {
+      const t = timer(cx2, y2, fs2, elapsed, '#DADDE3')
+      body += t.svg
+      css += t.css
+      cx2 += t.width
+    } else {
+      // plain text: the pane redraws it (the one-second tick) while a helper runs
+      const c = fmtClock(elapsed * 1000)
+      body += `<text x="${n2(cx2)}" y="${y2}" font-size="${fs2}" fill="#DADDE3">${c}</text>`
+      cx2 += textWidth(c, fs2)
+    }
     if (activity) {
       const a = fit(activity, fs2, false, xr - cx2 - textWidth(sep, fs2))
       if (a) body += `<text x="${n2(cx2)}" y="${y2}" font-size="${fs2}" fill="${INK3}">${esc(sep + a)}</text>`
@@ -1081,22 +1282,26 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number }): Out
   }
 
   // line 3: tokens, cost, sparkline
-  const sw = Math.round(clamp(W * 0.2, 56, 150))
-  const sx = xr - sw
   const tok = `${fmtTokens(tokens)} tokens${cost ? ` · ${cost}` : ''}`
   body += `<text x="${tx}" y="${y3}" font-size="${fs2}" fill="${INK3}">${esc(fit(tok, fs2, false, sx - 10 - tx))}</text>`
   // kept below line 2's descenders so a long activity never touches it
   body += sparkline(sx, y3 - 13, sw, 16, samples, rc)
+  }
 
-  // Bar, told apart by shape as well as colour: running = an empty track with
-  // one short pill gliding to and fro ("not finished yet", no made-up
-  // amount); done = full and solid green; failed = full but dashed red;
-  // stopped = a dotted grey line.
+  // Bar, told apart by shape as well as colour: running = a short solid pill
+  // and a dotted rest in the crab's colour ("not finished yet", no made-up
+  // amount; the moving card lets the pill glide to and fro instead);
+  // done = full and solid green; failed = full but dashed red; stopped = a
+  // dotted grey line.
   const bx = ax
   const bw = xr - ax
   const bh = 5
   const mid = barY + bh / 2
-  if (st === 'running') {
+  if (st === 'running' && !moving) {
+    const pw = Math.round(bw * 0.28)
+    body += `<rect x="${bx}" y="${barY}" width="${pw}" height="${bh}" rx="2.5" fill="url(#hbar)"/>` +
+      `<path d="M${n2(bx + pw + 6)} ${n2(mid)}H${n2(bx + bw)}" stroke="${rc}" stroke-opacity=".55" stroke-width="3" stroke-linecap="round" stroke-dasharray="0 5" fill="none"/>`
+  } else if (st === 'running') {
     const pw = Math.round(bw * 0.28)
     body += `<rect x="${bx}" y="${barY}" width="${n2(bw)}" height="${bh}" rx="2.5" fill="#ffffff" fill-opacity=".08"/>`
     css += `.hsh{animation:hsh 3.6s ease-in-out ${phaseAt(elapsed, 7.2)} infinite alternate}@keyframes hsh{from{transform:translateX(0)}to{transform:translateX(${n2(bw - pw)}px)}}`
@@ -1111,7 +1316,8 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number }): Out
   }
 
   const costAlt = cost ? `, about ${cost.replace(/^[~<]/, '')} (an estimate)` : ''
-  const alt = clean(`Helper: ${title}. ${ROLE_WORD[role]}${model ? `, ${model}` : ''}. ${STATUS_WORD[st]} ${fmtClock(elapsed * 1000)}. ${fmtTokens(tokens)} tokens${costAlt}.${activity && st === 'running' ? ` Now: ${activity}.` : ''}`, 400)
+  const foundAlt = found ? ` ${st === 'done' ? 'Found: ' : ''}${found}${/[.!?…]$/.test(found) ? '' : '.'}` : ''
+  const alt = clean(`Helper: ${title}. ${ROLE_WORD[role]}${model ? `, ${model}` : ''}. ${STATUS_WORD[st]} ${fmtClock(elapsed * 1000)}.${foundAlt} ${fmtTokens(tokens)} tokens${costAlt}.${activity && st === 'running' ? ` Now: ${activity}.` : ''}`, found ? 700 : 400)
   return { svg: doc(W, H, defs, css, body), alt, height: H }
 }
 

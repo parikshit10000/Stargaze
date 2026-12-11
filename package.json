@@ -10,9 +10,9 @@
     "test:buttons": "node vscode-extension/test/buttons.test.js",
     "test:sky": "node vscode-extension/test/sky.test.js",
     "test:server": "node vscode-extension/test/server.test.js",
-    "test:patcher": "python vscode-extension/test/test_patcher.py",
+    "test:patcher": "node tools/py.mjs vscode-extension/test/test_patcher.py",
     "preview": "node mods/live-feedback/tools/preview.mjs",
-    "build:vsix": "python vscode-extension/tools/build_vsix.py",
+    "build:vsix": "node tools/py.mjs vscode-extension/tools/build_vsix.py",
     "test:live": "node vscode-extension/test/live-smoke.mjs"
   },
   "engines": {

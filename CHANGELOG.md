@@ -2,6 +2,70 @@
 
 Newest first. One section per part.
 
+## Round 2 in short (2026-12-12)
+
+- "Needs you" shows the whole question. After a minute it goes still and says since when.
+- When the chat is nearly full, the note says so and a "Make room" button comes. A "Chat 46% full" chip is an option, off by default: the sky already shows the fill.
+- Helper cards say what each helper found. Running cards hold still.
+- At "your turn" the crab is awake. It dozes off after 10 quiet minutes.
+- Each chat's sky follows its own chat. Shooting stars now find room in a chat full of text.
+- The in-chat patch only adds bytes, and it undoes itself when you uninstall the extension.
+- Ready to share: a short README with pictures first and a "What works where" table.
+
+## Project (round 2)
+
+- 2026-12-12: README rewritten: pictures first, short steps, a "What works where" table.
+- 2026-12-12: The long guide moved to docs/GUIDE.md.
+- 2026-12-12: docs/RELEASING.md: the owner's checklist before sharing.
+- 2026-12-12: Same line endings (LF) in every checkout, on every machine.
+- 2026-12-12: The npm scripts find Python by themselves: python3, python, or py -3.
+- 2026-12-12: A test workflow for GitHub: Linux, Windows and macOS, and it builds the .vsix.
+
+## Read aloud 0.5.1
+
+- 2026-12-12: Links point to this fork. The licence (MIT) is stated.
+- 2026-12-12: The description names the free Fish Audio voice through OpenRouter.
+
+## Live feedback 0.3.0
+
+- 2026-12-12: "Needs you" on a narrow strip: line 1 says how to answer ("Needs you · Yes or No?"), line 2 holds the whole question in bold.
+- 2026-12-12: A wait has its own clock ("waiting 0:45"). After a minute the picture goes still and says "waiting since 2:02 PM".
+- 2026-12-12: Permission questions in plain words: "OK to read extension.js?", "OK to search files?", "OK to send out a helper?", "OK to use the speak skill?", else "OK to go ahead?". Never a tool's name.
+- 2026-12-12: A step that failed while Claude works on says what happened ("That command didn't work", "Couldn't change a.ts"), in calm grey with a small amber arrow. Red is only for a turn that ended badly.
+- 2026-12-12: From 85% full, the note after Done ends with "chat nearly full". A "Chat 46% full" chip with a pixel weather icon (sun, sun and cloud, cloud, rain) is an option (`chatChip`), off by default, because the sky already shows the fill.
+- 2026-12-12: A "Make room" button (it runs /compact) when the chat is 85% full and Claude is not mid-turn. VS Code and the desktop app only.
+- 2026-12-12: At "Ready · your turn" the crab is awake, in a still picture. It dozes off after 10 quiet minutes.
+- 2026-12-12: Helper cards say what each helper found ("Found: the bug in live-server.js"), or "Stopped early".
+- 2026-12-12: Running helper cards are still pictures: the crab stands, the bar is a short pill and dots, the clock is plain text. The moving card stays in the gallery as an alternative.
+- 2026-12-12: The in-picture clock reads right past one hour (1:01:40).
+- 2026-12-12: With no to-do list, the crab never walks back on the bar, and Done is one solid bar with no empty piece.
+- 2026-12-12: The Helpers pane opens by itself only where it docks beside the chat. Elsewhere use the "Helpers · 2 working" button or /helpers.
+- 2026-12-12: A step phrase that comes too soon shows a moment later, instead of being dropped.
+- 2026-12-12: A prompt typed while Claude works gets its own fresh timer, file count and step trail when it runs.
+- 2026-12-12: After the companion was away (a reload, a window change), the latest picture is sent again about 10 s later, for at most about a minute.
+- 2026-12-12: The strip carries its chat's id, so each panel's sky follows its own chat. Done posts carry the turn's time for the status bar.
+- 2026-12-12: No more posts every 2 s while a helper runs with nothing new.
+- 2026-12-12: A width of 0 columns ("not measured yet") no longer draws a too-narrow strip.
+- 2026-12-12: Terminal: the idle line reads "› Ready · your turn · last: 0:12 · 1 file changed" ("z" when dozing). A wait adds "· since <time>" after a minute. Helper rows add what each helper found.
+
+## Companion 0.5.0
+
+- 2026-12-12: Each panel's sky follows its own chat (the server keeps each chat's own state).
+- 2026-12-12: Sky: when every diagonal path crosses text, a short falling star drops down a side gutter. With no room at all, one star swells once and stays a little brighter until the next turn.
+- 2026-12-12: Uninstalling the extension takes the in-chat patch out of Claude Code (after the editor restarts).
+- 2026-12-12: The patcher only adds. It no longer rewrites line endings or odd characters in Claude Code's files, and undo gives back the exact bytes. A copy an older patcher rewrote is put back to the original bytes plus our additions.
+- 2026-12-12: The patcher and the extension pick the same Claude Code copy: Cursor, then VS Code, then remote servers. Versions are compared as numbers. Copies marked for deletion are skipped.
+- 2026-12-12: `--status` lists every Claude Code copy and marks the one it changes. `--all` patches or restores every copy.
+- 2026-12-12: Right-click "Read aloud" works in a second window too.
+- 2026-12-12: No Python on the computer: one plain message, no crash.
+- 2026-12-12: The status bar's "Done · 2:14" always matches the strip.
+- 2026-12-12: After an update, a quiet hint if an older window still holds the server: "reload your other windows".
+- 2026-12-12: Links point to this fork. The extension page is short and plain. Old unused code removed.
+
+## Read-aloud controls 0.2.1
+
+- 2026-12-12: Finds the reader on macOS and Linux (TMPDIR, then /tmp), as Python does.
+
 ## Round 1 in short (2026-12-12)
 
 - The strip says what Claude is doing and what "Needs you" is asking.

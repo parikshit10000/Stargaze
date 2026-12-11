@@ -5,12 +5,17 @@ Builds INJECTION from the inject files, checks the v6 marker (with the inject
 files' hash) and the wrapping, applies the patch to a fake Claude Code
 extension in a temp folder, re-applies, upgrades from v5, from a v6 without a
 hash and from a v6 with another hash, reverts, and refuses a FOREIGN patch or
-a missing inject file. Builds the .vsix too. Everything happens in a temp
+a missing inject file. The fake files are bytes (LF, plus a byte that is not
+UTF-8): the patch must only ADD bytes, and revert must give the exact bytes
+back. Picks the right copy from a fake home (.cursor, .vscode,
+.vscode-server, .obsolete) and patches every copy with --all. Builds the
+.vsix too. Everything happens in a temp
 copy: the real extension is never touched.
 If inject/sky.js does not exist yet, the temp copy gets a placeholder.
 """
 import importlib.util
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -44,16 +49,33 @@ def load(path: pathlib.Path):
     return mod
 
 
-ORIG_WV = "/* stock claude code webview */\nconsole.log('stock');\n"
-ORIG_EJ = "var a=1;function csp(e){let h=`worker-src ${e.cspSource}`;return h}\n"
+# Claude Code's files as bytes: LF only, plus one byte that is not valid
+# UTF-8 in each. The patcher must keep every one of them exactly.
+ORIG_WV = b"/* stock claude code webview \xff */\nconsole.log('stock');\n"
+ORIG_EJ = b"var a=1;/* \xfe */function csp(e){let h=`worker-src ${e.cspSource}`;return h}\n"
+CSP_ADDED = b"; connect-src http://127.0.0.1:48777"
 
 
-def fake_extension(root: pathlib.Path) -> pathlib.Path:
-    ext = root / "anthropic.claude-code-9.9.9"
+def fake_extension(root: pathlib.Path, name: str = "anthropic.claude-code-9.9.9",
+                   wv: bytes = ORIG_WV, ej: bytes = ORIG_EJ) -> pathlib.Path:
+    ext = root / name
     (ext / "webview").mkdir(parents=True)
-    (ext / "webview" / "index.js").write_text(ORIG_WV, encoding="utf-8")
-    (ext / "extension.js").write_text(ORIG_EJ, encoding="utf-8")
+    (ext / "webview" / "index.js").write_bytes(wv)
+    (ext / "extension.js").write_bytes(ej)
     return ext
+
+
+def run_home(copy: pathlib.Path, home: pathlib.Path, *args):
+    """Run the patcher with a fake home and no CLAUDE_CODE_EXT_DIR."""
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_EXT_DIR"}
+    env.update(HOME=str(home), USERPROFILE=str(home), PYTHONIOENCODING="utf-8")
+    r = subprocess.run([sys.executable, str(copy / "patch-composer-button.py"), *args],
+                       capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
+    return r.returncode, (r.stdout + r.stderr)
+
+
+def lf(b: bytes) -> bytes:
+    return b.replace(b"\r\n", b"\n")
 
 
 def run(copy: pathlib.Path, ext: pathlib.Path, *args):
@@ -96,7 +118,7 @@ def main() -> int:
            "patcher marker is v6 plus 12 hex characters: " + mark)
         raw = (copy / "inject" / "buttons.js").read_bytes() + (copy / "inject" / "sky.js").read_bytes()
         ok(h == hashlib.sha256(raw).hexdigest()[:12], "the hash is sha256(buttons.js + sky.js raw bytes)[:12]")
-        ok(m.MARKER_ANY == "/* claude-read-aloud composer", "MARKER_ANY is unchanged")
+        ok(m.MARKER_ANY == b"/* claude-read-aloud composer", "MARKER_ANY is unchanged (as bytes)")
         ext_js = read(HERE / "extension.js")
         ok("'claude-read-aloud composer v6'" in ext_js, "extension.js marker is v6")
         ok(not hasattr(m, "INJECTION"), "INJECTION is built on demand, not at import (revert works without inject files)")
@@ -156,28 +178,41 @@ def main() -> int:
         ext = fake_extension(tmp / "exts")
         wv, ej = ext / "webview" / "index.js", ext / "extension.js"
         orig_wv_bytes, orig_ej_bytes = wv.read_bytes(), ej.read_bytes()
+        injb, markb = inj.encode("utf-8"), mark.encode("ascii")
         code, out = run(copy, ext)
         ok(code == 0, "apply exits 0: " + out.strip().splitlines()[-1])
-        ok(read(wv).startswith(ORIG_WV.rstrip()) and read(wv).endswith(inj) and read(wv).count(mark) == 1
-           and read(wv).count(m.MARKER_ANY) == 1,
-           "webview/index.js = original + \\n; + INJECTION")
-        ok("connect-src http://127.0.0.1:48777" in read(ej), "CSP widened with connect-src")
-        ok(read(wv.with_suffix(".js.cra-orig")) == ORIG_WV and read(ej.with_suffix(".js.cra-orig")) == ORIG_EJ,
-           ".cra-orig backups hold the originals")
+        new_wv, new_ej = wv.read_bytes(), ej.read_bytes()
+        ok(new_wv.startswith(ORIG_WV) and new_wv == ORIG_WV + b";" + injb and new_wv.count(markb) == 1
+           and new_wv.count(m.MARKER_ANY) == 1,
+           "webview/index.js = the original bytes, exactly, + ; + INJECTION")
+        ok(b"\r" not in new_wv and b"\r" not in new_ej, "no \\r is added to either file")
+        ok(b"\xff" in new_wv and b"\xfe" in new_ej and b"\xef\xbf\xbd" not in new_wv + new_ej,
+           "a byte that is not UTF-8 is kept, not turned into U+FFFD")
+        i = ORIG_EJ.index(b"`;return")
+        ok(len(new_ej) - len(ORIG_EJ) == len(CSP_ADDED) and new_ej == ORIG_EJ[:i] + CSP_ADDED + ORIG_EJ[i:],
+           "extension.js: exactly one CSP insertion, nothing else changed")
+        ok(wv.with_suffix(".js.cra-orig").read_bytes() == ORIG_WV
+           and ej.with_suffix(".js.cra-orig").read_bytes() == ORIG_EJ,
+           ".cra-orig backups hold the original bytes")
         code, out = run(copy, ext, "--status")
         ok(code == 0 and "button injected : yes" in out, "--status says applied")
-        before = read(wv)
+        before = wv.read_bytes()
         code, out = run(copy, ext)
-        ok(code == 0 and "already injected" in out and read(wv) == before, "re-apply is a no-op")
+        ok(code == 0 and "already injected" in out and wv.read_bytes() == before, "re-apply is a no-op")
+        code, out = run(copy, ext, "--revert")
+        ok(code == 0 and wv.read_bytes() == ORIG_WV and ej.read_bytes() == ORIG_EJ,
+           "--revert restores the exact original bytes")
+        run(copy, ext)
 
         # --- newer inject files (another hash): the old injection goes, one new one comes
         code, out = run(copy2, ext, "--status")
         ok(code == 1 and "older version" in out, "--status from newer inject files calls the patch older")
         code, out = run(copy2, ext)
-        txt = read(wv)
-        ok(code == 0 and "older button removed" in out and txt.count(mark2) == 1 and mark not in txt
-           and txt.count(m.MARKER_ANY) == 1 and txt.count("(function () { try {\n") == 2
-           and txt.startswith(ORIG_WV.rstrip() + "\n;" + mark2),
+        txt = wv.read_bytes()
+        mark2b = mark2.encode("ascii")
+        ok(code == 0 and "older button removed" in out and txt.count(mark2b) == 1 and markb not in txt
+           and txt.count(m.MARKER_ANY) == 1 and txt.count(b"(function () { try {\n") == 2
+           and txt.startswith(ORIG_WV.rstrip() + b"\n;" + mark2b) and txt.startswith(ORIG_WV),
            "applying over an older-hash patch: exactly one marker and one injection")
         code, out = run(copy2, ext, "--status")
         ok(code == 0 and "button injected : yes" in out, "--status: the new hash is applied")
@@ -187,48 +222,73 @@ def main() -> int:
 
         # --- a v6 patch from before the hash (what is installed today) counts as older
         run(copy, ext)
-        wv.write_text(ORIG_WV.rstrip() + "\n;/* claude-read-aloud composer v6 */\n(function () { try {\nold();\n} catch (e) {} })();\n",
-                      encoding="utf-8")
+        wv.write_bytes(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v6 */\n(function () { try {\nold();\n} catch (e) {} })();\n")
         code, out = run(copy, ext, "--status")
         ok(code == 1 and "older version" in out, "--status: a v6 without a hash is older")
         code, out = run(copy, ext)
-        txt = read(wv)
-        ok(code == 0 and "old();" not in txt and txt.count(m.MARKER_ANY) == 1 and txt.count(mark) == 1
-           and txt.count("(function () { try {\n") == 2,
+        txt = wv.read_bytes()
+        ok(code == 0 and b"old();" not in txt and txt.count(m.MARKER_ANY) == 1 and txt.count(markb) == 1
+           and txt.count(b"(function () { try {\n") == 2,
            "a v6 without a hash is replaced once from the backup")
         # Same hash text with an older hash, and a backup that is itself patched: refuse, change nothing.
         bak = wv.with_suffix(".js.cra-orig")
         good_bak = bak.read_bytes()
-        bak.write_text(ORIG_WV + ";/* claude-read-aloud composer v5 */\n", encoding="utf-8")
-        wv.write_text(ORIG_WV.rstrip() + "\n;/* claude-read-aloud composer v6 0123456789ab */\n", encoding="utf-8")
-        ej.write_bytes(ORIG_EJ.encode("utf-8"))
+        bak.write_bytes(ORIG_WV + b";/* claude-read-aloud composer v5 */\n")
+        wv.write_bytes(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v6 0123456789ab */\n")
+        ej.write_bytes(ORIG_EJ)
         before_wv = wv.read_bytes()
         code, out = run(copy, ext)
-        ok(code != 0 and "backup itself" in out and wv.read_bytes() == before_wv and ej.read_bytes() == ORIG_EJ.encode("utf-8"),
+        ok(code != 0 and "backup itself" in out and wv.read_bytes() == before_wv and ej.read_bytes() == ORIG_EJ,
            "a backup that holds an injection: refused before the CSP is touched")
         bak.write_bytes(good_bak)
         ej.with_suffix(".js.cra-orig").write_bytes(orig_ej_bytes)
         ej.write_bytes(orig_ej_bytes)
         wv.write_bytes(good_bak)
 
+        # --- what an older (text-mode) patcher left on Windows: both files
+        # rewritten with CRLF, an older hash in the webview, clean backups.
+        # Applying again puts back the exact original bytes plus our additions.
+        run(copy, ext, "--revert")
+        run(copy, ext)
+        crlf = lambda b: b.replace(b"\n", b"\r\n")
+        wv.write_bytes(crlf(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v6 0123456789ab */\n(function(){})();\n"))
+        ej.write_bytes(crlf(ej.read_bytes()))
+        code, out = run(copy, ext)
+        i = ORIG_EJ.index(b"`;return")
+        ok(code == 0 and wv.read_bytes() == ORIG_WV + b";" + injb and ej.read_bytes() == ORIG_EJ[:i] + CSP_ADDED + ORIG_EJ[i:]
+           and "rebuilt from the original" in out,
+           "a text-mode patch (CRLF everywhere) is replaced by the original bytes + our additions: "
+           + next((x.strip() for x in out.splitlines() if "csp" in x), ""))
+        code, out = run(copy, ext)
+        ok(code == 0 and "csp     : already widened" in out and "already injected" in out, "and then applying again changes nothing")
+        # A widened extension.js that differs from the backup in more than
+        # line endings is never "rebuilt": it is left exactly as it is.
+        other = ej.read_bytes() + b"// not the backup's build\n"
+        ej.write_bytes(other)
+        wv.write_bytes(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v6 0123456789ab */\n(function(){})();\n")
+        code, out = run(copy, ext)
+        ok(code == 0 and ej.read_bytes() == other and "csp     : already widened" in out,
+           "an extension.js that differs from its backup in more than line endings is left alone")
+        ej.write_bytes(ORIG_EJ[:i] + CSP_ADDED + ORIG_EJ[i:])
+
         # --- upgrade from v5: the old block goes, the new one comes once
-        wv.write_text(ORIG_WV.rstrip() + "\n;/* claude-read-aloud composer v5 */\n(function(){})();\n", encoding="utf-8")
+        wv.write_bytes(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v5 */\n(function(){})();\n")
         code, out = run(copy, ext, "--status")
         ok(code == 1 and "older version" in out, "--status spots the v5 injection")
         code, out = run(copy, ext)
-        txt = read(wv)
-        ok(code == 0 and "composer v5" not in txt and txt.count(mark) == 1 and "older button removed" in out,
+        txt = wv.read_bytes()
+        ok(code == 0 and b"composer v5" not in txt and txt.count(markb) == 1 and "older button removed" in out,
            "v5 is replaced by v6 from the backup")
 
         # --- revert
         code, out = run(copy, ext, "--revert")
-        ok(code == 0 and read(wv) == ORIG_WV and read(ej) == ORIG_EJ, "--revert restores both files exactly")
+        ok(code == 0 and wv.read_bytes() == ORIG_WV and ej.read_bytes() == ORIG_EJ, "--revert restores both files exactly")
 
         # --- missing inject file: clear error, nothing touched
         (copy / "inject" / "sky.js").rename(copy / "inject" / "sky.js.away")
         code, out = run(copy, ext)
         ok(code != 0 and "inject file missing" in out and "sky.js" in out, "missing sky.js: clear error: " + out.strip()[-110:])
-        ok(read(wv) == ORIG_WV and read(ej) == ORIG_EJ, "missing sky.js: both files untouched (CSP too)")
+        ok(wv.read_bytes() == ORIG_WV and ej.read_bytes() == ORIG_EJ, "missing sky.js: both files untouched (CSP too)")
         code, out = run(copy, ext, "--status")
         ok(code == 1, "--status still works without inject files")
         run(copy2, ext)
@@ -240,13 +300,80 @@ def main() -> int:
         (copy / "inject" / "sky.js.away").rename(copy / "inject" / "sky.js")
 
         # --- FOREIGN patch present: refuse
-        wv.write_text(ORIG_WV + "/* claude-tts-button */\n", encoding="utf-8")
-        foreign = read(wv)
+        wv.write_bytes(ORIG_WV + b"/* claude-tts-button */\n")
+        foreign = wv.read_bytes()
         code, out = run(copy, ext)
-        ok(code != 0 and "claude-tts-button" in out and read(wv) == foreign and read(ej) == ORIG_EJ,
+        ok(code != 0 and "claude-tts-button" in out and wv.read_bytes() == foreign and ej.read_bytes() == ORIG_EJ,
            "refuses when a FOREIGN patch is present, changes nothing")
         code, out = run(copy, ext, "--status")
         ok(code == 2, "--status exits 2 on a FOREIGN patch")
+        wv.write_bytes(ORIG_WV)
+
+        # --- odd originals: CRLF, no final newline, a renamed CSP variable
+        for label, owv, oej, at in (
+            ("CRLF file", b"a();\r\nb();\r\n", b"x=`worker-src ${e.cspSource}`;\r\n", b"`;\r\n"),
+            ("no final newline", b"a();//# sourceMappingURL=index.js.map", ORIG_EJ, b"`;return"),
+            ("renamed CSP variable", ORIG_WV, b"let q=`worker-src ${t.cspSource}`;\n", b"`;\n"),
+        ):
+            odd = fake_extension(tmp / ("odd-" + label.replace(" ", "-")), wv=owv, ej=oej)
+            code, out = run(copy, odd)
+            nwv, nej = (odd / "webview" / "index.js").read_bytes(), (odd / "extension.js").read_bytes()
+            k = oej.index(at)
+            ok(code == 0 and nwv.startswith(owv) and nwv.endswith(injb) and len(nwv) - len(owv) <= len(injb) + 2
+               and nwv.count(b"\r") == owv.count(b"\r") and nej == oej[:k] + CSP_ADDED + oej[k:],
+               label + ": original bytes kept as a prefix, one CSP insertion: " + out.strip().splitlines()[-1])
+            code, out = run(copy, odd, "--revert")
+            ok(code == 0 and (odd / "webview" / "index.js").read_bytes() == owv
+               and (odd / "extension.js").read_bytes() == oej, label + ": --revert gives the exact bytes back")
+
+        # --- which copy: a fake home with four copies
+        home = tmp / "home"
+        exts = {}
+        for rel, ver in ((".cursor", "2.1.99"), (".cursor", "2.1.345"), (".vscode", "2.1.310"),
+                         (".vscode-server", "2.1.167")):
+            exts[(rel, ver)] = fake_extension(home / rel / "extensions", "anthropic.claude-code-" + ver + "-win32-x64")
+        copies = m.find_copies(home)
+        ok(len(copies) == 4 and m.choose(copies).path == exts[(".cursor", "2.1.345")],
+           "picks .cursor 2.1.345 (numbers, not text: 345 > 99; .cursor before .vscode and the server)")
+        code, out = run_home(copy, home, "--status")
+        listed = [ln for ln in out.splitlines() if "anthropic.claude-code-" in ln and ("*" in ln[:4] or ln.startswith("    "))]
+        chosen = [ln for ln in out.splitlines() if ln.lstrip().startswith("* ")]
+        ok(len(listed) == 4 and all(v in out for v in ("2.1.99", "2.1.345", "2.1.310", "2.1.167"))
+           and len(chosen) == 1 and "2.1.345" in chosen[0] and "Cursor" in chosen[0]
+           and "VS Code Server" in out and "not patched" in out,
+           "--status lists all four copies and marks the chosen one")
+        code, out = run_home(copy, home)
+        ok(code == 0 and "2.1.345" in out
+           and (exts[(".cursor", "2.1.345")] / "webview" / "index.js").read_bytes().count(m.MARKER_ANY) == 1
+           and (exts[(".vscode", "2.1.310")] / "webview" / "index.js").read_bytes() == ORIG_WV,
+           "apply without --all changes only the chosen copy")
+        code, out = run_home(copy, home, "--all")
+        ok(code == 0 and all((e / "webview" / "index.js").read_bytes().count(m.MARKER_ANY) == 1
+                             and CSP_ADDED in (e / "extension.js").read_bytes() for e in exts.values()),
+           "--all patches every copy, once each")
+        code, out = run_home(copy, home, "--status", "--all")
+        ok(code == 0 and out.count("button injected : yes") == 4, "--status --all: every copy is patched")
+        code, out = run_home(copy, home, "--revert", "--all")
+        ok(code == 0 and all((e / "webview" / "index.js").read_bytes() == ORIG_WV
+                             and (e / "extension.js").read_bytes() == ORIG_EJ for e in exts.values()),
+           "--revert --all restores every copy's exact bytes")
+        # .obsolete: VS Code marks a replaced copy there before deleting it.
+        (home / ".cursor" / "extensions" / ".obsolete").write_text(
+            '{"anthropic.claude-code-2.1.345-win32-x64": true}', encoding="utf-8")
+        copies = m.find_copies(home)
+        ok(len(copies) == 3 and m.choose(copies).path == exts[(".cursor", "2.1.99")],
+           "a name in .obsolete is skipped (then .cursor 2.1.99: the first folder with a copy wins)")
+        # Same rule as the companion's find-claude-code.js (folder order, then version).
+        ok([r for r, _ in m.DESKTOP_BASES + m.SERVER_BASES]
+           == [".cursor", ".vscode", ".vscode-insiders", ".cursor-server", ".vscode-server"],
+           "folders are looked at in the same order as find-claude-code.js")
+        only_server = tmp / "home2"
+        srv = fake_extension(only_server / ".vscode-server" / "extensions", "anthropic.claude-code-2.1.167")
+        (only_server / ".vscode-server" / "extensions" / "not-claude").mkdir()
+        copies = m.find_copies(only_server)
+        ok(len(copies) == 1 and m.choose(copies).path == srv, "with only .vscode-server, picks it")
+        code, out = run_home(copy, tmp / "empty-home", "--status")
+        ok(code != 0 and "No Claude Code" in out, "no copy at all: a plain message")
 
         # --- the .vsix builder ships the inject files and leaves tests out
         pkg_copy = tmp / "pkg"
@@ -263,19 +390,25 @@ def main() -> int:
                 names = set(z.namelist())
                 man = z.read("extension.vsixmanifest").decode("utf-8")
                 lic = z.read("extension/LICENSE.txt").decode("utf-8") if "extension/LICENSE.txt" in names else ""
-                notice = z.read("extension/NOTICE.txt").decode("utf-8") if "extension/NOTICE.txt" in names else ""
+                notice = z.read("extension/NOTICE.txt") if "extension/NOTICE.txt" in names else b""
             want = {"extension.vsixmanifest", "[Content_Types].xml", "extension/package.json",
                     "extension/extension.js", "extension/live-server.js", "extension/find-plugin.js",
+                    "extension/find-claude-code.js", "extension/uninstall.js",
                     "extension/patch-composer-button.py", "extension/inject/buttons.js",
                     "extension/inject/sky.js", "extension/icon.png", "extension/readme.md", "extension/LICENSE.txt",
                     "extension/NOTICE.txt"}
             ok(want <= names, "vsix has every shipped file: missing " + str(sorted(want - names)))
             ok(not any("/test/" in n or "/tools/" in n or "__pycache__" in n for n in names), "vsix leaves out test/, tools/, caches")
-            ok('Id="claude-read-aloud-button" Version="0.4.0" Publisher="MichaelGifford"' in man,
-               "manifest: same name and publisher, version 0.4.0")
+            ver = json.loads(read(HERE / "package.json"))["version"]
+            ok(f'Id="claude-read-aloud-button" Version="{ver}" Publisher="MichaelGifford"' in man,
+               f"manifest: same name and publisher, version {ver} (from package.json)")
             ok("Michael Gifford" in lic and "parikshit10000" in lic, "LICENSE.txt names both copyright holders")
-            ok(notice == read(ROOT / "NOTICE") and "Magic UI" in notice, "NOTICE.txt is the repo's credits")
-        ok(read(HERE / "LICENSE") == read(ROOT / "LICENSE"), "vscode-extension/LICENSE matches the root LICENSE")
+            # As bytes, with \r\n read as \n on both sides: a checkout may
+            # give either line ending, and that is not a difference.
+            ok(lf(notice) == lf((ROOT / "NOTICE").read_bytes()) and b"Magic UI" in notice,
+               "NOTICE.txt is the repo's credits")
+        ok(lf((HERE / "LICENSE").read_bytes()) == lf((ROOT / "LICENSE").read_bytes()),
+           "vscode-extension/LICENSE matches the root LICENSE")
         lonely = tmp / "alone" / "pkg3"
         shutil.copytree(pkg_copy, lonely)
         r = subprocess.run([sys.executable, str(HERE / "tools" / "build_vsix.py"), "--src", str(lonely),

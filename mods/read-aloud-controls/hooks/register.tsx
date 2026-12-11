@@ -129,6 +129,23 @@ async function readDraft($: EngineInterface): Promise<void> {
   await speak($, ['--text', text, '--detach'])
 }
 
+// The folder speak.py writes its state to: Python's tempfile.gettempdir()
+// order. TMPDIR (macOS sets it), then TEMP, then TMP; with none of them,
+// /tmp on macOS and Linux. Windows always sets TEMP.
+async function tempDir($: EngineInterface): Promise<string> {
+  // Spelled out: the mod API lists the variables a module reads.
+  const tmpdir = await $.env.get('TMPDIR')
+  if (tmpdir) return tmpdir
+  const temp = await $.env.get('TEMP')
+  if (temp) return temp
+  const tmp = await $.env.get('TMP')
+  if (tmp) return tmp
+  try {
+    if ((await $.session.machine()).sysname !== 'Windows_NT') return '/tmp'
+  } catch {}
+  return ''
+}
+
 async function hide($: EngineInterface, value: boolean): Promise<void> {
   await update($, isHidden, () => value)
 }
@@ -136,7 +153,7 @@ async function hide($: EngineInterface, value: boolean): Promise<void> {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    const tmp = ((await $.env.get('TEMP')) ?? (await $.env.get('TMP')) ?? '').replace(/[\\/]+$/, '')
+    const tmp = (await tempDir($)).replace(/[\\/]+$/, '')
     if (tmp) {
       files.state = joinPath(tmp, 'claude-read-aloud.state')
       files.cmd = joinPath(tmp, 'claude-read-aloud.cmd')

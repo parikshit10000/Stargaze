@@ -1,49 +1,63 @@
-# Claude Read Aloud — Buttons
+# Claude Read Aloud
 
-Buttons and hotkeys for hearing Claude Code's replies out loud. This extension
-is the clickable front end for the **[claude-read-aloud]** Claude Code plugin —
-install that first (it's the engine: voices, chunked playback, providers).
+Hear Claude Code's replies. See at a glance what Claude is doing.
+For VS Code and Cursor.
 
-## What you get
+## What it adds
 
-- **Status-bar button** (bottom-left, right under the chat input): click to
-  read Claude's last reply aloud, click again to stop.
-- **Toolbar speaker icon** on the Claude Code panel.
-- **Ctrl+Alt+S / Ctrl+Alt+X** (⌘⌥S / ⌘⌥X on macOS) — speak / stop.
-- **A "Read Aloud" settings panel inside Claude Code's sidebar** — voice with
-  test and a searchable picker, provider, speed, auto-read.
-- **Right-click → "Read aloud"** on highlighted text in Claude Code, and an
-  optional **in-chat speaker button beside the mic** — these two need the
-  opt-in composer patch: the extension offers it once on startup, or run
-  *"Claude Read Aloud: Install in-chat button"* from the Command Palette (it
-  explains exactly what it changes and is fully revertible).
+- **Speaker buttons** in the Claude Code chat, beside the mic. Read a reply,
+  your draft, or text you highlight. The words light up as they are read.
+- **A star sky** behind the chat (dark themes). More stars as the chat fills.
+- **Needs you** in the status bar when Claude waits for you. The taskbar
+  button blinks once if the window is in the back (Windows).
+- **A Read Aloud panel** in Claude Code's sidebar: voice, speed, auto-read,
+  and the sky switches.
+- **Hotkeys**: Ctrl+Alt+S read, Ctrl+Alt+X stop, Ctrl+Alt+P pause,
+  Ctrl+Alt+, back 10 s, Ctrl+Alt+. forward 10 s.
 
-<img src="https://raw.githubusercontent.com/michaelpgifford/claude-read-aloud/main/assets/settings-panel.png" alt="Read Aloud settings panel" width="319">
-<img src="https://raw.githubusercontent.com/michaelpgifford/claude-read-aloud/main/assets/composer-button.png" alt="Speaker button beside the mic" width="500">
+## Install (from the fork)
 
-## Setup
+1. Get the folder: `git clone https://github.com/parikshit10000/claude-read-aloud`
+2. In that folder, build the extension: `python3 vscode-extension/tools/build_vsix.py`
+   (`python` on Windows). It makes `vscode-extension/dist/claude-read-aloud-button.vsix`.
+3. In VS Code or Cursor: **Extensions view → … → Install from VSIX**, and pick that file.
+4. Reload the window. When it offers the in-chat buttons, click yes.
+5. For the voice, add the Claude Code plugin:
+   `claude plugin marketplace add parikshit10000/claude-read-aloud`, then
+   `claude plugin install read-aloud@claude-read-aloud`.
 
-1. Install the plugin in Claude Code:
-   ```
-   claude plugin marketplace add michaelpgifford/claude-read-aloud
-   claude plugin install read-aloud@claude-read-aloud
-   ```
-2. Install this extension (`code --install-extension MichaelGifford.claude-read-aloud-button`,
-   or search **"Claude Read Aloud"** in the Extensions view).
-3. Click the speaker. Free system voices work immediately; on Linux run
-   `/read-aloud:voice-setup` once for a much better free neural voice, or add
-   a Speechify / ElevenLabs / OpenAI key for premium voices.
+You need Python 3.9 or newer.
 
-Requires Python 3.9+ on your PATH.
+## The panel patch
 
-The extension finds the plugin's `speak.py` through Claude Code's own plugin
-records (a local-folder marketplace first, then the newest installed
-version, then a short look through the plugins folder). If it finds nothing,
-it says "Install the voice: claude plugin install read-aloud@claude-read-aloud"
-(add the marketplace first, as in step 1). Or set `claudeReadAloud.script` to
-the path of `speak.py`.
+VS Code has no way to add a button inside another extension's panel. So,
+only if you say yes, this extension changes two files of Claude Code on your
+computer:
 
-Its local server (`127.0.0.1:48777`) answers only the Claude Code panel and
-programs on this machine. Web pages open in a browser are refused.
+- `webview/index.js`: a script is added at the end (the buttons and the sky).
+  Nothing in the panel is removed, moved or restyled.
+- `extension.js`: one rule is added so the panel may talk to
+  `127.0.0.1:48777`, this extension's local server.
 
-[claude-read-aloud]: https://github.com/michaelpgifford/claude-read-aloud
+The original files are kept beside them as `*.cra-orig`.
+
+**Undo it:**
+
+- Run **Claude Read Aloud: Remove in-chat button** from the Command Palette,
+  then reload. This undoes it right away.
+- Uninstall this extension. The patch is undone after the editor restarts.
+- By hand: in the Claude Code extension folder, copy
+  `webview/index.js.cra-orig` over `webview/index.js`, and
+  `extension.js.cra-orig` over `extension.js`. Or reinstall Claude Code.
+
+A Claude Code update removes the patch. This extension puts it back and asks
+you to reload.
+
+## Privacy
+
+Nothing leaves your computer, unless you pick a cloud voice (then the text
+being read goes to that voice service, with your own key). The local server
+answers only the Claude Code panel and programs on this machine, never web
+pages.
+
+Credits: see NOTICE (Michael Gifford, MIT).

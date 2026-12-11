@@ -2,14 +2,18 @@
   "name": "claude-read-aloud-button",
   "displayName": "Claude Read Aloud — Buttons",
   "description": "Buttons and hotkeys for the claude-read-aloud plugin: status bar, Claude Code toolbar, right-click \"Read aloud\", an optional in-chat composer button, a calm sky behind the chat, and a \"Needs you\" cue when Claude is waiting.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "MichaelGifford",
   "icon": "icon.png",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/michaelpgifford/claude-read-aloud"
+    "url": "https://github.com/parikshit10000/claude-read-aloud"
   },
+  "bugs": {
+    "url": "https://github.com/parikshit10000/claude-read-aloud/issues"
+  },
+  "homepage": "https://github.com/parikshit10000/claude-read-aloud",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -22,6 +26,9 @@
     "onStartupFinished"
   ],
   "main": "./extension.js",
+  "scripts": {
+    "vscode:uninstall": "node ./uninstall.js"
+  },
   "contributes": {
     "commands": [
       {

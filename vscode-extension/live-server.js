@@ -7,13 +7,25 @@
 //                       docs/DESIGN.md and mods/live-feedback/hooks/model.ts)
 //   GET  /live?since=N  the latest state, the events after N, and the sky's
 //                       settings, for the sky drawn inside the Claude Code panel
+//   GET  /live?since=N&session=S
+//                       the same, for one session only: S's own state (or
+//                       null) and S's own events. Each Claude Code panel asks
+//                       for the session its status strip names, so each sky
+//                       follows its own conversation.
 
 const MAX_BODY = 60_000;              // bytes; the same cap every route has always had
 const DRAIN_CAP = 1_000_000;          // a too-big body is read and dropped up to here, then cut off
 const RING_SIZE = 50;                 // events kept for pollers that fell behind
 const STALE_MS = 30 * 60_000;         // no post for this long: there is no live state
-const MAX_SESSIONS = 64;              // sessions remembered by the duplicate guard
+const MAX_SESSIONS = 64;              // sessions remembered (duplicate guard, per-session state)
 const PHASES = ['idle', 'thinking', 'working', 'waiting', 'done', 'error'];
+
+// A session id as the strip carries it (id="cra-s-<sid>") and as a panel asks
+// for it (?session=<sid>): letters, digits and dashes, at most 40. The mod and
+// art.ts use the same rule, so the two always meet.
+function sid(session) {
+  return typeof session === 'string' ? session.replace(/[^A-Za-z0-9-]/g, '').slice(0, 40) : '';
+}
 
 function createLive({ now = Date.now } = {}) {
   let state = null;                   // the last accepted payload (last writer wins)
@@ -21,8 +33,9 @@ function createLive({ now = Date.now } = {}) {
   let lastId = 0;                     // event ids rise from 1 for this process's life
   const ring = [];
   const lastSeq = new Map();          // session -> highest seq accepted
+  const bySid = new Map();            // sid -> { payload, at }: each session's own last post
 
-  // Returns { code, payload?, prev? }. Only code 204 changes anything.
+  // Returns { code, payload? }. Only code 204 changes anything.
   function post(text, size) {
     if (size > MAX_BODY) return { code: 413 };
     let p;
@@ -45,25 +58,38 @@ function createLive({ now = Date.now } = {}) {
     lastSeq.set(p.session, p.seq);
     if (lastSeq.size > MAX_SESSIONS) lastSeq.delete(lastSeq.keys().next().value);
 
-    const prev = fresh();
     state = p;
     stateAt = now();
+    const k = sid(p.session);
+    if (k) {
+      bySid.delete(k);
+      bySid.set(k, { payload: p, at: stateAt });
+      if (bySid.size > MAX_SESSIONS) bySid.delete(bySid.keys().next().value);
+    }
     if (typeof p.event === 'string' && p.event && p.event.length <= 40) {
       ring.push({ id: ++lastId, kind: p.event, at: stateAt, session: p.session });
       if (ring.length > RING_SIZE) ring.shift();
     }
-    return { code: 204, payload: p, prev };
+    return { code: 204, payload: p };
   }
 
   function fresh() {
     return state && now() - stateAt <= STALE_MS ? state : null;
   }
 
-  function get(since, config) {
+  // One session's last post, or null when it never posted or went quiet.
+  function freshFor(k) {
+    const e = bySid.get(k);
+    return e && now() - e.at <= STALE_MS ? e.payload : null;
+  }
+
+  // session: a sid, or nothing for today's reply (last writer wins, all events).
+  function get(since, config, session) {
     const n = Number.isFinite(since) ? since : 0;
+    const k = sid(session);
     return {
-      state: fresh(),
-      events: ring.filter(e => e.id > n),
+      state: k ? freshFor(k) : fresh(),
+      events: ring.filter(e => e.id > n && (!k || sid(e.session) === k)),
       lastId,
       config,
       now: now(),
@@ -139,7 +165,7 @@ function livePostAllowed(req) {
 //   setSelection(text), selectionText() -> fresh selection text or ''
 //   live                -> createLive() instance
 //   liveConfig()        -> { enabled, animations, dim, flash }
-//   onLive(payload, prev) called after a post is accepted (status bar, flash)
+//   onLive(payload)     called after a post is accepted (status bar, flash)
 function createHandler(d) {
   return function handle(req, res) {
     const cors = liveCors(req);
@@ -209,7 +235,7 @@ function createHandler(d) {
         if (!livePostAllowed(req)) { res.writeHead(403, cors); res.end(); return; }
         const r = d.live.post(text, size);
         if (r.code === 204 && r.payload && d.onLive) {
-          try { d.onLive(r.payload, r.prev); } catch { /* notifications are extras */ }
+          try { d.onLive(r.payload); } catch { /* notifications are extras */ }
         }
         res.writeHead(r.code, cors);
         res.end();
@@ -217,9 +243,12 @@ function createHandler(d) {
       }
       if (req.method === 'GET' || req.method === 'HEAD') {
         const m = url.match(/[?&]since=(-?\d+)/);
+        const q = url.match(/[?&]session=([^&#]*)/);
+        let session = '';
+        if (q) { try { session = decodeURIComponent(q[1]); } catch { session = ''; } }
         let config;
         try { config = d.liveConfig(); } catch { config = null; }
-        const out = JSON.stringify(d.live.get(m ? parseInt(m[1], 10) : 0, config));
+        const out = JSON.stringify(d.live.get(m ? parseInt(m[1], 10) : 0, config, session));
         res.writeHead(200, { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(req.method === 'HEAD' ? undefined : out);
         return;
@@ -232,4 +261,4 @@ function createHandler(d) {
   }
 }
 
-module.exports = { createLive, createHandler, requestAllowed, MAX_BODY, RING_SIZE, STALE_MS, PHASES };
+module.exports = { createLive, createHandler, requestAllowed, sid, MAX_BODY, RING_SIZE, STALE_MS, PHASES };

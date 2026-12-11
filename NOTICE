@@ -13,6 +13,7 @@ Recipes adapted (with their licence)
 ------------------------------------
 
 Magic UI "Meteors" recipe - MIT License
+  Copyright (c) Magic UI. MIT License.
   https://magicui.design
   Used for: the shooting star and meteor shower in the sky
   (vscode-extension/inject/sky.js). The recipe is a CSS motion: a thin

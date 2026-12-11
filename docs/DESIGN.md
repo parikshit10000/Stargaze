@@ -40,7 +40,7 @@ State colours (pair each with a shape):
 
 | Phase | Colour | Shape / pose |
 |---|---|---|
-| idle | `#8A8F98` | crab asleep (closed eyes, "z") |
+| idle | `#8A8F98` | crab awake ("listening", eyes open) at "Ready · your turn"; asleep (closed eyes, "z") only when `dozing` (10 quiet minutes) |
 | listening (typing; sky only) | warm white | — |
 | thinking | `#B7A4F5` | crab still, three thought dots |
 | working | `#D97757` | crab walks the bar, claws busy |
@@ -91,10 +91,15 @@ Known traps:
   backdrops, theme styles or sounds.
 - An `Svg` with a `viewBox` and no width/height fills the row's width.
   Size the viewBox to the real width so text keeps its size:
-  `width = clamp(round(bodyColumns * 7.2), 280, 900)` px, where
-  `bodyColumns = e.props.bodyColumns ?? e.viewport?.columns ?? 60`.
+  `width = clamp(round(columns * 7.2), 280, 900)` px, where
+  `columns = cols(e.props.bodyColumns) ?? cols(e.viewport?.columns) ?? 60`
+  and `cols(n)` is `n` when it is a number above 0, else undefined: a 0
+  means "not measured yet", not "280 px".
 - Panes dock beside the chat at ≥ 800 px; narrower they open inline above
   the prompt. Open with `rows` ≤ 12 when not fullscreen.
+- `e.viewport.isFullscreen` says whether the surface docks a pane at all
+  (absent = unknown). The mod opens a pane **unasked** only when it is
+  `true`; it reads the value on every band and pane render, even a hidden one.
 
 ### Events → state (register.tsx)
 
@@ -102,20 +107,26 @@ Known traps:
 |---|---|
 | `session.start` | reset; read `$.session.usage()` for context %; register command `helpers`; post once (a new session replaces the old picture) |
 | `session.end` | post `{phase: idle, helpers: [], tasks: null}` at once (awaited, inside the hook's budget); on reason `clear` also reset the atoms |
-| `session.attach` | a screen joined (say the VS Code panel): look for a screen again and post the current picture once |
-| `prompt.submit` | `turnStartedAt = now`, phase `thinking`, `stepsSeen=['think']`, files changed = 0, clear a finished task list, clear `stopped`, `nowText`, `waitingText` and the receipt (`lastTurnMs`, changed files), mood from `e.text` (see Mood) only when the person typed it (not `isMeta`, not a notification/peer/plugin origin) |
-| `session.state` | `busy` → `thinking`/`working` (keep the finer one), clear `waitingText`; `waiting` → phase `waiting`, `waitingFor` from `e.waitingFor` (`permission prompt` → permission, `input needed`/`dialog open` → question, else other), `waitingText` from the tool call in flight (see Plain words), event `needs-you`; `idle` → see `turn.complete` |
-| `tool.call` | phase `working`; for the main agent, `nowText` (see Plain words) and the call is kept as "in flight" until `next(e)` settles; step from tool (`Read/Grep/Glob/LS/WebFetch/WebSearch` → read, `Edit/Write/MultiEdit/NotebookEdit` → edit and add `e.file_path` to the changed set, `Bash/PowerShell` → run, `TodoWrite` → update tasks from `e.todos`, `Task*`/`TaskCreate`/`TaskUpdate` → update tasks when the shape allows; a helper's own `TodoWrite` (`e.agentId` set) is ignored); `await next(e)` and if the result `isError` → errorText for 6 s (not a phase change unless the turn ends) |
-| `agent.spawn` | `r = await next(e)`; add a Helper (`id = r.agentId ?? e.tool_use_id`, model `r.model`, role from type/description); open the Helpers pane the first time in a turn; event `helper-start` |
-| `agent.report` | helper status (`completed` → done, `failed`, `stopped`); event `helper-done`. The main signal: it also settles a helper the mod closed for want of news |
-| `turn.complete` | main agent (no `e.agentId`): first close helpers that never report (below). `reason` `answer` → phase `done` + `lastTurnMs`, event `reply-done` (or `tasks-done` when all tasks are complete and there were ≥ 2), and one redraw 1.7 s later (the Done picture goes still). `aborted` (the person pressed Stop) → phase `idle`, `stopped: true`, no `lastTurnMs`, no changed files, no errorText and **no event** (no red wash, no status-bar cue); `stopped` clears on the next prompt or after 20 s. `refusal`/`error` → phase `error` + event `error`. With `e.agentId`: set the helper's model; add usage tokens only for a helper `$.agent.list()` never gave a `tokenCount` (one measure, not two) |
-| `session.measure` | `contextPct` from `e.context.percent` (or tokens/window × 100) |
-| every 2 s while any helper runs | refresh helpers from `$.agent.list()` (tokens, cost, activity, status); stop the timer when none run |
+| `session.attach` | a screen joined (say the VS Code panel): look for a screen again and post the current picture once; an idle crab wakes (`dozing` cleared) and may doze again 10 min later |
+| `prompt.submit` | `turnStartedAt = now`, phase `thinking`, `stepsSeen=['think']`, files changed = 0, clear a finished task list, clear `stopped`, `nowText`, `waitingText`, `waitingSince`, `dozing` and the receipt (`lastTurnMs`, changed files), mood from `e.text` (see Mood) only when the person typed it (not `isMeta`, not a notification/peer/plugin origin). A prompt typed while Claude works (`e.turnId` set, phase busy) joins that turn: only the mood moves |
+| `turn.start` | observe only (`next(e)` first, `.catch` passes on). Main loop (no `e.agentId`) and the phase is not thinking/working/waiting → start a new strip turn (as `prompt.submit` does, mood kept). This is how a prompt queued mid-turn gets its own timer, files and step trail when it runs. Repeating a start is safe |
+| `session.state` | `busy` → `thinking`/`working` (keep the finer one), clear `waitingText` and `waitingSince`; `waiting` → phase `waiting`, `waitingFor` from `e.waitingFor` (`permission prompt` → permission, `input needed`/`dialog open` → question, else other), `waitingText` from the tool call in flight (see Plain words), `waitingSince = now` (kept while the wait lasts), event `needs-you`, and **one** redraw 60 s into the wait (`$.ui.invalidate('ui.render')`, so the strip can say "waiting since 14:02"); `idle` → see `turn.complete` |
+| `tool.call` | phase `working`; for the main agent, `nowText` (see Plain words) and the call is kept as "in flight" until `next(e)` settles; step from tool (`Read/Grep/Glob/LS/WebFetch/WebSearch` → read, `Edit/Write/MultiEdit/NotebookEdit` → edit and add `e.file_path` to the changed set, `Bash/PowerShell` → run, `TodoWrite` → update tasks from `e.todos`, `Task*`/`TaskCreate`/`TaskUpdate` → update tasks when the shape allows; a helper's own `TodoWrite` (`e.agentId` set) is ignored); `await next(e)` and if the result `isError` → errorText in plain words (see "A step that failed") for 6 s (not a phase change unless the turn ends) |
+| `agent.spawn` | `r = await next(e)`; add a Helper (`id = r.agentId ?? e.tool_use_id`, model `r.model`, role from type/description); the first spawn of a turn marks the turn, and the Helpers pane opens by itself **only when `isFullscreen === true`** (docked beside the chat), so at most once a turn. In the narrow VS Code panel or the terminal's main screen (false or unknown) it stays shut: the band's Helpers button and `/helpers` open it; event `helper-start` |
+| `agent.report` | helper status (`completed` → done, `failed`, `stopped`); event `helper-done`. The main signal: it also settles a helper the mod closed for want of news. It also sets `Helper.found` (see "What a helper found"), even when `$.agent.list()` settled the status first |
+| `turn.complete` | main agent (no `e.agentId`): first close helpers that never report (below); drop a held-back phrase and the wait's redraw; `dozing` set 10 min later (below). `reason` `answer` → phase `done` + `lastTurnMs` (posted too, as `LivePayload.lastTurnMs`), event `reply-done` (or `tasks-done` when all tasks are complete and there were ≥ 2), and one redraw 1.7 s later (the Done picture goes still). `aborted` (the person pressed Stop) → phase `idle`, `stopped: true`, no `lastTurnMs`, no changed files, no errorText and **no event** (no red wash, no status-bar cue); `stopped` clears on the next prompt or after 20 s. `refusal`/`error` → phase `error` + event `error`. With `e.agentId`: set the helper's model; add usage tokens only for a helper `$.agent.list()` never gave a `tokenCount` (one measure, not two) |
+| `session.measure` | `contextPct` from `e.context.percent` (or tokens/window × 100); at ≥ 85 % ask `$.command.list()` once per session whether `compact` is there (for "Make room") |
+| every 2 s while any helper runs | refresh helpers from `$.agent.list()` (tokens, cost, activity, status); post **only** when what is posted moved (a helper's status or tokens, or one ended); stop the timer when none run |
+| 10 min after a turn ends | `dozing: true` (one redraw, like the Done fade), when the phase is idle and no new turn began. A new prompt, `turn.start` or `session.attach` clears it |
 
 Task item completion → event `task-done`. Done fades to idle after 20 s
 (strip shows "Done · took 2:14 · 3 files changed" until then; after that a
-quiet idle strip, one line, crab asleep). Never invent a percentage: with
-no task list the bar shows the step trail Think → Read → Edit → Run → Reply.
+quiet idle strip, one line, crab awake; it dozes off 10 min after the turn).
+Never invent a percentage: with no task list the bar shows the step trail
+Think → Read → Edit → Run → Reply. The crab and the bright tip sit at the
+**furthest** step reached (`stepsSeen` plus `step`), so a Read after a Run
+does not send it back; on Done (no task list) the bar is one solid gradient
+bar with the crab resting at its right end, with no empty, unlabelled piece.
 
 **A helper with no report is closed, not "running" forever.** A running
 helper that `$.agent.list()` stops naming is marked `stopped` after 5
@@ -131,6 +142,16 @@ run, the SDK or a workflow has no screen, so it posts nothing, not even the
 `session.end` post. `session.attach` looks again and posts once. If
 `surfaces()` is missing or throws, the mod posts as before (fail open).
 
+**A missed post is sent again.** When a post fails (no answer, or a 5xx), or
+is held back because the companion is in its 10 s back-off, the mod owes the
+companion one catch-up: `RETRY_MS + 250` ms later (10.25 s) it posts again,
+and a post always carries the full latest state (an event that was lost is
+not replayed). So a companion that was reloading, or a window that took over
+port 48777, gets the current picture without waiting for the next change.
+At most 6 catch-ups in a row with no answer (about a minute), then the old
+rule alone (one try per change, at most every 10 s), so a machine with no
+companion is not asked forever; an answered post resets the count.
+
 ### Plain words (StripModel `nowText`, `waitingText`)
 
 `nowText` (thinking/working, at most 60 characters) says what Claude is
@@ -142,18 +163,43 @@ Bash/PowerShell → the call's own `description` (first line), else
 "Reading a web page"; Agent/Task → "Sending out a helper";
 `mcp__<server>__…` → "Using <server>"; to-do tools keep the last phrase.
 A new phrase replaces one only when that one is at least 1.5 s old, so the
-words do not flicker. Cleared on a new prompt and when the turn ends.
+words do not flicker. A newer phrase that comes sooner is **held back, not
+dropped**: one timer shows it when the current one turns 1.5 s old, if the
+turn is still thinking/working and nothing newer replaced it (a later held
+phrase takes its place; a phrase shown directly drops it). The hold is
+dropped on a new turn, when the turn ends and on a reset. Cleared on a new
+prompt and when the turn ends.
 
 `waitingText` (waiting, at most 80 characters) says what a wait asks, from
 the tool call in flight when it began: "OK to edit extension.js?",
-"OK to write notes.md?", "OK to run: Run the tests?" (else "OK to run a
-command?"), "OK to open a web page?", `OK to look up "<q>" online?`,
-"OK to start on the plan?" (ExitPlanMode), "OK to use <name>?", and for
-AskUserQuestion "Claude asks: <header, or the question's first 50
-characters>". With no call in flight it is absent and the strip says
-"Needs you · approve a step" as before. It goes to the companion as
+"OK to write notes.md?", "OK to read extension.js?" (Read), "OK to search
+files?" (Grep/Glob/LS), "OK to send out a helper?" (Agent/Task), "OK to use
+the speak skill?" (Skill: `input.skill` or `input.command`, the part after
+the last `:`; else "OK to use a skill?"), "OK to run: Run the tests?" (else
+"OK to run a command?"), "OK to open a web page?", `OK to look up "<q>"
+online?`, "OK to start on the plan?" (ExitPlanMode), "OK to use <server>?"
+(an MCP tool), any other tool "OK to go ahead?" (**never the raw tool
+name**), and for AskUserQuestion "Claude asks: <header, or the question's
+first 50 characters>". With no call in flight it is absent and the strip
+says "Needs you · approve a step" as before. It goes to the companion as
 `LivePayload.waitingText` (the status-bar tooltip). Cleared when the wait
 ends.
+
+**A step that failed** while Claude works on (`errorText`, 6 s, never the
+tool's name): Bash/PowerShell "That command didn't work";
+Edit/MultiEdit/Write/NotebookEdit "Couldn't change <file>" (else "a
+file"); Read "Couldn't open <file>"; Grep/Glob/LS "Search found nothing";
+WebFetch/WebSearch "A web page didn't open"; anything else "One step didn't
+work". It is a calm note on line 2 (not red: red is only for phase
+`error`); the terminal draws it dim.
+
+**What a helper found** (`Helper.found`, kept in the mod, never in
+`LivePayload`): from `agent.report`. `completed` → the first sentence of
+`e.text` (headings, rules and fenced code skipped; a list's first item;
+markdown out: `#`, `*`, backticks, links keep their words; URLs and paths
+cut to file names; whitespace squashed; a final "." dropped), cut at a whole
+word to 70 characters. `failed`/`stopped` → "Stopped early". Done cards
+read "Found: <found>"; the terminal pane adds it to the helper's row.
 
 ### Done and the receipt (StripModel `changedFiles`, `stopped`)
 
@@ -181,11 +227,22 @@ build/implement/fix/write/code → developer; else general.
 ### Drawing (ui.render)
 
 - `AbovePrompt` (the band): one `Svg` strip from `stripSvg(model, {width})`,
-  then on non-terminal surfaces a `Button key="helpers" label="Helpers"`
-  row when any helper exists this session. On the terminal draw a compact
+  then on non-terminal surfaces one row of buttons:
+  - `Button key="helpers"` when any helper exists this session, labelled
+    "Helpers", or "Helpers · 2 working" while some run;
+  - `Button key="room" label="Make room"` only when `contextPct >= 85`, the
+    phase is `idle` or `done` (never mid-turn), and `$.command.list()` has
+    `compact` (asked once per session, at the first measure ≥ 85 %, and
+    cached; a failed ask is asked again later). A press runs
+    `$.command.run({ command: 'compact' })` with a quiet `.catch`; a second
+    press while it runs does nothing.
+  On the terminal draw a compact
   `Text`/`Progress` version (no Svg there): line 1 adds `nowText`
   ("Working · 0:05 · Reading speak.py") or `waitingText` ("Needs you · OK to
-  edit extension.js?"); after a Stop it reads "‖ Stopped · as you asked". Hide entirely
+  edit extension.js?", plus "· since 14:02" a minute into the wait); after a
+  Stop it reads "‖ Stopped · as you asked"; idle reads like the drawn strip,
+  "› Ready · your turn · last: 0:12 · 1 file changed" (the receipt only after
+  a Done), with the mark `z` once dozing. Hide entirely
   (`return next(e)`) when idle and nothing happened yet this session.
 - `Pane` id `helpers`, title `Helpers`: `helpersHeaderSvg(list)` then one
   `helperCardSvg(helper)` per helper (newest first, at most 8), on the
@@ -198,7 +255,7 @@ build/implement/fix/write/code → developer; else general.
 
 ```ts
 export function stripSvg(m: StripModel, o: { width: number }): { svg: string; alt: string; height: number }
-export function helperCardSvg(x: Helper, o: { width: number; now: number }): { svg: string; alt: string; height: number }
+export function helperCardSvg(x: Helper, o: { width: number; now: number; moving?: boolean }): { svg: string; alt: string; height: number }
 export function helpersHeaderSvg(list: Helper[], o: { width: number }): { svg: string; alt: string; height: number }
 export function shortModel(model?: string): string           // "claude-opus-5-5" -> "Opus 5.5"
 export function fmtClock(ms: number): string                 // 134000 -> "2:14"
@@ -216,6 +273,13 @@ export const STATE_COLOURS: Record<Phase | 'bad', string>
   `animation-delay: -<elapsed>s` where `elapsed = (now - turnStartedAt)/1000`.
   Clip with a `clipPath`. Only in thinking/working/waiting; done shows the
   static `lastTurnMs`.
+  **Past one hour**: an hours column and its colon (class `tmt thr`, 10
+  steps / 36000 s) sit left of the minutes. The whole row (`tsh`) slides
+  left inside an outer clip, a `step-end` keyframe over a 36000 s cycle
+  (0% / 1.6667% / 10%), so the columns not needed yet are out of view and
+  "59:59" turns into "1:00:00" with no redraw. `timerWidth()` gives the real
+  width ("0:45", "12:34", "1:02:03") for the line layout. The reduced-motion
+  rule is unchanged: the hours column is a `.tmt`, so it is spared too.
 - Pixel crab: our own 12×8 design (not copied), drawn with `<rect>`s on a
   pixel grid, poses: asleep, listening, thinking, working (walk: 2-frame
   leg swap via `steps(2)`), waiting ("!" sign), done (hop + crown +
@@ -240,7 +304,45 @@ export const STATE_COLOURS: Record<Phase | 'bad', string>
   - waiting with `waitingText`: line 1 `Needs you · OK to edit
     extension.js?`; line 2 says where to answer, `Choose Yes or No in the
     chat` (permission) or `Pick an answer in the chat` (question), left of
-    the timer.
+    the timer. Under 440 px, or whenever line 1 would cut the question:
+    line 1 `Needs you · Yes or No?` / `Needs you · pick an answer` / plain
+    `Needs you` (crab with its "!" sign), and line 2 the question itself,
+    bold, in INK, the whole width (no "Claude asks: "). When the question
+    will not fit beside the clock on a narrow strip, the clock gives way
+    (the alt keeps it).
+  - waiting with `waitingSince`: the line-2 clock counts the **wait**, not
+    the turn: `waiting 0:45`, ticking in the SVG, with the breathing glow.
+    From 60 s it is a still picture (no animation CSS at all): `waiting
+    since <waitingSinceText>`, or `still waiting` with no text. The mod
+    redraws once at 60 s. With no `waitingSince`: the turn's clock as before.
+  - a step that failed while Claude works on (thinking/working with
+    `errorText`): grey INK2 words and a small amber pixel bent arrow (class
+    `snag`, `#E8A945`), never the red X badge or pink text. The red look is
+    for phase `error` only.
+  - `contextPct` (a number) with `chatChip: true` (off by default: the owner
+    decided on 11 Dec that the sky carries the fill, no words on the strip;
+    the gallery shows the chip as an option): a glass chip `Chat 46% full` with a 12×12
+    pixel weather icon in the crab's style: sun under 50, sun and cloud
+    50–74, cloud 75–89, rain 90 and up. It sits at the far right (it stays
+    put), the helpers chip beside it, from 440 px when both fit (always from
+    480 px). Narrower: one chip, helpers while any run, else the chat chip
+    from 70 %, else today's helpers chip, dropped when the words need the
+    room. Without `chatChip`, nothing is drawn for the fill below 85 %.
+    At 85 % and up, on Done and the idle receipt only, the receipt
+    ends with ` · chat nearly full` (a file name gives way to "+1" before
+    it does). Still (no animation). The alt adds "Chat 46% full."
+  - helper cards with `found`: a done card's line 2 reads `Found: <found>`
+    (escaped, cut at a word, inside the card); a failed or stopped card's
+    line 2 is the found text ("Stopped early") in its status colour. Line 3
+    then holds the model badge (when it fits), the status and time, then
+    tokens and cost as room allows. The alt carries the full found text.
+    Running cards ignore `found`.
+  - running helper cards are **still pictures**: the crab stands, the bar
+    is a short solid pill plus a dotted rest in the role colour ("not
+    finished", no made-up amount), and the clock is plain `fmtClock` text.
+    The pane reads the one-second tick while a helper runs, so that clock
+    moves. `moving: true` draws the older moving card (bobbing crab,
+    gliding pill, in-SVG timer), kept as a gallery alternative.
   - done with no task list and a `changedFiles` list: line 2
     `Changed extension.js, speak.py +3` (as many names as fit), or
     `No files changed`.
@@ -252,7 +354,8 @@ export const STATE_COLOURS: Record<Phase | 'bad', string>
   The alt always carries the full words (all changed file names too).
 - Glass card: rounded rect, dark translucent fill
   (`rgba(20,22,30,.72)`), 1 px border in the state colour at 60%, an outer
-  glow (`filter: drop-shadow`) that breathes only while thinking/waiting.
+  glow (`filter: drop-shadow`) that breathes only while thinking/waiting
+  (with `waitingSince`, only through the first minute of a wait).
 - Heights: strip ≈ 82 px (idle 50 px; more air between line 1, the bar and line 2 for reading); helper card ≈ 88 px; header ≈ 30 px.
 - Every loop (crab legs, sway, shimmer, thought dots, breathing glow) takes
   `animation-delay: -(elapsed % period)s`, so a redraw continues the cycle.
@@ -262,12 +365,32 @@ export const STATE_COLOURS: Record<Phase | 'bad', string>
 - **Still pictures cost nothing.** The panel repaints any SVG whose text
   contains `animation:` at 30 frames a second, even when nothing moves. So
   art emits only the animation rules a picture uses: a still picture
-  (idle, done after the hop, error, stopped) has no `animation:` at all.
+  (idle, done after the hop, error, stopped, a wait past one minute, every
+  helper card) has no `animation:` at all.
   Text that reads like a CSS declaration ("animation: x" in an error
   message) gets an invisible word joiner (U+2060), so words alone never
   make a still picture count as moving. The panel's test, for reference:
   `/<animate|<set[\s/>]|animation(?:-[a-z-]{1,24})?\s*:(?!\s*none\b)/i`.
 - Escape every text you place (`& < > " '`).
+
+### Shared contract, round 2 (model.ts)
+
+All fields are optional: with none, the old look stays.
+
+| Field | Set by | Meaning | Read by |
+|---|---|---|---|
+| `StripModel.session` | register.tsx: the `$.session` id, the same as `LivePayload.session` | the strip's glass glow group carries `id="cra-s-<sid>"` (no style, no animation; the SVG stays byte-identical between renders) | sky.js (which session this panel shows) |
+| `StripModel.contextPct` | `LiveState.contextPct` | 0–100 chat fill, or null | art.ts: "chat nearly full" at ≥ 85 % on Done/idle; the "chat % full" chip only with `chatChip: true` (off by default) |
+| `StripModel.waitingSince` | `LiveState.waitingSince`, set when the phase becomes `waiting`, cleared when it leaves | ms since epoch when this wait began | art.ts: "waiting 0:42", then still "waiting since 14:02" after a minute |
+| `StripModel.waitingSinceText` | `Intl.DateTimeFormat(undefined, {hour: 'numeric', minute: '2-digit'})` of `waitingSince` | the person's own clock format ("14:02", "2:02 PM") | art.ts, the terminal line |
+| `StripModel.dozing` | `LiveState.dozing`, idle only | true 10 min after a turn ends | art.ts: the idle crab sleeps; awake ("listening") at "your turn" before that |
+| `Helper.found` | `agent.report` (see "What a helper found") | ≤ 70 characters, or "Stopped early" | art.ts helper card ("Found: …"), the terminal pane. **Never posted** |
+| `LivePayload.lastTurnMs` | buildPayload, phase `done` only | the same ms the strip draws as "took 2:14" | extension.js status bar "`$(check) Done · 2:14`" |
+
+The **sid** rule, the same in art.ts, live-server.js and sky.js: the
+session id with everything but letters, digits and dashes taken out, at
+most 40 characters. `stripModel(s, counts, now, session?)` takes the
+session id as its fourth argument.
 
 ## Part 2: the companion server (`vscode-extension/extension.js`)
 
@@ -289,6 +412,14 @@ GET /live?since=N
   → 200 { state: LivePayload|null, events: [{id,kind,at,session}] with id > N,
           lastId, config: { enabled, animations, dim, flash }, now }
   `state` is null when no post came in the last 30 min.
+
+GET /live?since=N&session=S
+  → the same reply for one session: S is a sid (the rule above); `state` is
+  S's own last post (null when S never posted or went quiet for 30 min) and
+  `events` are S's own. The server keeps each session's last post (at most
+  64 sessions). Each panel asks for the session its strip names, so each
+  sky follows its own chat. With no `session`, today's reply (last writer
+  wins, every session's events).
 ```
 
 **Every route refuses web pages** (403), OPTIONS too: an `Origin` of
@@ -316,6 +447,23 @@ writes there.
 **Several windows, one port.** The first window holds `127.0.0.1:48777`. A
 window that lost the port (or never got it) tries again every 10 s, so
 when the holder closes another window takes over.
+- A second window's right-click **Read aloud**: its panel posted the
+  selection to the window that holds the port, so when this window has
+  nothing cached and does not hold the port, it asks the holder with
+  `GET /speak-selection` (no Origin, 3 s timeout). 204: the holder reads
+  it. 410 or no answer: today's "Nothing to read" message.
+- **After an update**: on `EADDRINUSE`, one `GET /live` to the holder (no
+  Origin, once per activation). A 404 means an older build without `/live`
+  holds the port: a quiet status-bar message for 30 s, "Read aloud: reload
+  your other windows to finish the update" (no popup), and a line in the
+  "Claude Read Aloud" output channel. A holder that answers `/live`: no hint.
+
+**No Python.** Every Python run (`run`, `runCapture`, the patcher) listens
+for `stdin` errors before writing, so a missing program cannot crash the
+extension. Spawn `ENOENT`, or Windows' Microsoft Store stand-in that exits
+9009, shows once per session: "Python was not found. Install Python 3.9 or
+newer, or set 'Claude Read Aloud: Python' to its path." Callers stay quiet
+about it after that.
 
 Settings (package.json `contributes.configuration`, all with plain
 descriptions): `claudeReadAloud.sky.enabled` (bool, default true),
@@ -329,7 +477,8 @@ Extras driven by `/live` posts:
 - Status bar item: `$(bell) Needs you` with the warning background while
   any fresh session's phase is `waiting` (its tooltip shows the post's
   `waitingText`, "OK to edit extension.js?", when there is one);
-  `$(check) Done · 2:14` for 10 s after `done`; hidden otherwise (a Stop
+  `$(check) Done · 2:14` for 10 s after `done` (the time is the post's
+  `lastTurnMs`, so it matches the strip); hidden otherwise (a Stop
   posts `idle` with no event, so it hides). Click focuses the Claude Code panel (find the right
   command id in Claude Code's own `package.json`).
 - Taskbar flash (Windows only): when phase becomes `waiting` and
@@ -363,6 +512,37 @@ Extras driven by `/live` posts:
 - Everything else stays: `.cra-orig` backups, `--revert`, `--status`,
   the CSP widening for `connect-src http://127.0.0.1:48777`, the
   FOREIGN-patch refusal.
+- **Bytes only.** Both files are read and written as bytes: the webview is
+  the original bytes, exactly, then `\n` only if it did not end in one,
+  then `;` and the injection; `extension.js` gets exactly the one CSP
+  insertion. Both are checked before anything is written. Line endings and
+  bytes that are not UTF-8 are never touched; `--revert` writes the backups
+  back byte for byte. A file an older (text-mode) patcher rewrote with
+  CRLF is put back to the original plus our additions on the next apply
+  (`extension.js` only when line endings are the one difference from its
+  backup; otherwise it is left as it is).
+- `--status` lists every copy found (editor, version, patched / older patch
+  / not patched) and marks the one it changes with `*`. `--all` applies,
+  reverts or reports on every copy; one copy failing does not stop the rest.
+- **The find rule** (`vscode-extension/find-claude-code.js`, no `vscode`
+  import), used by extension.js when the editor cannot say where Claude Code
+  is, and by the uninstall clean-up: look under the home folder in
+  `~/.cursor`, `~/.vscode`, `~/.vscode-insiders`, then the servers
+  `~/.cursor-server`, `~/.vscode-server`; a copy is a folder
+  `anthropic.claude-code-<version>[-<platform>]` holding `webview/index.js`,
+  and not named in that folder's `extensions/.obsolete` (the editor marks a
+  replaced copy there before it deletes it);
+  take the first folder with a copy and in it the highest version, compared
+  as numbers (2.1.345 beats 2.1.99); a server copy only when no editor has
+  one. `CLAUDE_CODE_EXT_DIR`, when set and holding `webview/index.js`, wins.
+  The patcher (`find_copies`, `choose`) keeps the same rule, so both always
+  pick the same copy.
+- **Uninstall cleans up** (`"vscode:uninstall": "node ./uninstall.js"`):
+  plain Node, run by the editor after the extension is removed. For every
+  copy of Claude Code that carries our marker, each patched file is copied
+  back from its `.cra-orig` backup byte for byte, and the backup is deleted.
+  Only a clean backup is used (no marker or CSP widening of ours), a copy
+  with the other tool's patch is left alone, and it never throws.
 - The panel's CSP already allows `style-src 'unsafe-inline'` and
   `img-src data:`. No new CSP change.
 
@@ -414,14 +594,34 @@ own Done hop plays alone first.
 | helper constellations | `state.helpers` | one small constellation per helper (4–6 stars seeded by helper id), placed only where none of its stars lands on text, the header or a control (`elementsFromPoint`; hidden while text scrolls under it); running → slow pulse; done → its lines draw in (stroke-dashoffset) and it stays bright for the turn; failed/stopped → fades out. At most 6. |
 
 Stop when touched: while the composer textbox has input events (or the
-dictation/mic is active — the buttons script already detects this; expose
-a tiny `window.__craListening` flag or a DOM event `cra:listening`), pause
+dictation/mic is active: `fieldset[data-recording="true"]` or the panel's
+"Stop recording" button is there), pause
 every running animation (`animation-play-state: paused`), drop pending
 moments, and show only the "his turn" floor light. Resume 1.5 s after the
 last keystroke.
 
 Meteors avoid text: a meteor is placed only where its path crosses no
-text (checked as the constellations are).
+text (checked as the constellations are). In a chat full of text the
+diagonal paths all cross words, so:
+1. first up to 6 seeded diagonal starts (the classic look);
+2. then a **gutter meteor**: a short falling star (140 px, 0.9 s, nearly
+   straight down, leaning in from its edge: 265° at x = 6 px, 275° at
+   w − 8 px) in the left or right side gutter, scanning down (from a seeded
+   row) for a clear run below the header. The `tasks-done` shower meteors
+   use this fallback too;
+3. with no clear path anywhere, for `reply-done` and `task-done` only, a
+   **star bloom**: a sky star whose 12×12 box is clear (else any clear
+   12×12 spot) swells once (0.6 → 1.4 → 1, 600 ms) and stays a little
+   brighter until the next turn. One bloom at a time.
+Reduced motion or animations off: no fallback either.
+
+Which session: the strip's picture carries `id="cra-s-<sid>"`; the sky
+reads it (decoding the picture only when its src changes) and polls
+`/live?since=N&session=<sid>`, so each panel's sky follows its own
+session. No strip on the page (a new chat whose strip is not up yet), or a
+strip with no id (an older mod): no `session`, every session as before;
+never an older sid. An older server that ignores `session` is checked in
+the sky too: another session's state and events never play.
 
 Reduced motion (`prefers-reduced-motion: reduce`) or `animations:false`:
 no meteors, no breathing, no streaks; state colours/tints and stars only.
@@ -450,9 +650,13 @@ listeners). Animate only `transform` and `opacity`.
 - jsdom tests: `node vscode-extension/test/buttons.test.js` (the 42
   read-aloud checks, must stay green) and
   `node vscode-extension/test/sky.test.js`.
-- `python vscode-extension/test/test_patcher.py`: builds INJECTION from
-  the inject files, checks marker v6, applies to a temp copy of a fake
-  extension, reverts.
+- `npm run test:patcher` (`tools/py.mjs` finds python3, python or
+  `py -3`, then runs `vscode-extension/test/test_patcher.py`): builds
+  INJECTION from the inject files, checks marker v6, applies to a temp copy
+  of a fake extension and reverts, byte for byte (LF, CRLF, no final
+  newline, a byte that is not UTF-8, a file an older text-mode patcher
+  rewrote); picks the right copy in a fake home (numbers, editors before
+  servers, `.obsolete`), `--status` and `--all`.
 - `node vscode-extension/test/server.test.js`: starts the server routes
   (without VS Code: factor the route handler so it can be required with a
   stubbed `vscode`), posts payloads, checks `/live` replies and events.

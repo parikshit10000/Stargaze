@@ -27,6 +27,18 @@ const REFRESH_MS = 2_000
 const IDLE_GRACE_MS = 1_500
 const MAX_HELPERS = 30
 const MAX_CARDS = 8
+// A post the companion missed is sent again RETRY_MS + this later.
+const OWED_EXTRA_MS = 250
+// At most this many catch-up posts in a row with no answer (about a minute),
+// so a machine with no companion is not asked forever.
+const OWED_MAX = 6
+// One redraw this long into a wait on the person ("since 14:02" may show).
+const WAIT_REDRAW_MS = 60_000
+// This long after a turn ends with no new one, the idle crab dozes off.
+const DOZE_MS = 10 * 60_000
+// The "Make room" button shows from this chat fill (percent) on.
+const ROOM_PCT = 85
+const FOUND_MAX = 70
 
 const INITIAL: LiveState = {
   phase: 'idle',
@@ -189,12 +201,115 @@ export function waitPhrase(tool: string, input: Record<string, unknown>, waiting
       text = d ? `OK to run: ${d.replace(/[.?!…]+$/, '')}?` : 'OK to run a command?'
     } else if (tool === 'Edit' || tool === 'MultiEdit' || tool === 'NotebookEdit') text = file ? `OK to edit ${file}?` : 'OK to edit a file?'
     else if (tool === 'Write') text = file ? `OK to write ${file}?` : 'OK to write a file?'
-    else if (tool === 'WebFetch') text = 'OK to open a web page?'
+    else if (tool === 'Read') text = file ? `OK to read ${file}?` : 'OK to read a file?'
+    else if (tool === 'Grep' || tool === 'Glob' || tool === 'LS') text = 'OK to search files?'
+    else if (tool === 'Agent' || tool === 'Task') text = 'OK to send out a helper?'
+    else if (tool === 'Skill') {
+      const skill = skillName(input)
+      text = skill ? `OK to use the ${skill} skill?` : 'OK to use a skill?'
+    } else if (tool === 'WebFetch') text = 'OK to open a web page?'
     else if (tool === 'WebSearch') text = str(input.query) ? `OK to look up "${cut(String(input.query), 30)}" online?` : 'OK to look something up online?'
     else if (tool.startsWith('mcp__')) text = `OK to use ${mcpServer(tool)}?`
-    else text = `OK to use ${tool}?`
+    else text = 'OK to go ahead?' // never the raw tool name
   }
   return text === undefined ? undefined : cut(text, WAIT_MAX)
+}
+
+/** A skill's short name ("read-aloud:speak" -> "speak"), or undefined. */
+function skillName(input: Record<string, unknown>): string | undefined {
+  const raw = str(input.skill) ?? str(input.command)
+  if (!raw) return undefined
+  const name = (raw.trim().replace(/^\//, '').split(/\s+/)[0] ?? '').split(':').pop() ?? ''
+  const plain = name.replace(/[^\w.-]/g, '')
+  return plain.length > 0 ? cut(plain, 30) : undefined
+}
+
+/**
+ * A step that failed while Claude works on, in plain words. Never the raw
+ * tool name: the person did not ask for "Bash".
+ */
+export function snagText(tool: string, input: Record<string, unknown>): string {
+  const path = pathOf(input)
+  const file = path ? baseName(path) : undefined
+  if (tool === 'Bash' || tool === 'PowerShell') return "That command didn't work"
+  if (EDIT_TOOLS.has(tool)) return file ? cut(`Couldn't change ${file}`, NOW_MAX) : "Couldn't change a file"
+  if (tool === 'Read') return file ? cut(`Couldn't open ${file}`, NOW_MAX) : "Couldn't open a file"
+  if (tool === 'Grep' || tool === 'Glob' || tool === 'LS') return 'Search found nothing'
+  if (tool === 'WebFetch' || tool === 'WebSearch') return "A web page didn't open"
+  return "One step didn't work"
+}
+
+/** A URL as a name: its last path part ("page.html"), else its host. */
+function urlName(url: string): string {
+  const rest = url.replace(/^[a-z]+:\/\//i, '').replace(/[?#].*$/, '')
+  const parts = rest.split('/').filter(x => x.length > 0)
+  return (parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? url
+}
+
+/** Markdown and long names out of one line of text: links keep their words, paths their file name. */
+function plainText(text: string): string {
+  return text
+    .replace(/<\/?[a-z][\w-]*[^>]*>/gi, ' ') // tags
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1') // images
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1') // links
+    .replace(/\[([^\]]+)\]\[[^\]]*\]/g, '$1') // reference links
+    .replace(/`+([^`]*)`+/g, '$1') // inline code
+    .replace(/\*\*|__|\*|~~/g, '') // emphasis
+    .replace(/\bhttps?:\/\/[^\s)<>\]]+?(?=[.,;:!?]*(?:\s|$))/gi, urlName)
+    .replace(/(?:[A-Za-z]:)?(?:[\w.~@-]*[\\/])+[\w@-]+(?:\.[\w@-]+)*/g, p =>
+      /\.\w{1,8}$/.test(p) || /^(?:[\\/]|\.{1,2}[\\/]|~[\\/]|[A-Za-z]:)/.test(p) ? baseName(p) : p,
+    )
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * What a helper found, from its final report, in plain words for its card:
+ * the first sentence, markdown out, URLs and paths cut to file names, at most
+ * 70 characters at a whole word. A helper that failed or was stopped:
+ * "Stopped early". Kept in the mod: never posted.
+ */
+export function foundFrom(status: 'completed' | 'failed' | 'stopped', text: string | undefined): string | undefined {
+  if (status !== 'completed') return 'Stopped early'
+  if (!text) return undefined
+  const block: string[] = []
+  let heading: string | undefined
+  let inFence = false
+  for (const raw of text.replace(/\r\n?/g, '\n').split('\n')) {
+    const line = raw.trim()
+    if (/^(```|~~~)/.test(line)) {
+      if (block.length > 0) break
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    const isHeading = /^#{1,6}(\s|$)/.test(line)
+    const isRule = /^([-*_]\s*){3,}$/.test(line) || /^\|?[\s:|-]+\|[\s:|-]*$/.test(line)
+    const isItem = /^(?:[-*+]|\d+[.)])\s+/.test(line)
+    if (line === '' || isHeading || isRule || (isItem && block.length > 0)) {
+      if (block.length > 0) break
+      if (isHeading) heading ??= line.replace(/^#+\s*/, '')
+      continue
+    }
+    block.push(line.replace(/^(?:>\s*)+/, '').replace(/^(?:[-*+]|\d+[.)])\s+/, '').replace(/^\|\s*|\s*\|$/g, ''))
+  }
+  const plain = plainText(block.length > 0 ? block.join(' ') : heading ?? '')
+  if (!plain) return undefined
+  const sentence = (/^.+?[.!?](?=\s|$)/.exec(plain)?.[0] ?? plain).replace(/\.$/, '')
+  return cut(sentence, FOUND_MAX) || undefined
+}
+
+/** A width in columns, or undefined while the surface has not measured it (0). */
+const cols = (n?: number): number | undefined => (typeof n === 'number' && n > 0 ? n : undefined)
+
+/** The clock time a wait began, as the person reads it ("14:02", "2:02 PM"). */
+function clockText(at: number): string {
+  try {
+    return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(new Date(at))
+  } catch {
+    const d = new Date(at)
+    return `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`
+  }
 }
 
 function stepOf(tool: string): Step | null {
@@ -218,17 +333,22 @@ function allDone(tasks: TaskItem[] | null): boolean {
 
 const isActive = (p: Phase): boolean => p === 'thinking' || p === 'working' || p === 'waiting'
 
-/** The strip's data, as art.ts draws it. */
-export function stripModel(s: LiveState, c: { running: number; total: number }, now: number): StripModel {
+/** The strip's data, as art.ts draws it. `session` is the $.session id (the strip's id for the sky). */
+export function stripModel(s: LiveState, c: { running: number; total: number }, now: number, session?: string): StripModel {
   const stopped = s.phase === 'idle' && s.stopped === true
   // The receipt: Done, and the quiet idle after it (never after a Stop).
   const isReceipt = s.phase === 'done' || (s.phase === 'idle' && !stopped && typeof s.lastTurnMs === 'number')
   const changed = isReceipt ? [...new Set(s.files.map(baseName))].slice(0, 8) : []
+  const since = s.phase === 'waiting' && typeof s.waitingSince === 'number' ? s.waitingSince : undefined
   return {
     ...((s.phase === 'thinking' || s.phase === 'working') && s.nowText ? { nowText: s.nowText } : {}),
     ...(s.phase === 'waiting' && s.waitingText ? { waitingText: s.waitingText } : {}),
     ...(stopped ? { stopped: true } : {}),
     ...(changed.length > 0 ? { changedFiles: changed } : {}),
+    ...(session ? { session } : {}),
+    ...(since !== undefined ? { waitingSince: since, waitingSinceText: clockText(since) } : {}),
+    ...(s.phase === 'idle' && s.dozing === true ? { dozing: true } : {}),
+    contextPct: s.contextPct,
     phase: s.phase,
     waitingFor: s.waitingFor,
     mood: s.mood,
@@ -253,24 +373,31 @@ export function headline(m: StripModel): string {
       return `Thinking${since}${doing}`
     case 'working':
       return `Working${since}${doing}`
-    case 'waiting':
-      if (m.waitingText) return `Needs you · ${m.waitingText}`
+    case 'waiting': {
+      // A minute into a wait, say since when: someone back at the screen sees how long it waited.
+      const waited =
+        m.waitingSinceText && typeof m.waitingSince === 'number' && m.now - m.waitingSince >= WAIT_REDRAW_MS ? ` · since ${m.waitingSinceText}` : ''
+      if (m.waitingText) return `Needs you · ${m.waitingText}${waited}`
       return m.waitingFor === 'permission'
-        ? 'Needs you · approve a step'
+        ? `Needs you · approve a step${waited}`
         : m.waitingFor === 'question'
-          ? 'Needs you · answer a question'
-          : 'Needs you'
+          ? `Needs you · answer a question${waited}`
+          : `Needs you${waited}`
+    }
     case 'done': {
       const took = m.lastTurnMs === undefined ? '' : ` · took ${fmtClock(m.lastTurnMs)}`
-      const files = m.filesChanged > 0 ? ` · ${m.filesChanged} file${m.filesChanged === 1 ? '' : 's'} changed` : ''
-      return `Done${took}${files}`
+      return `Done${took}${filesWords(m.filesChanged)}`
     }
     case 'error':
       return `Something went wrong${m.errorText ? ` · ${m.errorText}` : ''}`
     default:
-      return m.stopped ? 'Stopped · as you asked' : 'Resting'
+      if (m.stopped) return 'Stopped · as you asked'
+      // The same words as the drawn strip: the person's turn, with the quiet receipt after a Done.
+      return `Ready · your turn${typeof m.lastTurnMs === 'number' ? ` · last: ${fmtClock(m.lastTurnMs)}${filesWords(m.filesChanged)}` : ''}`
   }
 }
+
+const filesWords = (n: number): string => (n > 0 ? ` · ${n} file${n === 1 ? '' : 's'} changed` : '')
 
 /** Line 2: "Task 4 of 7 · Writing tests", or the step trail. */
 export function subline(m: StripModel): string {
@@ -290,8 +417,10 @@ export function subline(m: StripModel): string {
 
 const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n))
 
-function artWidth(columns: number | undefined): number {
-  return clamp(Math.round((columns ?? 60) * 7.2), 280, 900)
+/** The drawing's width in px: `bodyColumns`, else the viewport's columns, else 60; a 0 is "not measured yet". */
+function artWidth(bodyColumns: number | undefined, viewportColumns: number | undefined): number {
+  const columns = cols(bodyColumns) ?? cols(viewportColumns) ?? 60
+  return clamp(Math.round(columns * 7.2), 280, 900)
 }
 
 function helperStatusOf(taskStatus: string, status: string): HelperStatus {
@@ -323,6 +452,21 @@ let tickTimer: Timer | undefined
 let refreshTimer: Timer | undefined
 let stillTimer: Timer | undefined
 let stopTimer: Timer | undefined
+// A step phrase that came while the last one was younger than 1.5 s: shown
+// when that one is old enough, if nothing newer replaced it by then.
+let heldTimer: Timer | undefined
+let heldNow: { phrase: string; turn: number } | undefined
+// A catch-up post after the companion missed one (it was away or reloading).
+let owedTimer: Timer | undefined
+let owedLeft = OWED_MAX
+let waitTimer: Timer | undefined
+let dozeTimer: Timer | undefined
+// Does this session have /compact? Asked once per session, when the chat is nearly full.
+let canCompact: boolean | undefined
+let compactAsk: Promise<boolean> | undefined
+let isMakingRoom = false
+// Whether the surface docks a pane beside the chat (from the last render's
+// viewport). Only then does the Helpers pane open by itself.
 let isFullscreen: boolean | undefined
 // The main agent's tool call in flight, for "OK to edit extension.js?" when a
 // permission wait comes up during it. Cleared when the call settles.
@@ -392,13 +536,32 @@ async function buildPayload($: E$, event?: LiveEvent): Promise<LivePayload> {
   }
   if (s.phase === 'waiting' && s.waitingFor) payload.waitingFor = s.waitingFor
   if (s.phase === 'waiting' && s.waitingText) payload.waitingText = s.waitingText
+  // The same value the strip draws as "took 2:14" (the status bar's "Done · 2:14").
+  if (s.phase === 'done' && typeof s.lastTurnMs === 'number') payload.lastTurnMs = s.lastTurnMs
   if (event) payload.event = event
   return payload
 }
 
+/**
+ * The companion did not get the latest picture (it was away, or a post was
+ * held back): send it once more after the back-off. post() always carries
+ * the full latest state. At most OWED_MAX in a row with no answer.
+ */
+function owe($: E$): void {
+  if (owedTimer || owedLeft <= 0) return
+  owedLeft -= 1
+  owedTimer = $.clock.after(RETRY_MS + OWED_EXTRA_MS, () => {
+    owedTimer = undefined
+    void post($)
+  })
+}
+
 async function sendNow($: E$, event?: LiveEvent): Promise<void> {
   const at = await now($)
-  if (at < downUntil) return // the companion is away: try again at most every 10 s
+  if (at < downUntil) {
+    owe($) // the companion is away: try again at most every 10 s, and once after
+    return
+  }
   if (!(await hasScreen($))) return // a run with no screen: nobody to show it to
   lastPostAt = at
   const body = JSON.stringify(await buildPayload($, event))
@@ -410,10 +573,18 @@ async function sendNow($: E$, event?: LiveEvent): Promise<void> {
       timeoutMs: 1500,
     })
     .then(r => {
-      downUntil = r.status >= 200 && r.status < 500 ? 0 : at + RETRY_MS
+      const isTaken = r.status >= 200 && r.status < 500
+      downUntil = isTaken ? 0 : at + RETRY_MS
+      if (isTaken) owedLeft = OWED_MAX
+      else owe($)
     })
     .catch(() => {
       downUntil = at + RETRY_MS
+      try {
+        owe($)
+      } catch {
+        // a timer is a nicety
+      }
     })
 }
 
@@ -481,9 +652,105 @@ async function sendEnded($: E$): Promise<void> {
 }
 
 function cancelTimers(): void {
-  for (const t of [postTimer, fadeTimer, errorTimer, idleTimer, refreshTimer, stillTimer, stopTimer]) t?.cancel()
-  postTimer = fadeTimer = errorTimer = idleTimer = refreshTimer = stillTimer = stopTimer = undefined
+  for (const t of [postTimer, fadeTimer, errorTimer, idleTimer, refreshTimer, stillTimer, stopTimer, owedTimer, waitTimer, dozeTimer]) t?.cancel()
+  postTimer = fadeTimer = errorTimer = idleTimer = refreshTimer = stillTimer = stopTimer = owedTimer = waitTimer = dozeTimer = undefined
+  dropHeld()
   stopTick()
+}
+
+/** Forget a held-back step phrase: a newer one was shown, or the turn moved on. */
+function dropHeld(): void {
+  heldTimer?.cancel()
+  heldTimer = undefined
+  heldNow = undefined
+}
+
+/**
+ * A phrase came while the current one is younger than 1.5 s: keep it, and
+ * show it once the current one is old enough, if the turn is still busy and
+ * nothing newer replaced it. One timer: a later held phrase replaces this one.
+ */
+function holdPhrase($: E$, phrase: string, waitMs: number, turn: number): void {
+  heldNow = { phrase, turn }
+  if (heldTimer) return // already due: it shows the newest held phrase
+  heldTimer = $.clock.after(Math.max(0, waitMs), () => {
+    heldTimer = undefined
+    const held = heldNow
+    heldNow = undefined
+    if (!held) return
+    void (async () => {
+      const at = await now($)
+      await update($, live, (s): LiveState =>
+        s.turn !== held.turn || (s.phase !== 'thinking' && s.phase !== 'working') || s.nowText === held.phrase
+          ? s
+          : { ...s, nowText: held.phrase, nowAt: at },
+      )
+    })().catch(() => {})
+  })
+}
+
+/** Redraw this plugin's drawings once (a fresh clock), with no state change. */
+function redraw($: E$): void {
+  try {
+    $.ui.invalidate('ui.render')
+  } catch {
+    // an older Claude Code: the next change redraws anyway
+  }
+}
+
+/** One redraw a minute into a wait on the person, so the strip can say since when. */
+function waitLater($: E$, since: number): void {
+  waitTimer?.cancel()
+  waitTimer = $.clock.after(WAIT_REDRAW_MS, () => {
+    waitTimer = undefined
+    void (async () => {
+      const s = await read($, live)
+      if (s.phase === 'waiting' && s.waitingSince === since) redraw($)
+    })().catch(() => {})
+  })
+}
+
+function stopWaitTimer(): void {
+  waitTimer?.cancel()
+  waitTimer = undefined
+}
+
+/** Ten quiet minutes after a turn ends, the idle crab dozes off (one redraw). */
+function dozeLater($: E$, turn: number): void {
+  dozeTimer?.cancel()
+  dozeTimer = $.clock.after(DOZE_MS, () => {
+    dozeTimer = undefined
+    void update($, live, (s): LiveState => (s.turn !== turn || s.phase !== 'idle' || s.dozing === true ? s : { ...s, dozing: true })).catch(
+      () => {},
+    )
+  })
+}
+
+/** Is /compact there to run? Asked once per session; a failed ask is asked again later. */
+async function checkCompact($: E$): Promise<void> {
+  if (canCompact !== undefined) return
+  compactAsk ??= $.command.list().then(list => list.some(c => c.name === 'compact'))
+  try {
+    canCompact = await compactAsk
+  } catch {
+    compactAsk = undefined
+  }
+}
+
+/** The "Make room" button: run /compact once; a second press while it runs does nothing. */
+function makeRoom($: E$): void {
+  if (isMakingRoom) return
+  isMakingRoom = true
+  try {
+    void $.command
+      .run({ command: 'compact' })
+      .catch(() => {})
+      .finally(() => {
+        isMakingRoom = false
+      })
+  } catch {
+    isMakingRoom = false
+  }
 }
 
 // ---- timers
@@ -567,6 +834,9 @@ async function refreshHelpers($: E$): Promise<void> {
   const byId = new Map(infos.map(a => [a.id, a]))
   const at = await now($)
   const ended = new Set<string>()
+  // What the companion is sent of each helper: post only when that moved.
+  const posted = (list: Helper[]): string => list.map(x => `${x.id}:${x.status}:${x.tokens}`).join('|')
+  const before = posted(await read($, helpers))
   await update($, helpers, (list): Helper[] => {
     let isChanged = false
     const next = list.map((x): Helper => {
@@ -619,8 +889,15 @@ async function refreshHelpers($: E$): Promise<void> {
   if (tracked.length === 0) {
     refreshTimer?.cancel()
     refreshTimer = undefined
+  } else if (!tickTimer) {
+    // Claude's own turn is over but a helper still runs: the one-second tick
+    // is off, so move it here, so the pane's plain-text clock keeps going.
+    // (The strip reads the tick only while Done, and a Done or idle strip
+    // draws the same bytes again: no repaint.)
+    await update($, tick, n => (n + 1) % 1_000_000)
   }
-  if (ended.size === 0) await post($)
+  // A helper that ended was posted above with its event; else post only a real change.
+  if (ended.size === 0 && posted(list) !== before) await post($)
 }
 
 /**
@@ -674,8 +951,9 @@ async function openPane($: E$): Promise<void> {
 /** A new turn of Claude's: the timer starts, the trail starts at Think. */
 async function startTurn($: E$, text: string | undefined): Promise<void> {
   const at = await now($)
-  for (const t of [fadeTimer, idleTimer, stillTimer, stopTimer]) t?.cancel()
-  fadeTimer = idleTimer = stillTimer = stopTimer = undefined
+  for (const t of [fadeTimer, idleTimer, stillTimer, stopTimer, waitTimer, dozeTimer]) t?.cancel()
+  fadeTimer = idleTimer = stillTimer = stopTimer = waitTimer = dozeTimer = undefined
+  dropHeld()
   await update($, live, (s): LiveState => {
     const mood = text === undefined ? { mood: s.mood, moodAge: s.moodAge } : moodFrom(text, s.mood, s.moodAge)
     return {
@@ -684,6 +962,8 @@ async function startTurn($: E$, text: string | undefined): Promise<void> {
       phase: 'thinking',
       waitingFor: undefined,
       waitingText: undefined,
+      waitingSince: undefined,
+      dozing: undefined,
       nowText: undefined,
       nowAt: undefined,
       stopped: undefined,
@@ -733,6 +1013,10 @@ export const register: Register = on => {
     pending = undefined
     screenSeen = false
     screenCache = undefined
+    owedLeft = OWED_MAX
+    canCompact = undefined
+    compactAsk = undefined
+    if (contextPct !== null && contextPct >= ROOM_PCT) await checkCompact($).catch(() => {})
     await update($, live, (): LiveState => ({ ...INITIAL, contextPct }))
     await update($, helpers, () => [])
     await update($, counts, () => ({ running: 0, total: 0 }))
@@ -749,6 +1033,9 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     try {
       cancelTimers()
+      // A post that fails from now on owes nothing: a catch-up must not bring
+      // back the picture of a session that ended (a new one sets this again).
+      owedLeft = 0
       await sendEnded($)
     } catch {
       // the companion is away, or the budget ran out: its 30-minute limit still applies
@@ -762,6 +1049,9 @@ export const register: Register = on => {
         named.clear()
         autoClosed.clear()
         pending = undefined
+        canCompact = undefined
+        compactAsk = undefined
+        owedLeft = OWED_MAX // the process goes on as a new session
         await update($, live, (s): LiveState => ({ ...INITIAL, contextPct: s.contextPct }))
         await update($, helpers, () => [])
         await update($, counts, () => ({ running: 0, total: 0 }))
@@ -778,6 +1068,14 @@ export const register: Register = on => {
   on('session.attach', async ($, e, next) => {
     try {
       screenCache = undefined
+      // Someone came back to look: the crab wakes, and may doze off again later.
+      let turn: number | undefined
+      await update($, live, (s): LiveState => {
+        if (s.phase !== 'idle' || !s.touched) return s
+        turn = s.turn
+        return s.dozing === true ? { ...s, dozing: undefined } : s
+      })
+      if (turn !== undefined) dozeLater($, turn)
       await post($)
     } catch {
       // observe only
@@ -810,10 +1108,29 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e)) // observe only: a failure here never blocks the event
 
+  // A turn starts. Usually prompt.submit already started the strip's turn; a
+  // prompt typed while Claude worked joins that turn and gets no
+  // prompt.submit turn of its own, so when it runs as the next turn, the
+  // strip starts over here (timer, files, step trail). The mood was set at
+  // prompt.submit. Observe only.
+  on('turn.start', async ($, e, next) => {
+    const r = await next(e)
+    try {
+      if (e.agentId === undefined) {
+        const s = await read($, live)
+        if (!isActive(s.phase)) await startTurn($, undefined)
+      }
+    } catch {
+      // the turn goes on whatever happens here
+    }
+    return r
+  }).catch(($, e, next) => next(e))
+
   on('session.state', async ($, e, next) => {
     try {
       if (e.status === 'waiting') {
         let isNew = false
+        const at = await now($)
         const waitingFor = waitingFrom(e.waitingFor)
         const asked = pending ? waitPhrase(pending.tool, pending.input, waitingFor) : undefined
         await update($, live, (s): LiveState => {
@@ -823,18 +1140,28 @@ export const register: Register = on => {
             phase: 'waiting',
             waitingFor,
             waitingText: asked,
+            waitingSince: s.phase === 'waiting' ? s.waitingSince ?? at : at,
             beforeWait: s.phase === 'waiting' ? s.beforeWait : s.phase,
             turnStartedAt: s.turnStartedAt ?? null,
             touched: true,
           }
         })
         syncTick($, 'waiting')
+        if (isNew) waitLater($, at)
         await post($, isNew ? 'needs-you' : undefined)
       } else if (e.status === 'busy') {
         const s = await read($, live)
         if (s.phase === 'waiting') {
           const back: Phase = s.beforeWait === 'working' ? 'working' : s.stepsSeen.length > 1 ? 'working' : 'thinking'
-          await update($, live, (x): LiveState => ({ ...x, phase: back, waitingFor: undefined, waitingText: undefined, beforeWait: undefined }))
+          await update($, live, (x): LiveState => ({
+            ...x,
+            phase: back,
+            waitingFor: undefined,
+            waitingText: undefined,
+            waitingSince: undefined,
+            beforeWait: undefined,
+          }))
+          stopWaitTimer()
           syncTick($, back)
           await post($)
         } else if (!isActive(s.phase)) {
@@ -854,10 +1181,21 @@ export const register: Register = on => {
               await update($, live, (x): LiveState => {
                 if (!isActive(x.phase) || x.turn !== turn) return x
                 isChanged = true
-                return { ...x, phase: 'idle', waitingFor: undefined, waitingText: undefined, nowText: undefined, beforeWait: undefined }
+                return {
+                  ...x,
+                  phase: 'idle',
+                  waitingFor: undefined,
+                  waitingText: undefined,
+                  waitingSince: undefined,
+                  nowText: undefined,
+                  beforeWait: undefined,
+                }
               })
               if (isChanged) {
+                dropHeld()
+                stopWaitTimer()
                 syncTick($, 'idle')
+                dozeLater($, turn)
                 await post($)
               }
             })().catch(() => {})
@@ -881,6 +1219,8 @@ export const register: Register = on => {
               ? Math.round((c.tokens / c.window) * 100)
               : null
         if (pct !== null) {
+          // Nearly full: learn (once a session) whether "Make room" can run /compact.
+          if (pct >= ROOM_PCT) await checkCompact($).catch(() => {})
           await update($, live, (s): LiveState => (s.contextPct === pct ? s : { ...s, contextPct: pct }))
           await post($)
         }
@@ -904,7 +1244,11 @@ export const register: Register = on => {
       const path =
         typeof input.file_path === 'string' ? input.file_path : typeof input.notebook_path === 'string' ? input.notebook_path : undefined
       const phrase = isMain ? nowPhrase(tool, input) : undefined
+      let hold: { phrase: string; waitMs: number; turn: number } | undefined
+      let isPhraseSettled = false
       await update($, live, (s): LiveState => {
+        hold = undefined
+        isPhraseSettled = false
         let out: LiveState = { ...s, touched: true }
         if (isMain && s.phase !== 'waiting') {
           out.phase = 'working'
@@ -914,10 +1258,15 @@ export const register: Register = on => {
             out.stepsSeen = addStep(s.stepsSeen, step)
           }
         }
-        // A new phrase replaces one at least 1.5 s old, so the words do not flicker.
-        if (phrase !== undefined && phrase !== s.nowText && (s.nowAt === undefined || s.nowText === undefined || at - s.nowAt >= NOW_HOLD_MS)) {
-          out.nowText = phrase
-          out.nowAt = at
+        // A new phrase replaces one at least 1.5 s old, so the words do not
+        // flicker; a newer one is held back and shown when that one is old enough.
+        if (phrase !== undefined) {
+          if (phrase === s.nowText) isPhraseSettled = true
+          else if (s.nowAt === undefined || s.nowText === undefined || at - s.nowAt >= NOW_HOLD_MS) {
+            out.nowText = phrase
+            out.nowAt = at
+            isPhraseSettled = true
+          } else hold = { phrase, waitMs: NOW_HOLD_MS - (at - s.nowAt), turn: s.turn }
         }
         if (EDIT_TOOLS.has(tool) && path && !s.files.includes(path)) out.files = [...s.files, path]
         // A helper's own to-do list is private to it: only Claude's list is drawn.
@@ -950,6 +1299,9 @@ export const register: Register = on => {
         }
         return out
       })
+      const held = hold as { phrase: string; waitMs: number; turn: number } | undefined
+      if (held) holdPhrase($, held.phrase, held.waitMs, held.turn)
+      else if (isPhraseSettled) dropHeld() // the newest phrase is on show: an older held one is stale
       syncTick($, (await read($, live)).phase)
       await post($, taskEvent)
     } catch {
@@ -965,7 +1317,7 @@ export const register: Register = on => {
 
     try {
       if (ran.deny === undefined && ran.isError === true) {
-        const text = `A step failed: ${tool}`
+        const text = snagText(tool, input) // plain words, never the tool's name
         await update($, live, (s): LiveState => ({ ...s, errorText: text }))
         showError($, text)
         await post($)
@@ -1022,7 +1374,10 @@ export const register: Register = on => {
           shouldOpen = s.paneTurn !== s.turn
           return shouldOpen ? { ...s, paneTurn: s.turn, touched: true } : { ...s, touched: true }
         })
-        if (shouldOpen) void openPane($)
+        // Unasked, the pane opens only where it docks beside the chat. In the
+        // narrow VS Code panel, or the terminal's main screen, it would push
+        // the chat away: there the band's "Helpers" button and /helpers open it.
+        if (shouldOpen && isFullscreen === true) void openPane($)
         await syncCounts($)
         startRefresh($)
         await post($, 'helper-start')
@@ -1037,17 +1392,28 @@ export const register: Register = on => {
     try {
       const at = await now($)
       const status: HelperStatus = e.status === 'completed' ? 'done' : e.status
+      // What it found, for its card only (never posted).
+      const found = foundFrom(e.status, e.text)
       let isChanged = false
-      await update($, helpers, (list): Helper[] =>
-        list.map(x => {
+      await update($, helpers, (list): Helper[] => {
+        let isListChanged = false
+        const settled = list.map(x => {
+          if ((x.agentId ?? x.id) !== e.agentId) return x
+          let out = x
           // A helper this mod closed for want of news may still report: the report wins.
-          if ((x.agentId ?? x.id) !== e.agentId || (x.status !== 'running' && !autoClosed.has(x.id))) return x
-          if (x.status === status) return x
-          isChanged = true
-          autoClosed.delete(x.id)
-          return { ...x, status, endedAt: x.status === 'running' ? at : x.endedAt ?? at }
-        }),
-      )
+          if ((x.status === 'running' || autoClosed.has(x.id)) && x.status !== status) {
+            isChanged = true
+            autoClosed.delete(x.id)
+            out = { ...out, status, endedAt: x.status === 'running' ? at : x.endedAt ?? at }
+          }
+          // The list may have settled it first: the report still says what it found.
+          const fits = e.status === 'completed' ? out.status === 'done' : out.status !== 'done'
+          if (found !== undefined && fits && out.found !== found) out = { ...out, found }
+          if (out !== x) isListChanged = true
+          return out
+        })
+        return isListChanged ? settled : list
+      })
       if (isChanged) {
         await syncCounts($)
         await post($, 'helper-done')
@@ -1080,8 +1446,11 @@ export const register: Register = on => {
         idleTimer?.cancel()
         idleTimer = undefined
         pending = undefined
+        dropHeld()
+        stopWaitTimer()
         await closeUnreported($).catch(() => {})
         const s = await read($, live)
+        dozeLater($, s.turn)
         if (e.reason === 'answer') {
           const lastTurnMs = s.turnStartedAt !== null ? Math.max(0, at - s.turnStartedAt) : e.durationMs
           const isAllDone = allDone(s.tasks) && (s.tasks?.length ?? 0) >= 2
@@ -1090,6 +1459,8 @@ export const register: Register = on => {
             phase: 'done',
             waitingFor: undefined,
             waitingText: undefined,
+            waitingSince: undefined,
+            dozing: undefined,
             nowText: undefined,
             nowAt: undefined,
             beforeWait: undefined,
@@ -1111,6 +1482,8 @@ export const register: Register = on => {
             stopped: true,
             waitingFor: undefined,
             waitingText: undefined,
+            waitingSince: undefined,
+            dozing: undefined,
             nowText: undefined,
             nowAt: undefined,
             beforeWait: undefined,
@@ -1131,6 +1504,8 @@ export const register: Register = on => {
             phase: 'error',
             waitingFor: undefined,
             waitingText: undefined,
+            waitingSince: undefined,
+            dozing: undefined,
             nowText: undefined,
             nowAt: undefined,
             beforeWait: undefined,
@@ -1152,19 +1527,20 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.surface) screenSeen = true // this session draws somewhere: posts are seen
+    // Read before any early return: a hidden band still says whether panes dock.
+    if (e.viewport?.isFullscreen !== undefined) isFullscreen = e.viewport.isFullscreen
     if (e.props.hasSurvey) return next(e)
     const s = await read($, live)
     if (s.phase === 'idle' && !s.touched) return next(e)
     const c = await read($, counts)
-    const columns = e.props.bodyColumns ?? e.viewport?.columns ?? 60
-    if (e.viewport?.isFullscreen !== undefined) isFullscreen = e.viewport.isFullscreen
 
     if (e.surface === 'terminal') {
       await read($, tick) // redraw the terminal's timer once a second while busy
-      const m = stripModel(s, c, await now($))
+      const m = stripModel(s, c, await now($), sessionId || undefined)
       const { Box, Text, Progress } = $.ui.resolve(e)
       const colour = s.mood === 'bad' && s.phase !== 'error' ? STATE_COLOURS.bad : STATE_COLOURS[s.phase]
-      const mark = m.stopped ? '‖' : { idle: 'z', thinking: '…', working: '»', waiting: '!', done: '✓', error: '×' }[s.phase]
+      // Idle: awake at "your turn" (›), asleep (z) only after ten quiet minutes.
+      const mark = m.stopped ? '‖' : { idle: m.dozing ? 'z' : '›', thinking: '…', working: '»', waiting: '!', done: '✓', error: '×' }[s.phase]
       const running = m.helpers.running
       const total = m.tasks?.length ?? 0
       return (
@@ -1183,7 +1559,8 @@ export const register: Register = on => {
             />
           )}
           {s.phase !== 'idle' && total === 0 && m.stepsSeen.length > 0 && !m.errorText && <Text dimColor>{subline(m)}</Text>}
-          {isActive(s.phase) && s.phase !== 'waiting' && m.errorText && <Text color={STATE_COLOURS.error}>× {m.errorText}</Text>}
+          {/* A step that failed while Claude works on is a calm note; red is for a turn that ended in error. */}
+          {isActive(s.phase) && s.phase !== 'waiting' && m.errorText && <Text dimColor>× {m.errorText}</Text>}
         </Box>
       )
     }
@@ -1191,15 +1568,20 @@ export const register: Register = on => {
     // While Done, the tick moves once, 1.7 s in (stillLater): this redraw,
     // with a fresh clock, draws the still crab. Busy phases never read it here.
     if (s.phase === 'done') await read($, tick)
-    const m = stripModel(s, c, await now($))
-    const art = stripSvg(m, { width: artWidth(columns) })
+    const m = stripModel(s, c, await now($), sessionId || undefined)
+    const art = stripSvg(m, { width: artWidth(e.props.bodyColumns, e.viewport?.columns) })
     const { Box, Svg, Button } = $.ui.resolve(e)
+    // "Make room": the chat is nearly full and Claude is not mid-turn.
+    const canMakeRoom = canCompact === true && (s.contextPct ?? 0) >= ROOM_PCT && (s.phase === 'idle' || s.phase === 'done')
     return (
       <Box flexDirection="column">
         <Svg source={art.svg} alt={art.alt} />
-        {c.total > 0 && (
-          <Box flexDirection="row">
-            <Button key="helpers" label="Helpers" onPress={() => openPane($)} />
+        {(c.total > 0 || canMakeRoom) && (
+          <Box flexDirection="row" gap={1}>
+            {c.total > 0 && (
+              <Button key="helpers" label={c.running > 0 ? `Helpers · ${c.running} working` : 'Helpers'} onPress={() => openPane($)} />
+            )}
+            {canMakeRoom && <Button key="room" label="Make room" onPress={() => makeRoom($)} />}
           </Box>
         )}
       </Box>
@@ -1210,6 +1592,10 @@ export const register: Register = on => {
     if (e.surface) screenSeen = true
     const list = await read($, helpers)
     if (e.viewport?.isFullscreen !== undefined) isFullscreen = e.viewport.isFullscreen
+    // A running card's clock is plain text (the card is a still picture): while
+    // one runs, the one-second tick redraws the pane so the clock moves even
+    // when its tokens do not. Finished cards come out byte for byte the same.
+    if (list.some(x => x.status === 'running')) await read($, tick)
     const at = await now($)
     const shown = [...list].reverse().slice(0, MAX_CARDS)
 
@@ -1229,6 +1615,7 @@ export const register: Register = on => {
             <Text color={x.status === 'running' ? STATE_COLOURS.working : x.status === 'done' ? STATE_COLOURS.done : STATE_COLOURS.error}>
               {x.title} · {shortModel(x.model)} · {fmtClock((x.endedAt ?? at) - x.startedAt)} · {fmtTokens(x.tokens)} tokens ·{' '}
               {word[x.status]}
+              {x.status !== 'running' && x.found ? ` · ${x.found}` : ''}
             </Text>
           ))}
         </Box>
@@ -1236,7 +1623,7 @@ export const register: Register = on => {
     }
 
     const { Box, Svg, Text } = $.ui.resolve(e)
-    const width = artWidth(e.props.bodyColumns ?? e.viewport?.columns ?? 60)
+    const width = artWidth(e.props.bodyColumns, e.viewport?.columns)
     if (list.length === 0) {
       return (
         <Box flexDirection="column">

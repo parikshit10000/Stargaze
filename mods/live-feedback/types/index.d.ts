@@ -32,6 +32,9 @@ export type LiveHelper = {
   cost?: number
   samples: number[]
   activity?: string
+  /** What the helper found, from its report: one plain sentence, cut to 70 characters.
+   *  Kept inside the mod; never posted to the companion. */
+  found?: string
 }
 
 /** Everything the strip and the companion post are built from. */
@@ -66,6 +69,10 @@ export type LiveState = {
   waitingText?: string
   /** The person pressed Stop: a calm, grey idle until the next prompt or 20 s. */
   stopped?: boolean
+  /** While waiting: when this wait began (ms, same clock as now). */
+  waitingSince?: number
+  /** Idle: 10 quiet minutes after a turn ended; the crab sleeps. */
+  dozing?: boolean
 }
 
 declare module 'claude-code' {
@@ -73,8 +80,9 @@ declare module 'claude-code' {
     'live-feedback': {
       live: Shaped<LiveState>
       helpers: Shaped<LiveHelper[]>
-      /** A one-second tick, read by the terminal band for its timer, and by the
-       *  drawn band while Done, for its one redraw after the hop. */
+      /** A one-second tick, read by the terminal band for its timer, by the
+       *  drawn band while Done, for its one redraw after the hop, and by the
+       *  Helpers pane while a helper runs (a running card's clock is plain text). */
       tick: number
       /** Helper counts for the band: written only when a count moves, so a
        *  helper's token refresh does not redraw the strip. */

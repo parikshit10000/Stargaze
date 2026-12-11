@@ -1,4 +1,5 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
 
 import { joinPath, speakCandidates, tidyPath } from '../hooks/paths'
 
@@ -107,4 +108,70 @@ test('Read reply runs speak.py from beside this mod with the session transcript'
   expect(String(argv[1]).replace(/\\/g, '/')).toMatch(/\/scripts\/speak\.py$/)
   expect(argv.slice(2)).toEqual(['--transcript', 'T.jsonl', '--detach'])
   await ui.unmount()
+})
+
+// The reader writes its state to Python's temp folder: TMPDIR, then TEMP,
+// then TMP, then /tmp off Windows. The band must look in the same place.
+function readerWorld(on: On, env: Record<string, string>, sysname: string) {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const looked: string[] = []
+  const raw: string[] = []
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.surfaces', () => ({ value: ['terminal'] }) as never)
+  on('session.machine', () => ({ value: { sysname } }) as never)
+  on('command.register', () => ({ value: { command: 'readaloud' } }) as never)
+  on('ui.status', () => ({ value: undefined }) as never)
+  on('env.get', (_, e) => ({ value: env[e.name] }))
+  on('fs.exists', (_, e) => {
+    // On Windows the kit hands a POSIX path over as C:\\tmp\\...: compare
+    // without the drive and with / only (raw keeps the path as given).
+    raw.push(e.path)
+    looked.push(e.path.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/'))
+    return { value: e.path.replace(/\\/g, '/').endsWith('/claude-read-aloud.state') }
+  })
+  on('fs.read', (_, e) => ({
+    value: e.path.endsWith('claude-read-aloud.state') ? JSON.stringify({ state: 'playing', chunk: 1, chunks: 3 }) : '',
+  }))
+  return { clock, looked, raw }
+}
+
+// A loose `$` type keeps the helper short; the kit still checks each call.
+type Engine = any // eslint-disable-line @typescript-eslint/no-explicit-any
+
+async function startAndPoll($: Engine, clock: { advance: (ms: number) => Promise<void> }) {
+  await $.session.start({ cwd: '/home/a', surface: 'terminal', isInteractive: true })
+  await clock.advance(600)
+}
+
+test('macOS: with only TMPDIR set, the playing row shows', async ($, on) => {
+  // macOS gives TMPDIR with a trailing slash.
+  const w = readerWorld(on, { TMPDIR: '/var/folders/xy/abc/T/' }, 'Darwin')
+  await startAndPoll($, w.clock)
+  expect(w.looked).toContain('/var/folders/xy/abc/T/claude-read-aloud.state')
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal', props: PROPS })
+  for (const key of ['toggle', 'back', 'fwd', 'stop']) expect(await ui.find({ key })).toBeDefined()
+  expect(await ui.find({ key: 'reply' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('TMPDIR comes before TEMP, as in Python', async ($, on) => {
+  const w = readerWorld(on, { TMPDIR: '/a/tmpdir', TEMP: '/b/temp', TMP: '/c/tmp' }, 'Linux')
+  await startAndPoll($, w.clock)
+  expect(w.looked).toContain('/a/tmpdir/claude-read-aloud.state')
+  expect(w.looked.some(p => p.startsWith('/b/') || p.startsWith('/c/'))).toBe(false)
+})
+
+test('Linux with no temp variables: /tmp', async ($, on) => {
+  const w = readerWorld(on, {}, 'Linux')
+  await startAndPoll($, w.clock)
+  expect(w.looked).toContain('/tmp/claude-read-aloud.state')
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal', props: PROPS })
+  expect(await ui.find({ key: 'toggle' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('Windows: TEMP, as before', async ($, on) => {
+  const w = readerWorld(on, { TEMP: 'C:\\Users\\a\\AppData\\Local\\Temp\\' }, 'Windows_NT')
+  await startAndPoll($, w.clock)
+  expect(w.raw).toContain('C:\\Users\\a\\AppData\\Local\\Temp\\claude-read-aloud.state')
 })

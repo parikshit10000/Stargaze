@@ -7,6 +7,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { createLive, createHandler, STALE_MS } = require('./live-server');
 const { findReader, NOT_FOUND } = require('./find-plugin');
+const { pickOne } = require('./find-claude-code');
 
 // The composer button injected into Claude Code's webview (an opt-in patch —
 // see patch-composer-button.py) can only reach us over HTTP: a webview cannot
@@ -87,13 +88,49 @@ function paintStatus(state) {
   if (state === 'idle') stopItem.hide(); else stopItem.show();
 }
 
+// No Python on this machine (or the setting names one that is not there):
+// say so once, in plain words, and stay quiet after that. Every later click
+// would only repeat it.
+const PY_MISSING = "Python was not found. Install Python 3.9 or newer, or set 'Claude Read Aloud: Python' to its path.";
+let pyMissingShown = false;
+
+function pythonMissing(e) {
+  return !!e && e.code === 'ENOENT';
+}
+
+// Windows ships a "python" that only points at the Microsoft Store: it
+// starts, prints a hint and exits 9009. That is no Python too.
+function storeStub(code) {
+  return process.platform === 'win32' && code === 9009;
+}
+
+function notePythonMissing() {
+  if (pyMissingShown) return;
+  pyMissingShown = true;
+  vscode.window.showErrorMessage(PY_MISSING);
+}
+
+// spawn() itself can throw (a setting with a NUL in it); then it is a child
+// that failed at once. A missing program comes back as an 'error' event.
+function spawnPython(args, opts) {
+  try { return spawn(pythonBin(), args, opts); } catch (e) { return { failed: e }; }
+}
+
 function run(args, { stdinText, onExit } = {}) {
   const script = findScript();
   if (!script) {
     vscode.window.showErrorMessage(NOT_FOUND);
     return;
   }
-  const p = spawn(pythonBin(), [script, ...args]);
+  const p = spawnPython([script, ...args]);
+  if (p.failed) {
+    vscode.window.showErrorMessage(`Read aloud failed to start: ${p.failed.message}`);
+    if (onExit) onExit(1);
+    return;
+  }
+  // With no Python the pipe has no reader: the write fails a moment later,
+  // and an 'error' with no listener would bring the whole extension down.
+  p.stdin.on('error', () => {});
   if (stdinText !== undefined) {
     p.stdin.write(stdinText);
     p.stdin.end();
@@ -101,10 +138,12 @@ function run(args, { stdinText, onExit } = {}) {
   let stderr = '';
   p.stderr.on('data', d => { stderr += d.toString(); });
   p.on('error', e => {
-    vscode.window.showErrorMessage(`Read aloud failed to start: ${e.message}`);
+    if (pythonMissing(e)) notePythonMissing();
+    else vscode.window.showErrorMessage(`Read aloud failed to start: ${e.message}`);
   });
   p.on('exit', code => {
-    if (code !== 0 && stderr.trim()) {
+    if (storeStub(code)) notePythonMissing();
+    else if (code !== 0 && stderr.trim()) {
       vscode.window.showWarningMessage(`Read aloud: ${stderr.trim().split('\n')[0]}`);
     }
     if (onExit) onExit(code);
@@ -226,14 +265,30 @@ function runCapture(args) {
   return new Promise((resolve, reject) => {
     const script = findScript();
     if (!script) return reject(new Error(NOT_FOUND));
-    const p = spawn(pythonBin(), [script, ...args]);
+    const p = spawnPython([script, ...args]);
+    if (p.failed) return reject(p.failed);
+    p.stdin.on('error', () => {});
     let out = '', err = '';
     p.stdout.on('data', d => { out += d.toString(); });
     p.stderr.on('data', d => { err += d.toString(); });
-    p.on('error', reject);
+    const missing = () => {
+      notePythonMissing();
+      // Already said once, in plain words: callers stay quiet about this one.
+      const m = new Error(PY_MISSING);
+      m.quiet = true;
+      reject(m);
+    };
+    p.on('error', e => { if (pythonMissing(e)) missing(); else reject(e); });
     p.on('exit', code => code === 0 ? resolve(out)
+      : storeStub(code) ? missing()
       : reject(new Error(err.trim().split('\n')[0] || `exit ${code}`)));
   });
+}
+
+// An error message, unless it is one already said (no Python).
+function complain(prefix, e) {
+  if (e && e.quiet) return;
+  vscode.window.showErrorMessage(`${prefix}${e && e.message}`);
 }
 
 async function pickVoice() {
@@ -241,7 +296,7 @@ async function pickVoice() {
   try {
     data = JSON.parse(await runCapture(['--list-voices']));
   } catch (e) {
-    vscode.window.showErrorMessage(`Couldn't list voices: ${e.message}`);
+    complain("Couldn't list voices: ", e);
     return;
   }
   const items = data.voices.map(v => ({
@@ -259,8 +314,15 @@ async function pickVoice() {
     speakText(`This is ${pick.label.split('(')[0].trim()}. ` +
               "I'll be reading Claude's replies from now on.");
   } catch (e) {
-    vscode.window.showErrorMessage(`Couldn't set voice: ${e.message}`);
+    complain("Couldn't set voice: ", e);
   }
+}
+
+function nothingSelected() {
+  vscode.window.showInformationMessage(
+    'Nothing to read — highlight some text in Claude Code first. ' +
+    '(This needs the composer-button patch: run "Claude Read Aloud: ' +
+    'Install in-chat button".)');
 }
 
 function speakSelection() {
@@ -269,12 +331,29 @@ function speakSelection() {
   // right-click; this command just speaks what was cached.
   if (selection.text && Date.now() - selection.at < 60_000) {
     speakText(selection.text);
-  } else {
-    vscode.window.showInformationMessage(
-      'Nothing to read — highlight some text in Claude Code first. ' +
-      '(This needs the composer-button patch: run "Claude Read Aloud: ' +
-      'Install in-chat button".)');
+    return;
   }
+  if (server) { nothingSelected(); return; }
+  // A second window: its panel posted the selection to the window that holds
+  // the port, so ask that one to read it. 204: it is reading. 410 (nothing
+  // there) or no answer: today's message.
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = spoken => {
+      if (settled) return;
+      settled = true;
+      if (!spoken) nothingSelected();
+      resolve(spoken);
+    };
+    try {
+      const req = http.get(`http://127.0.0.1:${PORT}/speak-selection`, { agent: false }, res => {
+        res.resume();
+        finish(res.statusCode === 204);
+      });
+      req.setTimeout(3000, () => req.destroy(new Error('timeout')));
+      req.on('error', () => finish(false));
+    } catch { finish(false); }
+  });
 }
 
 // ------------------------------------------------------- localhost server :48777
@@ -319,12 +398,50 @@ function ensureServer() {
     // When the first window closes, the port comes free: try again now and
     // then, quietly, so another window takes over the buttons and cues.
     if (e.code === 'EADDRINUSE') {
+      checkHolder();
       if (wantsServer()) retryServerLater();
       return;
     }
     vscode.window.showWarningMessage(`Read aloud server: ${e.message}`);
   });
   s.listen(PORT, '127.0.0.1');
+}
+
+// After an update, a window still running the old build may hold the port,
+// and an old build has no /live: the sky stays dark until that window reloads.
+// Ask once; if it answers 404, say so quietly in the status bar (no popup).
+let holderChecked = false;
+const OLD_HOLDER_HINT = 'Read aloud: reload your other windows to finish the update';
+let output = null;
+
+function log(line) {
+  try {
+    if (!output && vscode.window.createOutputChannel) output = vscode.window.createOutputChannel('Claude Read Aloud');
+    if (output) output.appendLine(`[${new Date().toISOString()}] ${line}`);
+  } catch { /* a log line is an extra */ }
+}
+
+function checkHolder(done) {
+  if (holderChecked) { if (done) done(null); return; }
+  holderChecked = true;
+  let settled = false;
+  const finish = old => {
+    if (settled) return;
+    settled = true;
+    if (old) {
+      log(`Port ${PORT} is held by an older build of this extension (no /live). ${OLD_HOLDER_HINT}.`);
+      try { if (vscode.window.setStatusBarMessage) vscode.window.setStatusBarMessage(OLD_HOLDER_HINT, 30_000); } catch { /* quiet */ }
+    }
+    if (done) done(old);
+  };
+  try {
+    const req = http.get(`http://127.0.0.1:${PORT}/live`, { agent: false }, res => {
+      res.resume();
+      finish(res.statusCode === 404);
+    });
+    req.setTimeout(3000, () => req.destroy(new Error('timeout')));
+    req.on('error', () => finish(false));
+  } catch { finish(false); }
 }
 
 function retryServerLater() {
@@ -386,8 +503,10 @@ function liveConfig() {
   return { ...skySettings(), flash: setting('notify.flashTaskbar', true) !== false };
 }
 
+// Whole seconds, rounded down, as art.ts draws them: the status bar and the
+// strip always say the same time.
 function fmtClock(ms) {
-  const t = Math.max(0, Math.round(ms / 1000));
+  const t = Math.max(0, Math.floor(ms / 1000));
   const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
   const ss = String(s).padStart(2, '0');
   return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
@@ -452,8 +571,12 @@ function showNeedsYou(p) {
 
 function showDone(p) {
   if (!liveItem) return;
-  const took = typeof p.turnStartedAt === 'number' && p.turnStartedAt > 0
-    ? fmtClock(Date.now() - p.turnStartedAt) : '';
+  // The mod's own measure of the turn (the strip shows the same one); an
+  // older mod sends none, so count from the turn's start as before.
+  const took = typeof p.lastTurnMs === 'number' && Number.isFinite(p.lastTurnMs) && p.lastTurnMs >= 0
+    ? fmtClock(p.lastTurnMs)
+    : typeof p.turnStartedAt === 'number' && p.turnStartedAt > 0
+      ? fmtClock(Date.now() - p.turnStartedAt) : '';
   liveItem.text = took ? `$(check) Done \u00b7 ${took}` : '$(check) Done';
   liveItem.tooltip = took ? `Claude finished. It took ${took}. Click to open Claude Code.`
     : 'Claude finished. Click to open Claude Code.';
@@ -629,24 +752,10 @@ function claudeCodeExtDir() {
   if (own && fs.existsSync(path.join(own.extensionPath, 'webview', 'index.js'))) {
     return own.extensionPath;
   }
-  const bases = [
-    path.join(os.homedir(), '.cursor', 'extensions'),
-    path.join(os.homedir(), '.vscode', 'extensions'),
-    path.join(os.homedir(), '.vscode-insiders', 'extensions'),
-    path.join(os.homedir(), '.vscode-server', 'extensions'),
-  ];
-  const hits = [];
-  for (const base of bases) {
-    let entries;
-    try { entries = fs.readdirSync(base); } catch { continue; }
-    for (const e of entries) {
-      if (e.startsWith('anthropic.claude-code-') &&
-          fs.existsSync(path.join(base, e, 'webview', 'index.js'))) {
-        hits.push(path.join(base, e));
-      }
-    }
-  }
-  return hits.sort().pop() || null;
+  // Otherwise the shared rule (find-claude-code.js): the first editor folder
+  // with a copy, its highest version as numbers; a server copy only if no
+  // editor has one.
+  try { return pickOne(); } catch { return null; }
 }
 
 // The patch's marker carries a hash of the two inject files, the same one the
@@ -679,17 +788,23 @@ function runPatcher(args, done) {
   const dir = claudeCodeExtDir();
   const env = { ...process.env, PYTHONIOENCODING: 'utf-8' };
   if (dir) env.CLAUDE_CODE_EXT_DIR = dir;
-  const p = spawn(pythonBin(), [patcher, ...args], { env });
+  const p = spawnPython([patcher, ...args], { env });
+  if (p.failed) { done(1, p.failed.message); return; }
+  p.stdin.on('error', () => {});
   let out = '';
+  let over = false;
+  const once = (code, text, quiet) => { if (!over) { over = true; done(code, text, quiet); } };
   p.stdout.on('data', d => { out += d.toString(); });
   p.stderr.on('data', d => { out += d.toString(); });
-  p.on('exit', code => done(code, out.trim()));
-  p.on('error', e => done(1, e.message));
+  const missing = () => { notePythonMissing(); once(1, PY_MISSING, true); };   // already said, in plain words
+  p.on('exit', code => { if (storeStub(code)) missing(); else once(code, out.trim()); });
+  p.on('error', e => { if (pythonMissing(e)) missing(); else once(1, e.message); });
 }
 
 async function ensurePatched() {
   if (patchIsApplied()) return;
-  runPatcher([], async (code, out) => {
+  runPatcher([], async (code, out, quiet) => {
+    if (quiet) return;
     if (code !== 0) {
       vscode.window.showWarningMessage(`Composer button patch failed: ${out.split('\n').pop()}`);
       return;
@@ -714,7 +829,8 @@ async function installComposerButton(alreadyConsented) {
   await vscode.workspace.getConfiguration('claudeReadAloud')
     .update('composerButton', true, vscode.ConfigurationTarget.Global);
   ensureServer();
-  runPatcher([], async (code, out) => {
+  runPatcher([], async (code, out, quiet) => {
+    if (quiet) return;
     if (code !== 0) {
       vscode.window.showErrorMessage(`Patch failed: ${out.split('\n').pop()}`);
       return;
@@ -728,7 +844,8 @@ async function installComposerButton(alreadyConsented) {
 async function removeComposerButton() {
   await vscode.workspace.getConfiguration('claudeReadAloud')
     .update('composerButton', false, vscode.ConfigurationTarget.Global);
-  runPatcher(['--revert'], async (code, out) => {
+  runPatcher(['--revert'], async (code, out, quiet) => {
+    if (quiet) return;
     const r = await vscode.window.showInformationMessage(
       code === 0 ? 'Composer button removed; originals restored. Reload to finish.'
                  : `Revert reported: ${out.split('\n').pop()}`, 'Reload Window');
@@ -795,7 +912,7 @@ class ReadAloudViewProvider {
   }
 
   async onMessage(m) {
-    const err = e => vscode.window.showErrorMessage(`Read aloud: ${e.message}`);
+    const err = e => complain('Read aloud: ', e);
     switch (m.type) {
       case 'init': this.sendConfig(); this.sendSky(); break;
       case 'setSky': {
@@ -1121,7 +1238,9 @@ module.exports = {
     liveSessions: () => liveSessions,
     liveItem: () => liveItem,
     port: () => PORT,
-    isThisWindow, plainLine, findScript,
+    isThisWindow, plainLine, findScript, speakText, speakSelection, claudeCodeExtDir,
+    checkHolder, resetHolderCheck: () => { holderChecked = false; },
+    OLD_HOLDER_HINT, PY_MISSING,
     injectHash: () => injectHash, setInjectHash: x => { injectHash = x; }, computeInjectHash, patchIsApplied,
   },
 };

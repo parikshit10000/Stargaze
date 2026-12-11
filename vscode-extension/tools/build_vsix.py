@@ -47,6 +47,10 @@ def collect(src: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
     need("extension.js")
     need("live-server.js")
     need("find-plugin.js")
+    need("find-claude-code.js")
+    # Run by the editor after an uninstall ("vscode:uninstall"): takes the
+    # patch back out of Claude Code.
+    need("uninstall.js")
     need("patch-composer-button.py")
     for name in REQUIRED_INJECT:
         if not (src / "inject" / name).is_file():

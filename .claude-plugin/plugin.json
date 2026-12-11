@@ -1,11 +1,13 @@
 {
   "name": "read-aloud",
-  "description": "Read Claude's replies aloud \u2014 free system voices out of the box, premium voices (Speechify, ElevenLabs, OpenAI) with your own API key. Chunked playback starts speaking in seconds, even on long replies.",
-  "version": "0.5.0",
+  "description": "Read Claude's replies aloud. Free voices out of the box: your system voice, Kokoro, or Fish Audio through OpenRouter's free model. Premium voices (Speechify, ElevenLabs, OpenAI) with your own API key. Long replies start speaking in seconds.",
+  "version": "0.5.1",
   "author": {
     "name": "Michael Gifford"
   },
-  "homepage": "https://github.com/michaelpgifford/claude-read-aloud",
+  "homepage": "https://github.com/parikshit10000/claude-read-aloud",
+  "repository": "https://github.com/parikshit10000/claude-read-aloud",
+  "license": "MIT",
   "keywords": [
     "tts",
     "text-to-speech",

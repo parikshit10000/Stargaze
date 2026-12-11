@@ -47,6 +47,12 @@ export interface Helper {
   samples: number[]
   /** What it is doing now, when $.agent.list() says ("Reading src/a.ts"). */
   activity?: string
+  /**
+   * What the helper found, in plain words, from its final report ("3 bugs in
+   * the parser"). Done cards read "Found: <found>"; failed or stopped cards
+   * show it as is ("Stopped early"). Absent means today's look.
+   */
+  found?: string
 }
 
 /** Everything the status strip draws. Pure data: art.ts must not read clocks. */
@@ -69,7 +75,7 @@ export interface StripModel {
   helpers: { running: number; total: number }
   /** Distinct files Claude edited or wrote this turn. */
   filesChanged: number
-  /** One short line for the error state ("A step failed: Bash"). */
+  /** One short line: the error state ("the request failed"), or a step that failed mid-turn, in plain words ("That command didn't work"). */
   errorText?: string
   /**
    * thinking/working: plain words for what Claude is doing right now
@@ -94,6 +100,26 @@ export interface StripModel {
    * Receipt rule: idle && !stopped && typeof lastTurnMs === 'number'.
    */
   changedFiles?: string[]
+  /**
+   * $.session id. The strip carries it as id="cra-s-<sid>" so each panel's
+   * sky can follow its own session. Absent means no id.
+   */
+  session?: string
+  /** 0..100 chat (context window) fill, or null before the first measure. */
+  contextPct?: number | null
+  /**
+   * Draw the "Chat N% full" chip. Off by default: the owner decided (11 Dec)
+   * that the star sky carries how full the chat is, with no words for it on
+   * the strip. The gallery shows the chip as an option. "chat nearly full"
+   * on the Done/idle receipt (85 %+) does not depend on this.
+   */
+  chatChip?: boolean
+  /** ms since epoch when the current wait began (phase 'waiting'). */
+  waitingSince?: number
+  /** Clock time the wait began, as the person reads it ("14:02"). */
+  waitingSinceText?: string
+  /** idle only: true after a long quiet spell; the crab sleeps. */
+  dozing?: boolean
 }
 
 /** Events the sky reacts to with a one-off "moment". */
@@ -131,4 +157,6 @@ export interface LivePayload {
    * status-bar tooltip. Never a raw command.
    */
   waitingText?: string
+  /** Length of the last finished turn (ms), for the status-bar "Done · 2:14". */
+  lastTurnMs?: number
 }
