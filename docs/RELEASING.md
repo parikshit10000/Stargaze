@@ -6,7 +6,7 @@ A short list for the owner. Nothing here changes code.
    repo (MichaelPGifford/claude-read-aloud). Rename it and add yours:
    ```
    git remote rename origin upstream
-   git remote add origin https://github.com/parikshit10000/claude-read-aloud
+   git remote add origin https://github.com/parikshit10000/Stargaze
    ```
 2. **Pick the main branch.** Make `companion` the default branch on GitHub,
    or merge it into `main`. The install steps clone the default branch.

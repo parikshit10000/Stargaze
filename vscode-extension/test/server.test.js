@@ -971,9 +971,9 @@ function partUninstall() {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
   ok(pkg.scripts && pkg.scripts['vscode:uninstall'] === 'node ./uninstall.js', 'package.json runs node ./uninstall.js on uninstall');
   const links = JSON.stringify([pkg.repository, pkg.bugs, pkg.homepage]);
-  ok(!/michaelpgifford/i.test(links) && /parikshit10000\/claude-read-aloud/.test(pkg.repository.url) &&
-     /issues$/.test(pkg.bugs.url) && pkg.homepage === 'https://github.com/parikshit10000/claude-read-aloud',
-    'repository, bugs and homepage point at parikshit10000/claude-read-aloud: ' + links);
+  ok(!/michaelpgifford/i.test(links) && /parikshit10000\/Stargaze/.test(pkg.repository.url) &&
+     /issues$/.test(pkg.bugs.url) && pkg.homepage === 'https://github.com/parikshit10000/Stargaze',
+    'repository, bugs and homepage point at parikshit10000/Stargaze: ' + links);
   ok(pkg.version === '0.5.0' && pkg.name === 'claude-read-aloud-button' && pkg.publisher === 'MichaelGifford',
     'version 0.5.0; name and publisher (the extension ID) unchanged');
   const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cra-vsix-')), 'x.vsix');

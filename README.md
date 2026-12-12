@@ -41,12 +41,12 @@ You need Python 3.9 or newer, and Claude Code.
 
 1. Get the folder:
    ```
-   git clone https://github.com/parikshit10000/claude-read-aloud
-   cd claude-read-aloud
+   git clone https://github.com/parikshit10000/Stargaze
+   cd Stargaze
    ```
 2. Add the marketplace:
    ```
-   claude plugin marketplace add parikshit10000/claude-read-aloud
+   claude plugin marketplace add parikshit10000/Stargaze
    ```
 3. Install the 3 plugins:
    ```

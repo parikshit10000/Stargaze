@@ -17,13 +17,13 @@ For VS Code and Cursor.
 
 ## Install (from the fork)
 
-1. Get the folder: `git clone https://github.com/parikshit10000/claude-read-aloud`
+1. Get the folder: `git clone https://github.com/parikshit10000/Stargaze`
 2. In that folder, build the extension: `python3 vscode-extension/tools/build_vsix.py`
    (`python` on Windows). It makes `vscode-extension/dist/claude-read-aloud-button.vsix`.
 3. In VS Code or Cursor: **Extensions view → … → Install from VSIX**, and pick that file.
 4. Reload the window. When it offers the in-chat buttons, click yes.
 5. For the voice, add the Claude Code plugin:
-   `claude plugin marketplace add parikshit10000/claude-read-aloud`, then
+   `claude plugin marketplace add parikshit10000/Stargaze`, then
    `claude plugin install read-aloud@claude-read-aloud`.
 
 You need Python 3.9 or newer.

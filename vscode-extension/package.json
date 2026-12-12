@@ -8,12 +8,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/parikshit10000/claude-read-aloud"
+    "url": "https://github.com/parikshit10000/Stargaze"
   },
   "bugs": {
-    "url": "https://github.com/parikshit10000/claude-read-aloud/issues"
+    "url": "https://github.com/parikshit10000/Stargaze/issues"
   },
-  "homepage": "https://github.com/parikshit10000/claude-read-aloud",
+  "homepage": "https://github.com/parikshit10000/Stargaze",
   "engines": {
     "vscode": "^1.90.0"
   },
