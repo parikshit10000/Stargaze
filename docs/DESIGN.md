@@ -112,6 +112,7 @@ Known traps:
 | `turn.start` | observe only (`next(e)` first, `.catch` passes on). Main loop (no `e.agentId`) and the phase is not thinking/working/waiting → start a new strip turn (as `prompt.submit` does, mood kept). This is how a prompt queued mid-turn gets its own timer, files and step trail when it runs. Repeating a start is safe |
 | Turn with no typed prompt (a helper's finish note, `turn.start` or `busy` with nothing typed) | goes on from the last turn when that ended with an answer 10 min ago or less, or ended while a helper ran: `turnStartedAt`, files and trail kept, line 2 "Reading what the helper found" (a helper finished since) else "Picking up where it left off"; Done "took" and "last:" run from the typed prompt. A typed prompt, a prompt queued mid-turn or a typed command still starts fresh |
 | `session.state` | `busy` → `thinking`/`working` (keep the finer one), clear `waitingText` and `waitingSince`; `waiting` → phase `waiting`, `waitingFor` from `e.waitingFor` (`permission prompt` → permission, `input needed`/`dialog open` → question, else other), `waitingText` from the tool call in flight (see Plain words), `waitingSince = now` (kept while the wait lasts), event `needs-you`, and **one** redraw 60 s into the wait (`$.ui.invalidate('ui.render')`, so the strip can say "waiting since 14:02"); `idle` → see `turn.complete` |
+| `classic.PermissionRequest` | observe only (`next(e)` first, `.catch` passes on, never answers). A helper's request (`e.agent_id` set, nothing below answered it) while Claude's own wait is not up → phase `waiting`, `waitingFor` permission, `waitingText` "A helper asks: " + the Plain words for `e.tool_name`, `beforeWait` = the phase before (done/idle/working), event `needs-you`. Over a Done turn end it stays (Done shows after). It ends on that helper's next `tool.call` or its result, `agent.report`, the helper list showing it ended, `session.state` busy/idle, a new turn, or 10 minutes with no news → back to `beforeWait` (Done keeps its took time) |
 | `tool.call` | phase `working`; for the main agent, `nowText` (see Plain words) and the call is kept as "in flight" until `next(e)` settles; step from tool (`Read/Grep/Glob/LS/WebFetch/WebSearch` → read, `Edit/Write/MultiEdit/NotebookEdit` → edit and add `e.file_path` to the changed set, `Bash/PowerShell` → run, `TodoWrite` → update tasks from `e.todos`, `Task*`/`TaskCreate`/`TaskUpdate` → update tasks when the shape allows; a helper's own `TodoWrite` (`e.agentId` set) is ignored); `await next(e)` and if the result `isError` → errorText in plain words (see "A step that failed") for 6 s (not a phase change unless the turn ends) |
 | `agent.spawn` | `r = await next(e)`; add a Helper (`id = r.agentId ?? e.tool_use_id`, model `r.model`, role from type/description); the first spawn of a turn marks the turn, and the Helpers pane opens by itself **only when `isFullscreen === true`** (docked beside the chat), so at most once a turn. In the narrow VS Code panel or the terminal's main screen (false or unknown) it stays shut: the band's Helpers button and `/helpers` open it; event `helper-start` |
 | `agent.report` | helper status (`completed` → done, `failed`, `stopped`); event `helper-done`. The main signal: it also settles a helper the mod closed for want of news. It also sets `Helper.found` (see "What a helper found"), even when `$.agent.list()` settled the status first |
@@ -374,6 +375,8 @@ export const STATE_COLOURS: Record<Phase | 'bad', string>
   `/<animate|<set[\s/>]|animation(?:-[a-z-]{1,24})?\s*:(?!\s*none\b)/i`.
 - Escape every text you place (`& < > " '`).
 
+- Helper cards: a running helper with `waiting: true` (blocked on a permission prompt; register.tsx sets it from the helper's `classic.PermissionRequest` while the strip waits on it) draws still in Needs-you amber #E8A945: an amber "!" badge on the avatar, line 2 "Needs you · <waitingText or 'approve a step'>", line 3 the clock as plain text plus tokens and cost, an amber pill with an amber dotted rest. It never moves, even with `moving: true`. The helpers header counts these first ("1 needs you" / "2 need you"). Absent or false: byte-for-byte the same picture as before.
+
 ### Shared contract, round 2 (model.ts)
 
 All fields are optional: with none, the old look stays.
@@ -490,6 +493,8 @@ Extras driven by `/live` posts:
 - Read Aloud side panel: a "Background" section with three controls —
   Sky on/off, Animations on/off, Dim slider — bound to the settings.
 
+On start-up the companion asks for a reload only when the patcher really changed Claude Code's files (size and change time of `webview/index.js` and `extension.js`, before and after). If the patch already matches, it shows nothing.
+
 ## Part 3: the patch (`vscode-extension/patch-composer-button.py`)
 
 - The injected script moves out of the Python string into files:
@@ -582,7 +587,7 @@ Body language, driven by `state.phase`, `state.mood` and events.
 own Done hop plays alone first.
 | Cue | When | Look |
 |---|---|---|
-| floor light — his turn | phase idle/done/waiting, or typing | soft warm glow along the composer's top edge (kept soft) |
+| floor light — his turn | phase idle/done/waiting, or typing | soft warm glow along the composer's top edge, only as wide as the composer (at most 1.3x, inside the chat column, never over a docked pane), fading out above the edge; no glow if there is no composer |
 | floor light — Claude's turn | thinking/working | the glow moves up to the strip (`img[alt^="Claude status:"]`, else 80 px above the composer) |
 | thinking | thinking | no breathing: the strip's thought dots are the one cue |
 | flow | working | a thin light streak every 20–30 s (deterministic schedule), in the band 40–160 px above the strip |

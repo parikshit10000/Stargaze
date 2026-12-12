@@ -80,6 +80,7 @@
     for (var j = 0; j < watchers.length; j++) { try { watchers[j].disconnect(); } catch (e) {} }
     watchers = [];
     try { var el = document.getElementById(LAYER_ID); if (el) el.remove(); } catch (e) {}
+    try { dropFades(); } catch (e) {}
     root = null;
     parts = {};
     try { if (window.console && console.debug) console.debug('[claude-read-aloud] sky switched itself off:', err && err.message); } catch (e) {}
@@ -1117,6 +1118,8 @@
     if (!j || typeof j !== 'object') return;
     var c = j.config || {};
     cfg = { enabled: c.enabled !== false, animations: c.animations !== false, dim: num(c.dim, 0) };
+    xfSeen = true;
+    if (!cfg.animations) dropFades();
     var events = Array.isArray(j.events) ? j.events : [];
     var top = num(j.lastId, 0);
     if (top < lastId) lastId = 0;            // the server restarted: ids began again
@@ -1143,6 +1146,119 @@
     if (top > lastId) lastId = top;
   }
 
+  // ------------------------------------------------------------- smooth changes
+
+  // When the status strip or a helper card gets a new picture, the panel
+  // swaps it at once and its height jumps (82 px -> 50 px). Here the old
+  // picture stays on top for a moment and fades out: a copy of our own,
+  // fixed over the old spot (no layout shift), pointer-events none, opacity
+  // and transform only. The height eases from old to new. Only for a real
+  // change (another state or another height), not for each clock tick. Never
+  // with reduced motion or the Animations switch off. Other images: untouched.
+  var XF_MS = 300;
+  var XF_EASE = 'cubic-bezier(.25,.8,.3,1)';
+  var xfSeen = false;                       // a reply came, so the Animations switch is known
+  var xfLast = typeof WeakMap === 'function' ? new WeakMap() : null;   // img -> last height
+  var xfUndo = [];                          // put an eased picture's own styles back
+
+  function xfKind(alt) {
+    if (typeof alt !== 'string') return '';
+    if (alt.indexOf('Claude status:') === 0) return 'strip';
+    if (alt.indexOf('Helper: ') === 0) return 'card';
+    return '';
+  }
+  // What counts as "another state": the strip's title (Working, Needs you,
+  // Done...); a card's words without numbers and without its "Now:" line.
+  function xfKey(alt) {
+    if (typeof alt !== 'string') return '';
+    if (xfKind(alt) === 'strip') return alt.slice(14).replace(/^\s+/, '').split(/ · |[.,]/)[0];
+    return alt.replace(/ Now: [\s\S]*$/, '').replace(/[0-9]/g, '');
+  }
+
+  function onPictures(list) {
+    var seen = [];
+    for (var i = 0; i < list.length; i++) {
+      var img = list[i].target;
+      if (!img || img.tagName !== 'IMG' || seen.indexOf(img) >= 0) continue;
+      if (img.classList && img.classList.contains('cra-xf')) continue;
+      seen.push(img);
+      var oldSrc, oldAlt, hadSrc = false, hadAlt = false;
+      for (var j = i; j < list.length; j++) {
+        var m = list[j];
+        if (m.target !== img) continue;
+        if (m.attributeName === 'src' && !hadSrc) { hadSrc = true; oldSrc = m.oldValue; }
+        if (m.attributeName === 'alt' && !hadAlt) { hadAlt = true; oldAlt = m.oldValue; }
+      }
+      if (hadSrc) crossfade(img, oldSrc, hadAlt ? oldAlt : img.getAttribute('alt'));
+    }
+  }
+
+  function crossfade(img, oldSrc, oldAlt) {
+    var alt = img.getAttribute('alt') || '';
+    if (!xfKind(alt) && !xfKind(oldAlt)) return;
+    var src = img.getAttribute('src');
+    var r = img.getBoundingClientRect();
+    var oldH = (xfLast && xfLast.get(img)) || r.height;
+    if (xfLast && r.height > 0 && !xfLast.get(img)) xfLast.set(img, r.height);
+    if (!oldSrc || !src || oldSrc === src || !(r.width > 0) || !(oldH > 0)) return;
+    if (!xfSeen || !animOK() || document.hidden) return;
+    var keyChanged = xfKey(alt) !== xfKey(oldAlt);
+    if (keyChanged) ghost(oldSrc, r);
+    // Hold the old height (and width, so the box keeps its shape) until the
+    // new picture is ready, then ease to its own height.
+    var s = img.style;
+    var saved = { height: s.height, width: s.width, transition: s.transition, objectFit: s.objectFit, objectPosition: s.objectPosition };
+    function restore() {
+      var k = xfUndo.indexOf(restore);
+      if (k >= 0) xfUndo.splice(k, 1);
+      for (var p in saved) s[p] = saved[p];
+    }
+    xfUndo.push(restore);
+    s.transition = 'none'; s.width = r.width + 'px'; s.height = oldH + 'px';
+    s.objectFit = 'contain'; s.objectPosition = '50% 0';
+    function go() {
+      if (dead || img.getAttribute('src') !== src || xfUndo.indexOf(restore) < 0) return;
+      s.height = saved.height;
+      var nh = img.getBoundingClientRect().height;   // its own new height (no paint in between)
+      if (xfLast && nh > 0) xfLast.set(img, nh);
+      if (!img.isConnected || !(nh > 0) || Math.abs(nh - oldH) <= 2) { restore(); return; }
+      s.objectFit = nh < oldH ? 'contain' : 'cover';
+      s.height = oldH + 'px';
+      void img.offsetHeight;
+      s.transition = 'height ' + XF_MS + 'ms ' + XF_EASE;
+      s.height = nh + 'px';
+      later(restore, XF_MS + 40, 'xfade');
+    }
+    var safety = later(function () { if (xfUndo.indexOf(restore) >= 0) restore(); }, 2000, 'xfade');
+    var p = null;
+    try { p = typeof img.decode === 'function' ? img.decode() : null; } catch (e) { p = null; }
+    if (p && p.then) p.then(function () { cancel(safety); run(go); }, function () { cancel(safety); run(restore); });
+    else later(function () { cancel(safety); go(); }, 16, 'xfade');
+  }
+
+  function ghost(src, r) {
+    var g = document.createElement('img');
+    g.className = 'cra-xf';
+    g.setAttribute('alt', '');
+    g.setAttribute('aria-hidden', 'true');
+    g.setAttribute('src', src);
+    var s = g.style;
+    s.position = 'fixed'; s.left = r.left + 'px'; s.top = r.top + 'px';
+    s.width = r.width + 'px'; s.height = r.height + 'px'; s.margin = '0';
+    s.pointerEvents = 'none'; s.zIndex = '2147483000'; s.opacity = '1';
+    s.willChange = 'opacity,transform';
+    s.transition = 'opacity ' + XF_MS + 'ms ' + XF_EASE + ',transform ' + XF_MS + 'ms ' + XF_EASE;
+    document.body.appendChild(g);
+    void g.offsetWidth;
+    s.opacity = '0'; s.transform = 'translateY(-2px)';
+    later(function () { g.remove(); }, XF_MS + 40, 'xfade');
+  }
+
+  function dropFades() {
+    while (xfUndo.length) { try { xfUndo[xfUndo.length - 1](); } catch (e) { xfUndo.pop(); } }
+    try { var gs = document.querySelectorAll('img.cra-xf'); for (var i = 0; i < gs.length; i++) gs[i].remove(); } catch (e) {}
+  }
+
   // ------------------------------------------------------------- start
 
   function themeChanged() {
@@ -1163,12 +1279,16 @@
     listen(document, 'visibilitychange', function () { if (!document.hidden) schedule(0); });
     listen(window, 'resize', function () { if (root) layout(); });
     if (motionQuery && motionQuery.addEventListener) {
-      listen(motionQuery, 'change', function () { render(); });
+      listen(motionQuery, 'change', function () { if (reducedMotion()) dropFades(); render(); });
     }
     if (window.MutationObserver) {
       var mo = new MutationObserver(function () { run(themeChanged); });
       mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
       watchers.push(mo);
+      // pictures: the strip's and the helper cards' src (and alt), nothing else
+      var pics = new MutationObserver(function (list) { run(function () { onPictures(list); }); });
+      pics.observe(document.body, { attributes: true, attributeOldValue: true, subtree: true, attributeFilter: ['src', 'alt'] });
+      watchers.push(pics);
     }
     themeChanged();
   }

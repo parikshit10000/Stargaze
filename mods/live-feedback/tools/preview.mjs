@@ -108,6 +108,12 @@ const FOUND = [
 ]
 // The running card: still by default; the older moving one kept as an alternative
 const RUNNING = HELPERS[0]
+// A helper blocked on the person (a permission prompt): calm amber "Needs you", still
+const WAITING = [
+  H({ id: 'w1', title: 'Find the settings code', role: 'explorer', type: 'Explore', model: 'claude-haiku-4-5', status: 'running', startedAt: NOW - 116000, activity: 'Searching files', waiting: true, waitingText: 'OK to search files?' }),
+  H({ id: 'w2', title: 'Review the change', role: 'reviewer', model: 'claude-sonnet-4-5', status: 'running', startedAt: NOW - 65000, tokens: 31000, cost: 0.11, waiting: true }),
+  HELPERS[1],
+]
 
 // ---------------------------------------------------------------- html
 const img = (r, w) =>
@@ -166,12 +172,13 @@ const sections = STATES.map(([n, l, m]) => stripBlock(n, l, m)).join('')
 const cards = WIDTHS.map((w) => cardsBlock(w, HELPERS)).join('')
 const five = HELPERS.slice(0, 5)
 const index = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Live feedback preview</title><style>${css}</style></head><body><main>
-<h1>Live feedback: every state</h1><nav><a href="#idle">Strip states</a><a href="#ready-awake">Ready: awake / dozing</a><a href="#helpers">Helper cards</a><a href="#cards-found">Found</a><a href="#cards-moving">Still / moving card</a><a href="#headers">Helpers header</a><a href="#crabs">Crabs</a><a href="#sky">Sky</a><a href="#live">End to end</a></nav><p class="note">Made by mods/live-feedback/tools/preview.mjs from hooks/art.ts. Each picture is the real SVG drawn as an image, as VS Code draws it. Background #1f1f1f like the panel.</p>
+<h1>Live feedback: every state</h1><nav><a href="#idle">Strip states</a><a href="#ready-awake">Ready: awake / dozing</a><a href="#helpers">Helper cards</a><a href="#cards-found">Found</a><a href="#cards-moving">Still / moving card</a><a href="#cards-waiting">Needs you</a><a href="#headers">Helpers header</a><a href="#crabs">Crabs</a><a href="#sky">Sky</a><a href="#live">End to end</a></nav><p class="note">Made by mods/live-feedback/tools/preview.mjs from hooks/art.ts. Each picture is the real SVG drawn as an image, as VS Code draws it. Background #1f1f1f like the panel.</p>
 ${sections}
 <section id="ready-awake"><h2>Ready · your turn: awake (default) and dozing, side by side</h2>${readyBlock()}</section>
 <section id="helpers"><h2>Helper cards: every role, running / done / failed / stopped</h2><div class="row">${cards}</div></section>
 <section id="cards-found"><h2>Helper cards say what each helper found</h2><div class="row">${[320, 480].map((w) => cardsBlock(w, FOUND, false)).join('')}</div></section>
 <section id="cards-moving"><h2>A running helper card: still (default) and the alternative moving card</h2><div class="row">${[320, 480].map((w) => movingBlock(w)).join('')}</div></section>
+<section id="cards-waiting"><h2>A helper that waits for you: amber "Needs you", still (with and without words)</h2><div class="row">${[320, 480].map((w) => cardsBlock(w, WAITING)).join('')}</div></section>
 <section id="headers"><h2>Helpers header: 0 and 5 helpers</h2><div class="stack">${WIDTHS.map((w) => `<div class="w">${w} px</div>${img(helpersHeaderSvg([], { width: w }), w)}${img(helpersHeaderSvg(five, { width: w }), w)}`).join('')}</div></section>
 <section id="crabs"><h2>Crab poses and costumes</h2>${img(crabSheetSvg({ width: 800 }), 800)}</section>
 ${shotsBlock('sky', 'The sky behind the chat (vscode-extension/test/sky-demo.html)', SKY_SHOTS)}
@@ -225,6 +232,7 @@ for (const w of WIDTHS) {
 }
 shoot('strip-ready-awake-dozing', `<h2 style="margin-top:0">Ready · your turn: awake (default) and dozing</h2>${readyBlock()}`, 1080, 240)
 shoot('cards-found', `<h2 style="margin-top:0">Helper cards say what each helper found</h2><div class="row">${[320, 480].map((w) => cardsBlock(w, FOUND, false)).join('')}</div>`, 900, 140 + FOUND.length * 96)
+shoot('cards-waiting', `<h2 style="margin-top:0">A helper that waits for you: amber "Needs you", still</h2><div class="row">${[320, 480].map((w) => cardsBlock(w, WAITING)).join('')}</div>`, 900, 140 + 30 + WAITING.length * 96)
 shoot('cards-moving', `<h2 style="margin-top:0">Running helper card: still (default) and Alternative: moving card</h2><div class="row">${[320, 480].map((w) => movingBlock(w)).join('')}</div>`, 900, 330)
 {
   let html = '<h2 style="margin-top:0">Helpers header: 0 and 5 helpers</h2>'

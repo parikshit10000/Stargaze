@@ -53,6 +53,14 @@ export interface Helper {
    * show it as is ("Stopped early"). Absent means today's look.
    */
   found?: string
+  /**
+   * A running helper that is blocked until the person answers (a permission
+   * prompt for its next step). The card then reads "Needs you" in amber and
+   * draws still, instead of looking busy. Absent or false means today's look.
+   */
+  waiting?: boolean
+  /** What it waits for, in plain words ("OK to search files?"). Default: "approve a step". */
+  waitingText?: string
 }
 
 /** Everything the status strip draws. Pure data: art.ts must not read clocks. */

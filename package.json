@@ -4,6 +4,7 @@
   "description": "Claude Read Aloud + Live Feedback: scripts to test, preview and package. No runtime dependencies.",
   "license": "MIT",
   "scripts": {
+    "setup": "node tools/install.mjs",
     "test": "npm run test:art && npm run test:mods && npm run test:buttons && npm run test:sky && npm run test:server && npm run test:patcher && npm run test:live",
     "test:mods": "claude plugin validate mods/live-feedback && claude plugin test mods/live-feedback && claude plugin validate mods/read-aloud-controls && claude plugin test mods/read-aloud-controls && claude plugin validate .claude-plugin/marketplace.json",
     "test:art": "node mods/live-feedback/tests/art.test.mjs",

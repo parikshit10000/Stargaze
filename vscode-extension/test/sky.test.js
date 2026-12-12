@@ -504,6 +504,54 @@ function boot(opts) {
     p.close();
   }
 
+  // ---------------------------------------------------------------- smooth changes (crossfade)
+  {
+    const SVG = t => 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><text>' + t + '</text></svg>');
+    const p = boot(); await sleep(80);
+    const img = p.$('#strip');
+    img.setAttribute('src', SVG('a')); await sleep(40);
+    ok(p.$$('img.cra-xf').length === 0, 'crossfade: the first picture makes no ghost');
+    img.setAttribute('alt', 'Claude status: Done · took 2:14.'); img.setAttribute('src', SVG('b'));
+    await sleep(30);
+    const gs = p.$$('img.cra-xf');
+    ok(gs.length === 1, 'crossfade: a new state makes one ghost (' + gs.length + ')');
+    const g = gs[0];
+    ok(!!g && g.getAttribute('src') === SVG('a') && g.style.pointerEvents === 'none' && g.style.position === 'fixed' &&
+      g.getAttribute('aria-hidden') === 'true' && g.getAttribute('alt') === '', 'crossfade: the ghost is the old picture, fixed, not clickable, hidden from readers');
+    ok(!!g && g.style.opacity === '0' && /opacity/.test(g.style.transition) && !/height|width|top|left/.test(g.style.transition),
+      'crossfade: it fades with opacity/transform only');
+    ok(p.$$('img[alt^="Claude status:"]').length === 1, 'crossfade: the ghost is not taken for the strip');
+    await sleep(400);
+    ok(p.$$('img.cra-xf').length === 0, 'crossfade: the ghost is gone after the fade');
+    ok(img.style.height === '' && img.style.width === '' && img.style.objectFit === '' && img.style.transition === '',
+      'crossfade: the strip keeps its own styles afterwards');
+    img.setAttribute('alt', 'Claude status: Done · took 2:15.'); img.setAttribute('src', SVG('c')); await sleep(30);
+    ok(p.$$('img.cra-xf').length === 0, 'crossfade: a clock tick (same state) makes no ghost');
+    const other = p.w.document.createElement('img'); other.alt = 'a photo'; other.setAttribute('src', SVG('x'));
+    p.w.document.body.appendChild(other); await sleep(20);
+    other.setAttribute('src', SVG('y')); await sleep(30);
+    ok(p.$$('img.cra-xf').length === 0 && other.getAttribute('style') === null, 'crossfade: other images are untouched');
+    p.close();
+  }
+  {
+    const SVG = t => 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><text>' + t + '</text></svg>');
+    const p = boot({ reduce: true }); await sleep(80);
+    const img = p.$('#strip');
+    img.setAttribute('src', SVG('a')); await sleep(20);
+    img.setAttribute('alt', 'Claude status: Needs you · approve a step'); img.setAttribute('src', SVG('b')); await sleep(30);
+    ok(p.$$('img.cra-xf').length === 0 && img.getAttribute('style') === null, 'crossfade: reduced motion makes no ghost');
+    p.close();
+  }
+  {
+    const SVG = t => 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><text>' + t + '</text></svg>');
+    const p = boot(); p.t.config.animations = false; await sleep(1200);
+    const img = p.$('#strip');
+    img.setAttribute('src', SVG('a')); await sleep(20);
+    img.setAttribute('alt', 'Claude status: Ready'); img.setAttribute('src', SVG('b')); await sleep(30);
+    ok(p.$$('img.cra-xf').length === 0, 'crossfade: Animations off makes no ghost');
+    p.close();
+  }
+
   // ---------------------------------------------------------------- an error switches it off cleanly
   {
     const p = boot(); await sleep(80);

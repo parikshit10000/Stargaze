@@ -4,7 +4,16 @@ Newest first. One section per part.
 
 ## Live screen fixes (2026-12-12)
 
+- When a helper asks for permission after Claude is done, the strip says "Needs you · A helper asks: OK to search files?" and the status bar flashes. Once you answer, it goes back to Done with the same time.
 - When a helper finishes and Claude goes on by itself, the strip no longer starts over: the clock, files and "took" time run from your typed prompt, and line 2 says "Reading what the helper found".
+- Also when you answer a helper's prompt minutes later: that helper's work no longer counts as a new turn, and the last time is kept, so the follow-up still shows the whole time (seen live: "last: 0:02" for a 10-minute request).
+- The crab stands on top of the bar and keeps 12 px clear of words and chips at every width. A new test fails on any overlap (280 to 1000 px).
+- A change of state (Thinking, Working, Needs you, Done, Ready) fades over 300 ms instead of jumping, and the height eases. Off with reduced motion or the Animations switch.
+- "1 helper done" shows only for this turn's helpers, not on a later prompt that used none.
+- The helper's own card says so too: "Needs you · OK to search files?" in calm amber, still, with a "!" badge. The Helpers header says "1 needs you". Gallery: cards-waiting.
+- The glow by the message box is only as wide as the box and fades softly. It no longer draws a hard line across the window.
+- No "Read-aloud panel extras updated" toast when nothing was changed: the companion asks for a reload only when the patch really wrote Claude Code's files.
+- One-command install: `.\install.ps1` (Windows) or `./install.sh` (macOS/Linux), or `npm run setup`. Options: --dry-run, --editor cursor|code|auto, --no-patch, --uninstall.
 
 ## Round 2 in short (2026-12-12)
 

@@ -801,20 +801,40 @@ function runPatcher(args, done) {
   p.on('error', e => { if (pythonMissing(e)) missing(); else once(1, e.message); });
 }
 
-async function ensurePatched() {
-  if (patchIsApplied()) return;
-  runPatcher([], async (code, out, quiet) => {
-    if (quiet) return;
+// Size and change time of the two files the patcher writes. Same before and
+// after a run means the patcher wrote nothing (it found the patch already in,
+// e.g. put there by hand a moment earlier): no reload is needed, so say nothing.
+function patchedFilesStamp(dir = claudeCodeExtDir()) {
+  if (!dir) return null;
+  try {
+    return ['webview/index.js', 'extension.js'].map(rel => {
+      const st = fs.statSync(path.join(dir, rel));
+      return `${st.size}:${st.mtimeMs}`;
+    }).join('|');
+  } catch { return null; }
+}
+
+let patcherRunner = (args, done) => runPatcher(args, done);   // tests swap this
+
+function ensurePatched() {
+  if (patchIsApplied()) return Promise.resolve('already');
+  const before = patchedFilesStamp();
+  return new Promise(resolve => patcherRunner([], async (code, out, quiet) => {
+    if (quiet) { resolve('quiet'); return; }
     if (code !== 0) {
       vscode.window.showWarningMessage(`Composer button patch failed: ${out.split('\n').pop()}`);
+      resolve('failed');
       return;
     }
+    // Nothing on disk changed: the panel already runs this patch. Stay quiet.
+    if (before !== null && patchedFilesStamp() === before) { resolve('unchanged'); return; }
+    resolve('changed');
     // A Claude Code update replaced the patched files, or this extension
     // brought newer buttons or sky: either way they were just put back.
     const pick = await vscode.window.showInformationMessage(
       'Read-aloud panel extras updated. Reload to see them.', 'Reload Window');
     if (pick) vscode.commands.executeCommand('workbench.action.reloadWindow');
-  });
+  }));
 }
 
 async function installComposerButton(alreadyConsented) {
@@ -1242,5 +1262,6 @@ module.exports = {
     checkHolder, resetHolderCheck: () => { holderChecked = false; },
     OLD_HOLDER_HINT, PY_MISSING,
     injectHash: () => injectHash, setInjectHash: x => { injectHash = x; }, computeInjectHash, patchIsApplied,
+    ensurePatched, patchedFilesStamp, setPatcherRunner: f => { patcherRunner = f; },
   },
 };

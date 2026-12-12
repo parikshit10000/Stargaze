@@ -114,6 +114,7 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[] } = {})
     return { text: 'ok' }
   })
   on('agent.report', (_, e) => ({ text: e.text }))
+  on('classic.PermissionRequest', () => ({})) // no settings hook answers: the prompt shows
   on('agent.spawn', () => {
     spawned += 1
     return state.noAgentId ? { model: 'claude-haiku-4-5' } : { model: 'claude-haiku-4-5', agentId: `agent-${spawned}` }
@@ -1127,6 +1128,57 @@ test('a turn Claude Code starts after a helper finishes goes on from the typed p
   expect(last(w).filesChanged).toBe(0)
 })
 
+test('live screen: the person answers a helper\'s prompt (busy, idle) and the finish note still goes on from the typed prompt', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'count the pictures')
+  await state($, 'busy')
+  await w.clock.advance(300)
+  const t0 = last(w).turnStartedAt as number
+  await spawn($, 'Count PNG files', 'Explore')
+  w.agents.push({ id: 'agent-1', status: 'running', taskStatus: 'running', tokenCount: 500, tokenSamples: [], label: 'Waiting' })
+  await w.clock.advance(120_000)
+  await finish($, 'answer') // "Waiting on the count."
+  await state($, 'idle')
+  await w.clock.advance(60_000) // the strip fades to "Ready · your turn · last: 2:00"
+  // The person answers the helper's prompt minutes later: the helper's own work makes the session busy, then idle.
+  await w.clock.advance(5 * 60_000)
+  await state($, 'busy')
+  await w.clock.advance(1000)
+  expect(last(w).turnStartedAt).toBe(t0) // the helper's work is not a turn of Claude's
+  await state($, 'idle')
+  await w.clock.advance(5000)
+  await $.agent.report({ agentId: 'agent-1', subagentType: 'Explore', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: '59 PNG files.' })
+  w.agents.length = 0
+  await w.clock.advance(300)
+  // The finish note (origin task-notification) starts Claude's real follow-up turn.
+  await ($ as Engine).prompt.submit({ text: '<task-notification>done</task-notification>', wait: false, origin: { kind: 'task-notification' } } as never)
+  await ($ as Engine).turn.start({ text: '<task-notification>done</task-notification>', turnId: 'turn-2' })
+  await w.clock.advance(2000)
+  expect(last(w).turnStartedAt).toBe(t0)
+  expect((await band($, 'terminal')).text).toMatch(/Reading what the helper found/)
+  await finish($, 'answer')
+  await w.clock.advance(300)
+  const took = last(w).lastTurnMs as number
+  expect(took).toBeGreaterThan(8 * 60_000) // the whole wait, not "0:02"
+})
+
+test('live screen: last turn\'s finished helper does not show on the next typed prompt', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'look around')
+  await spawn($, 'Explore the docs', 'Explore')
+  await $.agent.report({ agentId: 'agent-1', subagentType: 'Explore', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'Done.' })
+  await w.clock.advance(300)
+  await finish($, 'answer')
+  await w.clock.advance(300)
+  expect((await band($, 'desktop')).alt ?? '').toMatch(/1 helper finished/)
+  await w.clock.advance(60_000)
+  await submit($, 'now something with no helpers')
+  await w.clock.advance(300)
+  expect((await band($, 'desktop')).alt ?? '').not.toMatch(/helper/)
+})
+
 test('a turn Claude Code starts soon after a turn with no helper picks up where it left off', async ($, on) => {
   const w = world(on)
   await begin($, w)
@@ -1402,4 +1454,107 @@ test('a running helper with nothing new is not posted every 2 s', async ($, on) 
   await w.clock.advance(2000)
   expect(w.posts.length).toBe(before + 1)
   expect((last(w).helpers as { tokens: number }[])[0]?.tokens).toBe(900)
+})
+
+// ---- a helper's permission prompt (live screen, 2026-12-12)
+
+test('a helper asks for permission after Claude is Done: Needs you, then Done again with the same time', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'look at the docs')
+  await spawn($, 'Explore the docs', 'Explore')
+  w.agents.push({ id: 'agent-1', status: 'running', taskStatus: 'running', tokenCount: 100, tokenSamples: [], label: 'Explore the docs' })
+  await w.clock.advance(120_000)
+  await finish($, 'answer')
+  await w.clock.settle()
+  expect(last(w).phase).toBe('done')
+  expect((await band($, 'terminal')).text).toMatch(/Done · took 2:00/)
+
+  await w.clock.advance(3000)
+  const r = await $.classic.PermissionRequest({
+    agent_id: 'agent-1',
+    agent_type: 'Explore',
+    tool_name: 'Glob',
+    tool_input: { pattern: '**/*.md', path: 'C:/work/app/docs/preview' },
+  })
+  await w.clock.settle()
+  expect(r.decision).toBeUndefined() // observe only: never answers
+  expect(last(w)).toMatchObject({ phase: 'waiting', waitingFor: 'permission', waitingText: 'A helper asks: OK to search files?', event: 'needs-you' })
+  expect((await band($, 'terminal')).text).toMatch(/Needs you · A helper asks: OK to search files\?/)
+  expect(w.events().filter(x => x === 'needs-you')).toHaveLength(1)
+  // The helper's own card says it waits for the person (amber, still).
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const alts = async () => (await pane.findAll({ type: 'Svg' })).map((x: { props: { alt?: unknown } }) => String(x.props.alt)).join(' | ')
+  expect(await alts()).toMatch(/Needs you: OK to search files\?/)
+
+  // The person says Yes: the helper's step runs.
+  await $.tool.call({ tool: 'Glob', pattern: '**/*.md', agentId: 'agent-1' } as never)
+  await w.clock.advance(300)
+  expect(await alts()).not.toMatch(/Needs you/)
+  await pane.unmount()
+  expect(last(w).phase).toBe('done')
+  expect(last(w).waitingText).toBeUndefined()
+  expect((await band($, 'terminal')).text).toMatch(/Done · took 2:00/)
+})
+
+test('a helper prompt never sticks: its end, a busy session or 10 quiet minutes clear it', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await spawn($, 'Explore', 'Explore')
+  w.agents.push({ id: 'agent-1', status: 'running', taskStatus: 'running', tokenCount: 1, tokenSamples: [], label: 'Explore' })
+  await w.clock.advance(5000)
+  await finish($, 'answer')
+  await w.clock.settle()
+  const ask = () => $.classic.PermissionRequest({ agent_id: 'agent-1', tool_name: 'Bash', tool_input: { command: 'ls', description: 'List files' } })
+
+  // The session says busy again once it is answered.
+  await ask()
+  await state($, 'waiting', 'permission prompt')
+  await w.clock.settle()
+  expect(last(w).waitingText).toBe('A helper asks: OK to run: List files?') // the helper's words stay
+  await state($, 'busy')
+  await w.clock.advance(300)
+  expect(last(w).phase).toBe('done')
+
+  // No news at all: cleared after 10 minutes.
+  await ask()
+  await w.clock.settle()
+  expect(last(w).phase).toBe('waiting')
+  await w.clock.advance(10 * 60_000 + 1000)
+  expect(last(w).phase).not.toBe('waiting')
+
+  // The helper finishes.
+  await ask()
+  await w.clock.settle()
+  expect(last(w).phase).toBe('waiting')
+  await $.agent.report({ agentId: 'agent-1', subagentType: 'Explore', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'ok' })
+  await w.clock.advance(300)
+  expect(last(w).phase).not.toBe('waiting')
+})
+
+test('Claude\'s own permission wait works as before; its own PermissionRequest changes nothing', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'read it')
+  const gate = { open: () => {} }
+  w.state.gate = new Promise<void>(r => (gate.open = r))
+  const call = $.tool.call({ tool: 'Read', file_path: 'C:/work/app/README.md' })
+  await w.clock.advance(300)
+  await $.classic.PermissionRequest({ tool_name: 'Read', tool_input: { file_path: 'C:/work/app/README.md' } })
+  await state($, 'waiting', 'permission prompt')
+  await w.clock.settle()
+  expect(last(w)).toMatchObject({ phase: 'waiting', waitingFor: 'permission', waitingText: 'OK to read README.md?', event: 'needs-you' })
+  expect((await band($, 'terminal')).text).toMatch(/Needs you · OK to read README\.md\?/)
+  // A helper asking meanwhile does not take over Claude's own wait.
+  await $.classic.PermissionRequest({ agent_id: 'agent-7', tool_name: 'Glob', tool_input: {} })
+  await w.clock.settle()
+  expect(last(w).waitingText).toBe('OK to read README.md?')
+  gate.open()
+  w.state.gate = undefined
+  await state($, 'busy')
+  await call
+  await w.clock.advance(300)
+  expect(last(w).phase).toBe('working')
+  expect(w.events().filter(x => x === 'needs-you')).toHaveLength(1)
 })

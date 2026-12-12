@@ -41,6 +41,8 @@ const ROOM_PCT = 85
 const FOUND_MAX = 70
 // A turn Claude Code starts by itself this soon after the last one ended goes on from it.
 const CONTINUE_MS = 10 * 60_000
+// A helper's permission prompt shows as Needs you at most this long with no news.
+const HELPER_ASK_MAX_MS = 10 * 60_000
 
 const INITIAL: LiveState = {
   phase: 'idle',
@@ -491,6 +493,9 @@ const listTokens = new Set<string>()
 let freshNext = false
 // When a helper last finished (ms): a turn after it reads what it found.
 let helperDoneAt = 0
+// A helper's permission prompt the strip shows as Needs you (classic.PermissionRequest).
+let helperAsk: { agentId: string; text: string; since: number } | undefined
+let helperAskTimer: Timer | undefined
 
 async function now($: E$): Promise<number> {
   try {
@@ -619,11 +624,21 @@ async function post($: E$, event?: LiveEvent): Promise<void> {
   }
 }
 
-/** Keep the band's helper counts in step with the list; writes only on a change. */
+/**
+ * Keep the band's helper counts in step with the list; writes only on a change.
+ * "N helpers done" counts this turn's helpers only (seen live: "1 helper done"
+ * stayed on a later prompt that used none). Running ones always count.
+ */
 async function syncCounts($: E$): Promise<void> {
   const list = await read($, helpers)
+  let since = 0
+  try {
+    since = (await read($, live)).turnStartedAt ?? 0
+  } catch {
+    since = 0
+  }
   const running = list.filter(x => x.status === 'running').length
-  const total = list.length
+  const total = list.filter(x => x.status === 'running' || x.startedAt >= since).length
   await update($, counts, c => (c.running === running && c.total === total ? c : { running, total }))
 }
 
@@ -893,6 +908,7 @@ async function refreshHelpers($: E$): Promise<void> {
     helperDoneAt = await now($).catch(() => helperDoneAt)
     await syncCounts($)
   }
+  if (helperAsk && ended.has(helperAsk.agentId)) await endHelperAsk($)
   for (const _id of ended) await post($, 'helper-done')
   const list = await read($, helpers)
   const tracked = list.filter(x => x.status === 'running')
@@ -974,9 +990,70 @@ export function continuePhrase(s: LiveState, list: Helper[], at: number, doneAt 
   return finished ? 'Reading what the helper found' : 'Picking up where it left off'
 }
 
+function dropHelperAsk(): void {
+  helperAsk = undefined
+  helperAskTimer?.cancel()
+  helperAskTimer = undefined
+}
+
+/**
+ * A helper asks the person (a permission prompt), even after Claude's own turn
+ * is Done: Needs you, as a main wait. Not over a wait already shown.
+ */
+async function askFromHelper($: E$, ask: { agentId: string; text: string; since: number }): Promise<boolean> {
+  let isNew = false
+  await update($, live, (s): LiveState => {
+    // Claude's own wait shows first. One that began after Done or idle is not
+    // Claude's own (its session.state came before this): the helper's words win.
+    if (s.phase === 'waiting' && helperAsk === undefined && s.beforeWait !== 'done' && s.beforeWait !== 'idle') return s
+    isNew = s.phase !== 'waiting'
+    return {
+      ...s,
+      phase: 'waiting',
+      waitingFor: 'permission',
+      waitingText: ask.text,
+      waitingSince: s.phase === 'waiting' ? s.waitingSince ?? ask.since : ask.since,
+      beforeWait: s.phase === 'waiting' ? s.beforeWait : s.phase,
+      touched: true,
+    }
+  })
+  const s = await read($, live)
+  if (s.phase !== 'waiting' || s.waitingText !== ask.text) return false
+  helperAsk = ask // the newest helper prompt: its answer ends the wait
+  helperAskTimer?.cancel()
+  helperAskTimer = $.clock.after(HELPER_ASK_MAX_MS, () => void endHelperAsk($).catch(() => {})) // never stuck
+  syncTick($, 'waiting')
+  if (isNew) waitLater($, ask.since)
+  await post($, isNew ? 'needs-you' : undefined)
+  return true
+}
+
+/** The helper's prompt is answered (or gone): back to what the strip showed before, Done with its same time. */
+async function endHelperAsk($: E$, agentId?: string): Promise<boolean> {
+  if (!helperAsk || (agentId !== undefined && helperAsk.agentId !== agentId)) return false
+  dropHelperAsk()
+  let back = undefined as Phase | undefined
+  await update($, live, (s): LiveState => {
+    if (s.phase !== 'waiting') return s
+    back = s.beforeWait === undefined || s.beforeWait === 'waiting' ? 'idle' : s.beforeWait
+    return { ...s, phase: back, waitingFor: undefined, waitingText: undefined, waitingSince: undefined, beforeWait: undefined }
+  })
+  if (back === undefined) return false
+  stopWaitTimer()
+  syncTick($, back)
+  if (back === 'done') {
+    const s = await read($, live)
+    fadeLater($, s.turn)
+    stillLater($, s.turn)
+  }
+  await post($)
+  return true
+}
+
 /** A new turn of Claude's: the timer starts, the trail starts at Think. */
 async function startTurn($: E$, text: string | undefined, fresh = text !== undefined): Promise<void> {
   const at = await now($)
+  dropHelperAsk() // a new turn shows Claude's own work
   for (const t of [fadeTimer, idleTimer, stillTimer, stopTimer, waitTimer, dozeTimer]) t?.cancel()
   fadeTimer = idleTimer = stillTimer = stopTimer = waitTimer = dozeTimer = undefined
   dropHeld()
@@ -1004,7 +1081,7 @@ async function startTurn($: E$, text: string | undefined, fresh = text !== undef
         nowAt: at,
         stopped: undefined,
         beforeWait: undefined,
-        lastTurnMs: undefined,
+        // lastTurnMs stays: if this goes-on turn ends with no answer, the last time is kept (turn.complete sets the full span)
         step: 'think',
         errorText: undefined,
         tasks: allDone(s.tasks) ? null : s.tasks,
@@ -1036,6 +1113,7 @@ async function startTurn($: E$, text: string | undefined, fresh = text !== undef
       turn: s.turn + 1,
     }
   })
+  await syncCounts($).catch(() => {}) // last turn's finished helpers drop off the chip
   syncTick($, 'thinking')
   await post($)
 }
@@ -1076,6 +1154,7 @@ export const register: Register = on => {
     canCompact = undefined
     compactAsk = undefined
     if (contextPct !== null && contextPct >= ROOM_PCT) await checkCompact($).catch(() => {})
+    dropHelperAsk()
     await update($, live, (): LiveState => ({ ...INITIAL, contextPct }))
     await update($, helpers, () => [])
     await update($, counts, () => ({ running: 0, total: 0 }))
@@ -1111,6 +1190,7 @@ export const register: Register = on => {
         canCompact = undefined
         compactAsk = undefined
         owedLeft = OWED_MAX // the process goes on as a new session
+        dropHelperAsk()
         await update($, live, (s): LiveState => ({ ...INITIAL, contextPct: s.contextPct }))
         await update($, helpers, () => [])
         await update($, counts, () => ({ running: 0, total: 0 }))
@@ -1201,7 +1281,7 @@ export const register: Register = on => {
             ...s,
             phase: 'waiting',
             waitingFor,
-            waitingText: asked,
+            waitingText: helperAsk !== undefined && s.phase === 'waiting' ? s.waitingText : asked, // a helper's prompt keeps its words
             waitingSince: s.phase === 'waiting' ? s.waitingSince ?? at : at,
             beforeWait: s.phase === 'waiting' ? s.beforeWait : s.phase,
             turnStartedAt: s.turnStartedAt ?? null,
@@ -1211,6 +1291,8 @@ export const register: Register = on => {
         syncTick($, 'waiting')
         if (isNew) waitLater($, at)
         await post($, isNew ? 'needs-you' : undefined)
+      } else if (e.status === 'busy' && (await endHelperAsk($))) {
+        // a helper's prompt was answered: the strip is back as it was (Done stays Done)
       } else if (e.status === 'busy') {
         const s = await read($, live)
         if (s.phase === 'waiting') {
@@ -1226,12 +1308,16 @@ export const register: Register = on => {
           stopWaitTimer()
           syncTick($, back)
           await post($)
-        } else if (!isActive(s.phase)) {
+        } else if (!isActive(s.phase) && !(await read($, helpers)).some(h => h.status === 'running')) {
+          // Busy with no turn shown: a turn with no prompt.submit. While a helper
+          // runs, busy can be the helper's own work (after the person answered
+          // its prompt): Claude's real turn still comes through turn.start.
           await startTurn($, undefined)
         }
       } else {
         // idle: turn.complete settles the phase; if it never comes (a command
         // that ran no model turn), go quiet after a short grace.
+        await endHelperAsk($) // a helper's prompt is over too
         const s = await read($, live)
         if (isActive(s.phase)) {
           const turn = s.turn
@@ -1301,6 +1387,7 @@ export const register: Register = on => {
     const mine = isMain ? { tool, input } : undefined
     if (mine) pending = mine
     try {
+      if (!isMain) await endHelperAsk($, e.agentId) // the helper goes on: its prompt was answered
       const step = stepOf(tool)
       const at = await now($)
       const path =
@@ -1378,6 +1465,7 @@ export const register: Register = on => {
     }
 
     try {
+      if (!isMain) await endHelperAsk($, e.agentId) // the asked step ran or was refused: answered
       if (ran.deny === undefined && ran.isError === true) {
         const text = snagText(tool, input) // plain words, never the tool's name
         await update($, live, (s): LiveState => ({ ...s, errorText: text }))
@@ -1411,6 +1499,25 @@ export const register: Register = on => {
       // the result goes back as it came
     }
     return ran
+  }).catch(($, e, next) => next(e)) // observe only: a failure here never blocks the event
+
+  // A helper (an event with agent_id) asks for permission: the person blocks
+  // the work now, even after Claude's own turn is Done. Observe only: the
+  // request goes on first and is never answered here.
+  on('classic.PermissionRequest', async ($, e, next) => {
+    const r = await next(e)
+    try {
+      const agentId = e.agent_id
+      // Answered below (a settings hook or mod): no prompt shows.
+      if (typeof agentId === 'string' && agentId !== '' && r?.decision === undefined && r?.block === undefined) {
+        const input = e.tool_input !== null && typeof e.tool_input === 'object' ? (e.tool_input as Record<string, unknown>) : {}
+        const asked = waitPhrase(String(e.tool_name), input, 'permission') ?? 'OK to go ahead?'
+        await askFromHelper($, { agentId, text: `A helper asks: ${asked}`, since: await now($) })
+      }
+    } catch {
+      // the request goes on whatever happens here
+    }
+    return r
   }).catch(($, e, next) => next(e)) // observe only: a failure here never blocks the event
 
   on('agent.spawn', async ($, e, next) => {
@@ -1452,6 +1559,7 @@ export const register: Register = on => {
 
   on('agent.report', async ($, e, next) => {
     try {
+      await endHelperAsk($, e.agentId) // a helper that finished asks nothing more
       const at = await now($)
       const status: HelperStatus = e.status === 'completed' ? 'done' : e.status
       // What it found, for its card only (never posted).
@@ -1509,6 +1617,8 @@ export const register: Register = on => {
         idleTimer?.cancel()
         idleTimer = undefined
         pending = undefined
+        const asking = helperAsk
+        dropHelperAsk()
         dropHeld()
         stopWaitTimer()
         await closeUnreported($).catch(() => {})
@@ -1536,6 +1646,8 @@ export const register: Register = on => {
           fadeLater($, s.turn)
           stillLater($, s.turn)
           await post($, isAllDone ? 'tasks-done' : 'reply-done')
+          // A helper's prompt is still up: Needs you again, Done shows once it is answered.
+          if (asking) await askFromHelper($, asking)
         } else if (e.reason === 'aborted') {
           // The person pressed Stop: that is their choice, not a failure.
           // A calm grey idle, no event (no red wash, no status-bar cue).
@@ -1659,8 +1771,15 @@ export const register: Register = on => {
     // one runs, the one-second tick redraws the pane so the clock moves even
     // when its tokens do not. Finished cards come out byte for byte the same.
     if (list.some(x => x.status === 'running')) await read($, tick)
+    // A helper waiting on the person's answer: its card says so (amber, still).
+    // Reading the strip state redraws the pane when that wait starts or ends.
+    const ask = (await read($, live)).phase === 'waiting' ? helperAsk : undefined
+    const cardOf = <T extends { status: string; id: string; agentId?: string }>(x: T): T =>
+      ask && x.status === 'running' && (x.agentId ?? x.id) === ask.agentId
+        ? { ...x, waiting: true, waitingText: ask.text.replace(/^A helper asks: /, '') }
+        : x
     const at = await now($)
-    const shown = [...list].reverse().slice(0, MAX_CARDS)
+    const shown = [...list].reverse().slice(0, MAX_CARDS).map(cardOf)
 
     if (e.surface === 'terminal') {
       const { Box, Text } = $.ui.resolve(e)
@@ -1679,6 +1798,7 @@ export const register: Register = on => {
               {x.title} · {shortModel(x.model)} · {fmtClock((x.endedAt ?? at) - x.startedAt)} · {fmtTokens(x.tokens)} tokens ·{' '}
               {word[x.status]}
               {x.status !== 'running' && x.found ? ` · ${x.found}` : ''}
+              {'waiting' in x && x.waiting ? ' · needs you' : ''}
             </Text>
           ))}
         </Box>
@@ -1694,7 +1814,7 @@ export const register: Register = on => {
         </Box>
       )
     }
-    const header = helpersHeaderSvg(list, { width })
+    const header = helpersHeaderSvg(list.map(cardOf), { width })
     return (
       <Box flexDirection="column">
         <Svg source={header.svg} alt={header.alt} />

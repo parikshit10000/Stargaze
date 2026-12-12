@@ -87,6 +87,7 @@ function allOutputs() {
   for (const r of ROLES) for (const s of STATUSES) for (const w of [280, 480, 900]) out.push([`card ${r}/${s} @${w}`, helperCardSvg(helper({ role: r, status: s, endedAt: NOW - 1000 }), { width: w, now: NOW })])
   for (const s of STATUSES) for (const w of [280, 480, 900]) out.push([`card found ${s} @${w}`, helperCardSvg(helper({ status: s, endedAt: NOW - 1000, found: s === 'done' ? '3 bugs in the parser' : 'Stopped early' }), { width: w, now: NOW })])
   for (const w of [280, 480, 900]) out.push([`card moving @${w}`, helperCardSvg(helper(), { width: w, now: NOW, moving: true })])
+  for (const w of [280, 480, 900]) out.push([`card waiting @${w}`, helperCardSvg(helper({ waiting: true, waitingText: 'OK to search files?' }), { width: w, now: NOW })])
   out.push(['header 0', helpersHeaderSvg([], { width: 320 })])
   out.push(['header 5', helpersHeaderSvg(ROLES.slice(0, 5).map((r, i) => helper({ id: `h${i}`, role: r, status: STATUSES[i % 4] })), { width: 480 })])
   out.push(['strip nasty', stripSvg(S({ phase: 'error', errorText: NASTY, tasks: [T(NASTY, 'in_progress')] }), { width: 480 })])
@@ -555,13 +556,13 @@ check('idle receipt: stays until you come back', () => {
 // (round 2 on purpose: idle is awake, the clock gained an hours column, a done trail is one bar)
 check('today\'s look unchanged where nothing new was given', () => {
   const GOLDEN = {
-    'idle@320': '5c05b5d72c16aa74', 'idle@480': '6f4da200e7c254d0', 'idle@800': '65e7aecf3953660a',
-    'badIdle@320': '313500f3c64d42fc', 'badIdle@480': '337d4940a8deb773', 'badIdle@800': '8706bda5102ad293',
-    'permission@320': '16fc54377a4e095e', 'permission@480': '1c1be3f633187f31', 'permission@800': '80d424187c8735fc',
-    'question@320': '6d74bc1a94a92cab', 'question@480': '21365b09f036a257', 'question@800': '985b0854459eb695',
-    'other@320': 'c447ca7cca13da1e', 'other@480': '7cb52c64ed16fbb5', 'other@800': 'b5a577fca196820a',
-    'trail@320': 'e9a9dd1b972932e6', 'trail@480': '59f270e091851933', 'trail@800': '0670375ef1409513',
-    'doneTrail@320': '7589b36a60d0e999', 'doneTrail@480': 'a051f6d55926c152', 'doneTrail@800': 'fe9d8c458c7574a4',
+    'idle@320': 'a417869bfdebad72', 'idle@480': 'ff21efcb2b299dda', 'idle@800': '8348adabd578b9bb',
+    'badIdle@320': '63169487306a779e', 'badIdle@480': '3437fca306a111a6', 'badIdle@800': '7ab90bf595b5096e',
+    'permission@320': '54c171a8f43ae304', 'permission@480': 'ba36162c6f9627cb', 'permission@800': '30b572102fed872f',
+    'question@320': '3d74251dc620ec1b', 'question@480': 'c480b8e029915d21', 'question@800': '60f1718f772c3404',
+    'other@320': '9b1396ecfb458a84', 'other@480': '15642ab0b285811e', 'other@800': 'b84a85d5f4662e08',
+    'trail@320': '70a7daa529e07a8a', 'trail@480': 'e4bb30778a48c1d3', 'trail@800': '93db3b8aaaa9bb8b',
+    'doneTrail@320': 'fb7b04b20e35e557', 'doneTrail@480': 'bf1aac59de37e3c5', 'doneTrail@800': 'c449cfe6c0341a35',
   }
   for (const [k, want] of Object.entries(GOLDEN)) {
     const [name, w] = k.split('@')
@@ -770,7 +771,8 @@ check('chat chip with a pixel weather icon', () => {
   const n46 = stripSvg(MODELS.chat46, { width: 320 }).svg
   assert.ok(n46.includes('>2 helpers<') && !n46.includes('>Chat '), '320, helpers running: only the helpers chip')
   assert.ok(!stripSvg({ ...MODELS.chat46, contextPct: 93 }, { width: 320 }).svg.includes('>Chat '), 'even when nearly full')
-  const solo = stripSvg({ ...MODELS.chat82, helpers: { running: 0, total: 2 } }, { width: 320 }).svg
+  // (working: at 320 the thinking crab's dots need the room, so a thinking strip keeps the clear gap and drops the chip)
+  const solo = stripSvg({ ...MODELS.chat82, phase: 'working', step: 'read', helpers: { running: 0, total: 2 } }, { width: 320 }).svg
   assert.ok(solo.includes('>Chat 82% full<') && !solo.includes('helpers done'), '320, none running, 70% or more: the chat chip')
   assert.ok(!stripSvg({ ...MODELS.chat82, contextPct: 69 }, { width: 320 }).svg.includes('>Chat '), 'under 70% on a narrow strip: no chat chip')
   // still: no motion added
@@ -836,6 +838,97 @@ check('gallery shows the round 2 states', () => {
   for (const id of ['waiting-narrow', 'waiting-still', 'working-snag', 'chat-46', 'chat-82', 'chat-93', 'ready-awake', 'ready-dozing', 'working-hour', 'done-trail', 'cards-found', 'cards-moving']) {
     assert.ok(src.includes(id), `gallery has ${id}`)
   }
+})
+
+// ---- round 3: a helper blocked on the person reads "Needs you", calm and still
+check('waiting helper card: Needs you, amber, still', () => {
+  const opts = { width: 480, now: NOW - 42000 + 116000 }
+  const r = helperCardSvg(helper({ waiting: true, waitingText: 'OK to search files?', activity: 'Searching files' }), opts)
+  assert.ok(r.svg.includes('>Needs you</tspan>') && r.svg.includes('> · OK to search files?</tspan>'), 'line 2: Needs you · <what>')
+  assert.ok(r.svg.includes('#E8A945'), 'amber, the Needs-you colour')
+  assert.ok(r.svg.includes('>1:56 · 12k tokens · ~$0.03<'), 'the clock as plain text on line 3')
+  assert.ok(!r.svg.includes('Searching files'), 'no busy activity line')
+  assert.ok(!PANEL_MOVING.test(r.svg), 'a still picture')
+  assert.ok(r.svg.includes('<rect x="18" y="75" width="') && r.svg.includes('fill="#E8A945"/>') && r.svg.includes('stroke="#E8A945" stroke-opacity=".45"'), 'amber pill and dotted rest')
+  assert.ok(r.svg.includes('shape-rendering="crispEdges" fill="#3A2606"'), 'pixel "!" badge')
+  assert.ok(r.alt.includes('Needs you: OK to search files? 1:56 so far.') && !r.alt.includes('Working') && !r.alt.includes('Now:'), r.alt)
+  // still even when the moving card is asked for
+  const m = helperCardSvg(helper({ waiting: true }), { width: 480, now: NOW, moving: true })
+  assert.ok(!PANEL_MOVING.test(m.svg) && !m.svg.includes('class="hsh"'), 'moving: true stays still while waiting')
+  assert.ok(m.svg.includes('> · approve a step</tspan>'), 'default words')
+  for (const w of [280, 320, 900]) {
+    const c = helperCardSvg(helper({ waiting: true, waitingText: 'OK to run a very long command that goes on and on past the edge of the card?' }), { width: w, now: NOW })
+    assert.ok(!PANEL_MOVING.test(c.svg) && c.svg.includes('>Needs you</tspan>'), `@${w}`)
+  }
+  // finished helpers ignore the flag; nasty words are escaped
+  const d = helperCardSvg(helper({ status: 'done', endedAt: NOW - 1000, waiting: true }), { width: 480, now: NOW })
+  assert.equal(d.svg, helperCardSvg(helper({ status: 'done', endedAt: NOW - 1000 }), { width: 480, now: NOW }).svg, 'done card unchanged')
+  const n = helperCardSvg(helper({ waiting: true, waitingText: NASTY }), { width: 480, now: NOW }).svg
+  assert.ok(!n.includes('<script') && !n.includes('\\'), 'escaped')
+})
+
+check('waiting: absent or false is today\'s look, byte for byte', () => {
+  const GOLD = {
+    'run@280': '93951ff11647768e', 'run@320': 'c0302d6e373ba405', 'run@480': 'b686b07fa9a5ed6c', 'run@900': '9d01403b4447d0ec',
+    'moving@280': '6cf8976a1f8984ba', 'moving@480': '15ed520e91dff625',
+    'header@280': '222cd891be75d832', 'header@320': '201e84081a8ef7d7', 'header@480': 'bc7b2264b5cddd50', 'header@900': '59a7b3936f7a676e',
+  }
+  const hash = (r) => createHash('sha256').update(r.svg + '\n' + r.alt).digest('hex').slice(0, 16)
+  for (const extra of [{}, { waiting: false, waitingText: 'ignored' }]) {
+    for (const [k, want] of Object.entries(GOLD)) {
+      const [kind, w] = k.split('@')
+      const width = Number(w)
+      const r = kind === 'run' ? helperCardSvg(helper({ activity: 'Reading src/a.ts', ...extra }), { width, now: NOW })
+        : kind === 'moving' ? helperCardSvg(helper(extra), { width, now: NOW, moving: true })
+          : helpersHeaderSvg([helper(extra), helper({ id: 'h2', status: 'done', role: 'tester' })], { width })
+      assert.equal(hash(r), want, `${k} changed`)
+    }
+  }
+})
+
+check('helpers header says "1 needs you"', () => {
+  const list = [helper({ waiting: true }), helper({ id: 'h2' }), helper({ id: 'h3', status: 'done' })]
+  const r = helpersHeaderSvg(list, { width: 480 })
+  assert.ok(r.svg.includes('1 needs you · 1 working · 1 done'), 'counted first')
+  assert.equal(r.alt, 'Helpers: 1 needs you, 1 working, 1 done')
+  assert.ok(r.svg.includes('fill="#E8A945"') && !PANEL_MOVING.test(r.svg), 'amber dot, still')
+  const two = helpersHeaderSvg([helper({ waiting: true }), helper({ id: 'h2', waiting: true })], { width: 480 })
+  assert.ok(two.svg.includes('2 need you') && !two.svg.includes('working'), 'plural, none left working')
+})
+
+check('gallery shows the waiting helper card', () => {
+  const src = readFileSync(join(here, '..', 'tools', 'preview.mjs'), 'utf8')
+  assert.ok(src.includes('cards-waiting'), 'gallery has cards-waiting')
+})
+
+// ---- overlap: the crab stands on the bar and keeps clear of words, chips and flags
+check('no overlaps: crab on the bar, 8 px clear of words and chips, every state and width', () => {
+  const cut = (a, b, gap = 0) => a.x0 < b.x1 + gap && b.x0 < a.x1 + gap && a.y0 < b.y1 + gap && b.y0 < a.y1 + gap
+  const extra = [
+    S({ phase: 'waiting', waitingFor: 'permission', waitingText: 'OK to read README.md?', waitingSince: NOW - 90000, helpers: { running: 1, total: 1 } }),
+    S({ phase: 'working', tasks: Array.from({ length: 12 }, (_, i) => ({ label: `Task ${i + 1}`, status: i < 5 ? 'completed' : i === 5 ? 'in_progress' : 'pending' })), helpers: { running: 2, total: 2 } }),
+    S({ phase: 'done', lastTurnMs: 5000, filesChanged: 2, changedFiles: ['a.js', 'b.js'], helpers: { running: 0, total: 1 } }),
+    S({ phase: 'thinking', step: 'think', stepsSeen: ['think'], helpers: { running: 1, total: 1 }, contextPct: 82, chatChip: true }),
+  ]
+  const models = [...Object.values(MODELS), ...extra]
+  let seen = 0
+  for (const m of models) {
+    for (const w of [280, 320, 480, 800, 1000]) {
+      const boxes = []
+      stripSvg(m, { width: w, boxes })
+      const crab = boxes.find((b) => b.kind === 'crab')
+      assert.ok(crab, 'the crab has a box')
+      seen++
+      const at = `${m.phase}${m.waitingText ? ' (asked)' : ''} @${w}`
+      for (const b of boxes) {
+        if (b.kind === 'text' || b.kind === 'chip') assert.ok(!cut(crab, b, 8), `crab within 8 px of ${b.kind} ${at}: ${JSON.stringify([crab, b])}`)
+        if (b.kind === 'flag') assert.ok(!cut(crab, b), `crab covers a flag ${at}`)
+        if (b.kind === 'bar') assert.ok(crab.y1 <= b.y0 + 0.01 && crab.y1 >= b.y0 - 0.01, `crab's feet on the bar's top edge ${at}`)
+      }
+      assert.ok(crab.x0 >= 0 && crab.x1 <= w && crab.y0 >= 5, `crab inside the strip ${at}`)
+    }
+  }
+  assert.ok(seen > 100, 'many states checked')
 })
 
 // ---- robustness: bad input never throws

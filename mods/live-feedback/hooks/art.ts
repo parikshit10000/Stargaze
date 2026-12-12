@@ -668,7 +668,25 @@ function sidOf(session: unknown): string {
   return typeof session === 'string' ? session.replace(/[^A-Za-z0-9-]/g, '').slice(0, 40) : ''
 }
 
-export function stripSvg(m: StripModel, o: { width: number }): Out {
+/** A drawn part's box in strip pixels (for the overlap tests; the mod does not need it). */
+export type Box = { kind: 'text' | 'chip' | 'crab' | 'bar' | 'flag'; x0: number; y0: number; x1: number; y1: number }
+/** Clear space kept between the crab (with its sign or dots) and any words or chip. */
+const CLEAR = 12
+
+/** How far the crab's picture reaches past its 12 x 8 grid, per pose (sign, dots, crown, sway). */
+function crabBox(pose: Pose, cx: number, cy: number, p: number, swaying: boolean): Box {
+  const s = swaying ? 2 : 0
+  let top = cy
+  let right = cx + 12 * p
+  if (pose === 'waiting' || pose === 'error' || pose === 'stopped') { top = cy + 2 * p - 13.6; right = cx + 12 * p + 11.6 }
+  if (pose === 'thinking') { top = cy - 1.8 * p - 2.7; right = cx + 12 * p + 15.7 }
+  if (pose === 'asleep') { top = cy + 1.4 * p - 10; right = cx + 12 * p + 12 }
+  if (pose === 'done') top = cy - p
+  return { kind: 'crab', x0: cx - s, y0: top, x1: right + s, y1: cy + 8 * p }
+}
+
+export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Out {
+  const boxes: Box[] = Array.isArray(o?.boxes) ? o.boxes : []
   const W = clampW(o?.width)
   const mm = (m ?? {}) as Partial<StripModel>
   const phase: Phase = PHASES.includes(mm.phase as Phase) ? (mm.phase as Phase) : 'idle'
@@ -824,7 +842,14 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
   const sepW1 = textWidth(sep, fs1)
   // room kept for the clock: the width it grows into within the hour, or its real width past one
   const timerW = inlineTimer ? Math.max(4 * 0.539 * fs1 + 0.217 * fs1, timerWidth(elapsed, fs1)) : 0
-  const slot = 12 * p + 16
+  // The crab's slot on line 1: its reach (grid, sign or dots) plus clear space
+  // on the words' side. The chip side keeps its own 10 px plus CLEAR below.
+  // The crab's pose is known up front, so its reach is too (2 px spare).
+  const idlePose: Pose = stopped ? 'stopped' : bad ? 'sad' : mm.dozing === true ? 'asleep' : 'listening'
+  const pose: Pose = phase === 'idle' ? idlePose : bad ? 'sad' : phase === 'thinking' ? 'thinking' : phase === 'working' ? 'working' : phase === 'waiting' ? 'waiting' : phase === 'done' ? 'done' : 'error'
+  const swaying = phase === 'working' && !bad
+  const reach = crabBox(pose, 0, 0, p, swaying).x1 + 2
+  const slot = reach + CLEAR
   const needText = textWidth(title, fs1, true) + (detail ? sepW1 + textWidth(detail, fs1) : 0) + (inlineTimer ? sepW1 + timerW : 0)
   const iconP = 1.5
   const crabIcon = `<g shape-rendering="crispEdges">${pixels(ROWS.stand ?? [], 0, crabPalette(CRAB_ORANGE), iconP)}</g>`
@@ -883,13 +908,15 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
     line1 += '</text>'
   }
   const textEnd = x0 + used
+  if (used > 0) boxes.push({ kind: 'text', x0, y0: y1 - fs1 * 0.75, x1: textEnd, y1: y1 + fs1 * 0.25 })
+  if (chips.length) boxes.push({ kind: 'chip', x0: right + 10, y0: y1 - fs1 * 0.33 - 12, x1: x1, y1: y1 - fs1 * 0.33 + 12 })
 
   // ---- idle: one quiet line, the crab awake at the right (asleep only when dozing)
   if (idle) {
-    const pose: Pose = stopped ? 'stopped' : bad ? 'sad' : mm.dozing === true ? 'asleep' : 'listening'
-    const cx = Math.max(textEnd + 10, right - slot + 2)
+    const cx = Math.max(textEnd + CLEAR, right - reach)
     // the standing crab (stopped) sits a little lower so its sign clears the top edge
     const cy = H - M - (stopped ? 4 : 6) - 8 * p
+    boxes.push(crabBox(pose, cx, cy, p, false))
     body += line1 + chipSvg + `<g transform="translate(${n2(cx)},${n2(cy)})">${crab(pose, CRAB_ORANGE, p, null, false)}</g>`
     return { svg: doc(W, H, defs, css, body), alt, height: H }
   }
@@ -982,22 +1009,28 @@ export function stripSvg(m: StripModel, o: { width: number }): Out {
       `<circle cx="${n2(tipX)}" cy="${n2(ty)}" r="${n2(rr + 1)}" fill="${lighten(col, 0.6)}"/>`
     lead = tipX
   }
-  // a small flag planted at each finished segment's end (kept short, clear of line 1)
-  let flags = ''
-  for (const fx of flagAt) {
-    flags += `<rect x="${n2(fx - 1.6)}" y="${n2(barY - 6.5)}" width="1.2" height="7" fill="${INK2}" fill-opacity=".85"/>` +
-      `<path d="M${n2(fx - 0.6)} ${n2(barY - 6.5)}l4.4 1.8l-4.4 1.8z" fill="${lighten(col, 0.35)}"/>`
-  }
 
   // ---- crab on the leading edge, never over text
-  const pose: Pose = bad ? 'sad' : phase === 'thinking' ? 'thinking' : phase === 'working' ? 'working' : phase === 'waiting' ? 'waiting' : phase === 'done' ? 'done' : 'error'
   const crabW = 12 * p
-  const lo = textEnd + 10
-  const hi = right - (slot - 2)
+  // clear of the words on the left, of the chips (or the strip's edge) on the right
+  const lo = textEnd + CLEAR
+  const hi = right - reach
   let cx = lead - crabW / 2
   cx = clamp(cx, x0 - 2, x1 - crabW + 2)
   cx = clamp(cx, lo, Math.max(lo, hi))
-  const cy = barY + 1 - 8 * p
+  // feet on the bar's top edge: the crab stands on it, never over it
+  const cy = barY - 8 * p
+  const cb = crabBox(pose, cx, cy, p, swaying)
+  boxes.push(cb, { kind: 'bar', x0, y0: barY, x1, y1: barY + barH })
+  // a small flag planted at each finished segment's end (kept short, clear of
+  // line 1); none under the crab: where it stands already marks the place
+  let flags = ''
+  for (const fx of flagAt) {
+    if (fx + 3.8 > cb.x0 - 3 && fx - 1.6 < cb.x1 + 3) continue
+    flags += `<rect x="${n2(fx - 1.6)}" y="${n2(barY - 6.5)}" width="1.2" height="7" fill="${INK2}" fill-opacity=".85"/>` +
+      `<path d="M${n2(fx - 0.6)} ${n2(barY - 6.5)}l4.4 1.8l-4.4 1.8z" fill="${lighten(col, 0.35)}"/>`
+    boxes.push({ kind: 'flag', x0: fx - 1.6, y0: barY - 6.5, x1: fx + 3.8, y1: barY + 0.5 })
+  }
   // The Done hop and confetti play once, as the turn ends. A later redraw
   // (a helper finishing, say) draws the still, crowned crab instead.
   const lastMs = mm.lastTurnMs
@@ -1140,6 +1173,17 @@ function sparkline(x: number, y: number, w: number, h: number, samples: number[]
     `<circle cx="${n2(last[0])}" cy="${n2(last[1])}" r="2.2" fill="${lighten(col, 0.3)}"/>`
 }
 
+/** The Needs-you amber of the strip, for a helper blocked on the person. */
+const NEEDS_YOU = '#E8A945'
+/** Small amber badge with a pixel "!": a running helper waits for the person. Still, no motion. */
+function needsBadge(cx: number, cy: number, r = 7.5): string {
+  const k = r / 7.5
+  const c = 2 * k
+  return `<circle cx="${n2(cx)}" cy="${n2(cy)}" r="${n2(r)}" fill="${NEEDS_YOU}" stroke="${GLASS}" stroke-width="2"/>` +
+    `<g shape-rendering="crispEdges" fill="#3A2606"><rect x="${n2(cx - c / 2)}" y="${n2(cy - 2.5 * c)}" width="${n2(c)}" height="${n2(3 * c)}"/>` +
+    `<rect x="${n2(cx - c / 2)}" y="${n2(cy + 1 * c)}" width="${n2(c)}" height="${n2(c)}"/></g>`
+}
+
 /** Small status badge: tick (done), x (failed), square (stopped). */
 function badge(cx: number, cy: number, st: HelperStatus, r = 7.5): string {
   if (st === 'running') return ''
@@ -1166,8 +1210,11 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
   const hx = (x ?? {}) as Partial<Helper>
   const role = roleOf(hx.role)
   const st = statusOf(hx.status)
+  // a running helper blocked on the person: calm amber "Needs you", never moving
+  const waiting = st === 'running' && hx.waiting === true
+  const waitText = waiting ? clean(hx.waitingText, 160) || 'approve a step' : ''
   const rc = ROLE_COLOURS[role]
-  const stCol = st === 'done' ? STATE_COLOURS.done : st === 'failed' ? STATE_COLOURS.error : st === 'stopped' ? STATE_COLOURS.idle : rc
+  const stCol = waiting ? NEEDS_YOU : st === 'done' ? STATE_COLOURS.done : st === 'failed' ? STATE_COLOURS.error : st === 'stopped' ? STATE_COLOURS.idle : rc
   const title = clean(hx.title, 200) || 'Helper'
   const now = num(o?.now)
   const started = num(hx.startedAt, now)
@@ -1180,7 +1227,7 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
   const samples = Array.isArray(hx.samples) ? hx.samples.map((s) => num(s)) : []
   // what the helper found (done: "Found: ..."; failed or stopped: as given, "Stopped early")
   const found = st === 'running' ? '' : clean(hx.found, 300)
-  const moving = o?.moving === true && st === 'running'
+  const moving = o?.moving === true && st === 'running' && !waiting
 
   const M = 4
   const p = 3
@@ -1211,7 +1258,7 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
   const still = crab(pose, rc, p, role === 'general' ? null : role, false, false)
   body += `<g transform="translate(${ax},${crabTop})">${moving ? `<g class="bob">${still}</g>` : still}</g>`
   // the badge sits on the halo's lower right, off the crab and clear of the text
-  body += badge(ax + 12 * p + 6, crabTop + 8 * p - 2, st, 7)
+  body += waiting ? needsBadge(ax + 12 * p + 6, crabTop + 8 * p - 2, 7) : badge(ax + 12 * p + 6, crabTop + 8 * p - 2, st, 7)
 
   // line 1: title
   body += `<text x="${tx}" y="${y1}" font-size="${fs}" class="b" fill="${INK}">${esc(fit(title, fs, true, xr - tx))}</text>`
@@ -1249,6 +1296,19 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
       else break
     }
     body += `<text x="${n2(cx3)}" y="${y3}" font-size="${fs2}" fill="${INK3}">${esc(fit(line, fs2, false, sx - 10 - cx3))}</text>`
+    body += sparkline(sx, y3 - 13, sw, 16, samples, rc)
+  } else if (waiting) {
+    // line 2: "Needs you · <what>", the whole width; line 3: the clock as plain still text, tokens, cost
+    const head = 'Needs you'
+    const what = fit(waitText, fs2, false, xr - tx - textWidth(head, fs2, true) - textWidth(sep, fs2))
+    body += `<text x="${tx}" y="${y2}" font-size="${fs2}"><tspan class="s6" fill="${NEEDS_YOU}">${head}</tspan>` +
+      (what ? `<tspan fill="${INK}">${esc(sep + what)}</tspan>` : '') + '</text>'
+    let line = fmtClock(elapsed * 1000)
+    for (const more of [`${fmtTokens(tokens)} tokens`, cost]) {
+      if (more && textWidth(line + sep + more, fs2) <= sx - 10 - tx) line += sep + more
+      else break
+    }
+    body += `<text x="${tx}" y="${y3}" font-size="${fs2}" fill="${INK3}">${esc(fit(line, fs2, false, sx - 10 - tx))}</text>`
     body += sparkline(sx, y3 - 13, sw, 16, samples, rc)
   } else {
   // line 2: model badge, time, activity
@@ -1297,7 +1357,12 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
   const bw = xr - ax
   const bh = 5
   const mid = barY + bh / 2
-  if (st === 'running' && !moving) {
+  if (waiting) {
+    // waiting: the same short pill and dotted rest, all in Needs-you amber, still
+    const pw = Math.round(bw * 0.28)
+    body += `<rect x="${bx}" y="${barY}" width="${pw}" height="${bh}" rx="2.5" fill="${NEEDS_YOU}"/>` +
+      `<path d="M${n2(bx + pw + 6)} ${n2(mid)}H${n2(bx + bw)}" stroke="${NEEDS_YOU}" stroke-opacity=".45" stroke-width="3" stroke-linecap="round" stroke-dasharray="0 5" fill="none"/>`
+  } else if (st === 'running' && !moving) {
     const pw = Math.round(bw * 0.28)
     body += `<rect x="${bx}" y="${barY}" width="${pw}" height="${bh}" rx="2.5" fill="url(#hbar)"/>` +
       `<path d="M${n2(bx + pw + 6)} ${n2(mid)}H${n2(bx + bw)}" stroke="${rc}" stroke-opacity=".55" stroke-width="3" stroke-linecap="round" stroke-dasharray="0 5" fill="none"/>`
@@ -1317,7 +1382,10 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
 
   const costAlt = cost ? `, about ${cost.replace(/^[~<]/, '')} (an estimate)` : ''
   const foundAlt = found ? ` ${st === 'done' ? 'Found: ' : ''}${found}${/[.!?…]$/.test(found) ? '' : '.'}` : ''
-  const alt = clean(`Helper: ${title}. ${ROLE_WORD[role]}${model ? `, ${model}` : ''}. ${STATUS_WORD[st]} ${fmtClock(elapsed * 1000)}.${foundAlt} ${fmtTokens(tokens)} tokens${costAlt}.${activity && st === 'running' ? ` Now: ${activity}.` : ''}`, found ? 700 : 400)
+  const statAlt = waiting
+    ? `Needs you: ${waitText}${/[.!?…]$/.test(waitText) ? '' : '.'} ${fmtClock(elapsed * 1000)} so far.`
+    : `${STATUS_WORD[st]} ${fmtClock(elapsed * 1000)}.`
+  const alt = clean(`Helper: ${title}. ${ROLE_WORD[role]}${model ? `, ${model}` : ''}. ${statAlt}${foundAlt} ${fmtTokens(tokens)} tokens${costAlt}.${activity && st === 'running' && !waiting ? ` Now: ${activity}.` : ''}`, found ? 700 : 400)
   return { svg: doc(W, H, defs, css, body), alt, height: H }
 }
 
@@ -1327,7 +1395,10 @@ export function helpersHeaderSvg(list: Helper[], o: { width: number }): Out {
   const all = Array.isArray(list) ? list.filter(Boolean) : []
   const count = (s: HelperStatus): number => all.filter((x) => statusOf(x.status) === s).length
   const counted: [string, number][] = []
-  if (count('running')) counted.push([`${count('running')} working`, count('running')])
+  // running helpers blocked on the person are counted first, as "needs you"
+  const needs = all.filter((x) => statusOf(x.status) === 'running' && x.waiting === true).length
+  if (needs) counted.push([`${needs} ${needs === 1 ? 'needs' : 'need'} you`, needs])
+  if (count('running') - needs) counted.push([`${count('running') - needs} working`, count('running') - needs])
   if (count('done')) counted.push([`${count('done')} done`, count('done')])
   if (count('failed')) counted.push([`${count('failed')} failed`, count('failed')])
   if (count('stopped')) counted.push([`${count('stopped')} stopped`, count('stopped')])
@@ -1357,7 +1428,8 @@ export function helpersHeaderSvg(list: Helper[], o: { width: number }): Out {
     const cx = W - 8 - dotsW + i * 18 + 9
     const st = statusOf(hx.status)
     const rc = ROLE_COLOURS[roleOf(hx.role)]
-    if (st === 'running') body += `<circle cx="${cx}" cy="14" r="6" fill="${rc}"/><circle cx="${cx}" cy="14" r="2.2" fill="${GLASS}" fill-opacity=".55"/>`
+    if (st === 'running' && hx.waiting === true) body += needsBadge(cx, 14, 6.5)
+    else if (st === 'running') body += `<circle cx="${cx}" cy="14" r="6" fill="${rc}"/><circle cx="${cx}" cy="14" r="2.2" fill="${GLASS}" fill-opacity=".55"/>`
     else body += badge(cx, 14, st, 6.5)
   })
   body += `<rect x="${x0}" y="${H - 1.5}" width="${W - 2 * x0}" height="1" fill="#ffffff" fill-opacity=".1"/>`

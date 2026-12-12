@@ -15,6 +15,28 @@ Michael Gifford (MIT).
 
 ## Install
 
+You need Node.js 18 or newer, Python 3.9 or newer, Claude Code, and the
+`cursor` or `code` command on your PATH.
+
+Get the folder (step 1 below), then run one command in it:
+
+- **Windows:** `.\install.ps1`
+- **macOS / Linux:** `./install.sh`
+
+It builds and installs the editor extension, adds the in-chat buttons, and
+installs the 3 plugins. Then reload the editor window and type `/reload-plugins`.
+
+- `--dry-run` shows each command and runs none.
+- `--editor cursor` or `--editor code` picks the editor (default: Cursor, else VS Code).
+- `--no-patch` skips the in-chat buttons.
+- `--uninstall` removes it all again.
+
+If Windows blocks the script, run
+`powershell -ExecutionPolicy Bypass -File .\install.ps1` instead,
+or `npm run setup` on any system.
+
+### By hand
+
 You need Python 3.9 or newer, and Claude Code.
 
 1. Get the folder:

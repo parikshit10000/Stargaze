@@ -393,6 +393,32 @@ async function partTwo() {
   ok(T.patchIsApplied() === true, 'inject files unreadable: falls back to the v6 prefix check');
   T.setInjectHash(h);
   fs.writeFileSync(fakeWv, `x;\n/* claude-read-aloud composer v6 ${h} */`);
+  // Start-up with the patch already in (e.g. applied by hand just before the
+  // reload): nothing runs, nothing is shown. A reload is asked for only when
+  // the patcher really changed the files.
+  {
+    const runs = [];
+    T.setPatcherRunner((args, done) => { runs.push(args); done(0, '  csp     : already widened\n  webview : already injected'); });
+    const infos0 = vscode.__infos.length;
+    ok(await T.ensurePatched() === 'already' && runs.length === 0 && vscode.__infos.length === infos0,
+      'ensurePatched: patch already matches, so the patcher is not run and no reload toast shows');
+    fs.writeFileSync(fakeWv, 'x;\n/* claude-read-aloud composer v6 0123456789ab */');
+    ok(await T.ensurePatched() === 'unchanged' && runs.length === 1 && vscode.__infos.length === infos0,
+      'ensurePatched: the patcher ran but wrote nothing, so no reload toast either');
+    T.setPatcherRunner((args, done) => {
+      fs.writeFileSync(fakeWv, `x;\n/* claude-read-aloud composer v6 ${h} */ /* changed */`);
+      done(0, '  webview : buttons and sky injected');
+    });
+    ok(await T.ensurePatched() === 'changed' && vscode.__infos.length === infos0 + 1 &&
+       /Reload to see them/.test(vscode.__infos[vscode.__infos.length - 1]),
+      'ensurePatched: the patcher changed the files, so one reload toast shows');
+    T.setPatcherRunner((args, done) => done(1, 'boom'));
+    fs.writeFileSync(fakeWv, 'x;\n/* claude-read-aloud composer v6 0123456789ab */');
+    const warn0 = vscode.__warnings.length;
+    ok(await T.ensurePatched() === 'failed' && vscode.__infos.length === infos0 + 1 && vscode.__warnings.length === warn0 + 1,
+      'ensurePatched: a failed patch warns once and asks for no reload');
+    fs.writeFileSync(fakeWv, `x;\n/* claude-read-aloud composer v6 ${h} */`);
+  }
   const extSrc = fs.readFileSync(path.join(__dirname, '..', 'extension.js'), 'utf8');
   ok(extSrc.includes("'Read-aloud panel extras updated. Reload to see them.'"), 'the re-apply message is the plain one');
   ok(r.json.config.dim === 80 && r.json.config.enabled === true && r.json.config.flash === true,
