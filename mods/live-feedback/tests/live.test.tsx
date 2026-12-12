@@ -1073,6 +1073,82 @@ test('a prompt queued while Claude worked starts a fresh strip turn when it runs
   expect(last(w).turnStartedAt).toBe(at)
 })
 
+// Seen on the real Cursor panel: one typed prompt, a background helper, Claude's
+// turn ends, the helper finishes and Claude Code starts a turn by itself. That
+// turn goes on from the typed prompt: the clock, files and trail stay.
+test('a turn Claude Code starts after a helper finishes goes on from the typed prompt', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'why does the strip reset?')
+  await state($, 'busy')
+  await w.clock.advance(300)
+  const t0 = last(w).turnStartedAt as number
+  expect(t0).toBeGreaterThan(0)
+  await spawn($, 'Explore the strip code', 'Explore')
+  w.agents.push({ id: 'agent-1', status: 'running', taskStatus: 'running', tokenCount: 500, tokenSamples: [], label: 'Listing files' })
+  await $.tool.call({ tool: 'Edit', file_path: 'C:/work/app/a.ts', old_string: 'a', new_string: 'b' })
+  await w.clock.advance(5000)
+  // "The helper is still listing... I'll send the reply when it finishes": the turn ends.
+  await finish($, 'answer')
+  await w.clock.advance(300)
+  expect(last(w).phase).toBe('done')
+  await w.clock.advance(40_000)
+  await $.agent.report({ agentId: 'agent-1', subagentType: 'Explore', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'Found it.' })
+  w.agents.length = 0
+  await w.clock.advance(300)
+
+  // The helper's finish note starts a new main turn: no typed prompt.
+  await ($ as Engine).prompt.submit({ text: '<task-notification>Background agent finished.</task-notification>', wait: false, isMeta: true })
+  await ($ as Engine).turn.start({ text: '<task-notification>Background agent finished.</task-notification>', turnId: 'turn-2' })
+  await w.clock.advance(300)
+  expect(last(w).phase).toBe('thinking')
+  expect(last(w).turnStartedAt).toBe(t0)
+  expect(last(w).filesChanged).toBe(1)
+  const going = await band($, 'terminal')
+  expect(going.text).toMatch(/Thinking · 0:4\d · Reading what the helper found/)
+  expect(going.text).not.toMatch(/Reading your message/)
+  for (const surface of DRAWN) expect((await band($, surface)).alt ?? '').not.toMatch(/Reading your message/)
+
+  await w.clock.advance(3000)
+  await finish($, 'answer')
+  await w.clock.advance(300)
+  // Typed prompt to the final Done: 300 + 5000 + 300 + 40000 + 300 + 300 + 3000 ms.
+  expect(last(w).phase).toBe('done')
+  expect(last(w).lastTurnMs).toBe(49_200)
+  expect((await band($, 'terminal')).text).toMatch(/Done · took 0:49 · 1 file changed/)
+  await w.clock.advance(30_000)
+  expect((await band($, 'terminal')).text).toMatch(/Ready · your turn · last: 0:49/)
+
+  // Long after, with no helper: a turn Claude Code starts is a fresh one again.
+  await w.clock.advance(11 * 60_000)
+  await ($ as Engine).turn.start({ text: '<task-notification>x</task-notification>', turnId: 'turn-3' })
+  await w.clock.advance(300)
+  expect(last(w).turnStartedAt).not.toBe(t0)
+  expect(last(w).filesChanged).toBe(0)
+})
+
+test('a turn Claude Code starts soon after a turn with no helper picks up where it left off', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await w.clock.advance(2000)
+  const t0 = last(w).turnStartedAt as number
+  expect(t0).toBeGreaterThan(0)
+  await finish($, 'answer')
+  await w.clock.advance(5000)
+  await ($ as Engine).turn.start({ text: '', turnId: 'turn-2' })
+  await w.clock.advance(300)
+  expect(last(w).turnStartedAt).toBe(t0)
+  expect((await band($, 'terminal')).text).toMatch(/Thinking · 0:07 · Picking up where it left off/)
+  // A real typed prompt still starts fresh.
+  await finish($, 'answer')
+  await w.clock.advance(300)
+  await submit($, 'now the next thing')
+  await w.clock.advance(300)
+  expect(last(w).turnStartedAt).not.toBe(t0)
+  expect((await band($, 'terminal')).text).toMatch(/Thinking · 0:00/)
+})
+
 test('a post the companion missed is sent again once, with the latest state', async ($, on) => {
   const w = world(on)
   await begin($, w)

@@ -39,6 +39,8 @@ const DOZE_MS = 10 * 60_000
 // The "Make room" button shows from this chat fill (percent) on.
 const ROOM_PCT = 85
 const FOUND_MAX = 70
+// A turn Claude Code starts by itself this soon after the last one ended goes on from it.
+const CONTINUE_MS = 10 * 60_000
 
 const INITIAL: LiveState = {
   phase: 'idle',
@@ -484,6 +486,11 @@ const autoClosed = new Set<string>()
 // Helpers whose token count came from $.agent.list(); their turn usage is not
 // added on top (two different measures), see turn.complete.
 const listTokens = new Set<string>()
+// The person typed something that did not start a strip turn itself (a prompt
+// queued mid-turn, a slash command): the next turn is theirs, a fresh one.
+let freshNext = false
+// When a helper last finished (ms): a turn after it reads what it found.
+let helperDoneAt = 0
 
 async function now($: E$): Promise<number> {
   try {
@@ -882,7 +889,10 @@ async function refreshHelpers($: E$): Promise<void> {
     })
     return isChanged ? next : list
   })
-  if (ended.size > 0) await syncCounts($)
+  if (ended.size > 0) {
+    helperDoneAt = await now($).catch(() => helperDoneAt)
+    await syncCounts($)
+  }
   for (const _id of ended) await post($, 'helper-done')
   const list = await read($, helpers)
   const tracked = list.filter(x => x.status === 'running')
@@ -948,13 +958,60 @@ async function openPane($: E$): Promise<void> {
   }
 }
 
+/**
+ * Line 2 when a turn Claude Code starts by itself (a helper's finish note, no
+ * typed prompt) goes on from the last one, else undefined (a fresh turn). It
+ * goes on when the last turn ended with an answer CONTINUE_MS ago or less, or
+ * ended while a helper still ran. Pure.
+ */
+export function continuePhrase(s: LiveState, list: Helper[], at: number, doneAt = 0): string | undefined {
+  if ((s.phase !== 'done' && s.phase !== 'idle') || s.stopped === true) return undefined
+  if (s.turnStartedAt === null || typeof s.lastTurnMs !== 'number' || !Number.isFinite(s.lastTurnMs)) return undefined
+  const endAt = s.turnStartedAt + s.lastTurnMs
+  const finished = doneAt > endAt || list.some(h => h.startedAt <= endAt && h.endedAt !== undefined && h.endedAt > endAt)
+  const ranOn = finished || list.some(h => h.status === 'running' && h.startedAt <= endAt)
+  if (!ranOn && at - endAt > CONTINUE_MS) return undefined
+  return finished ? 'Reading what the helper found' : 'Picking up where it left off'
+}
+
 /** A new turn of Claude's: the timer starts, the trail starts at Think. */
-async function startTurn($: E$, text: string | undefined): Promise<void> {
+async function startTurn($: E$, text: string | undefined, fresh = text !== undefined): Promise<void> {
   const at = await now($)
   for (const t of [fadeTimer, idleTimer, stillTimer, stopTimer, waitTimer, dozeTimer]) t?.cancel()
   fadeTimer = idleTimer = stillTimer = stopTimer = waitTimer = dozeTimer = undefined
   dropHeld()
+  const isFresh = fresh || freshNext
+  freshNext = false
+  let goesOn: string | undefined
+  if (!isFresh) {
+    try {
+      goesOn = continuePhrase(await read($, live), await read($, helpers), at, helperDoneAt)
+    } catch {
+      goesOn = undefined // fail quiet: a fresh turn
+    }
+  }
   await update($, live, (s): LiveState => {
+    // Same turn, gone on: keep the clock, files and trail from the typed prompt.
+    if (goesOn !== undefined && s.turnStartedAt !== null && (s.phase === 'done' || s.phase === 'idle') && s.stopped !== true) {
+      return {
+        ...s,
+        phase: 'thinking',
+        waitingFor: undefined,
+        waitingText: undefined,
+        waitingSince: undefined,
+        dozing: undefined,
+        nowText: goesOn,
+        nowAt: at,
+        stopped: undefined,
+        beforeWait: undefined,
+        lastTurnMs: undefined,
+        step: 'think',
+        errorText: undefined,
+        tasks: allDone(s.tasks) ? null : s.tasks,
+        touched: true,
+        turn: s.turn + 1,
+      }
+    }
     const mood = text === undefined ? { mood: s.mood, moodAge: s.moodAge } : moodFrom(text, s.mood, s.moodAge)
     return {
       ...s,
@@ -1010,6 +1067,8 @@ export const register: Register = on => {
     listTokens.clear()
     named.clear()
     autoClosed.clear()
+    freshNext = false
+    helperDoneAt = 0
     pending = undefined
     screenSeen = false
     screenCache = undefined
@@ -1095,12 +1154,15 @@ export const register: Register = on => {
       if (e.turnId !== undefined && isActive(s.phase)) {
         // Typed while Claude works: it joins the running turn; only the mood moves.
         if (typed) {
+          freshNext = true // when it runs as its own turn, that turn is the person's
           await update($, live, (x): LiveState => ({ ...x, ...moodFrom(e.text, x.mood, x.moodAge) }))
           await post($)
         }
       } else if (e.command === undefined) {
         // A notification or a peer's message starts a turn too, but its words are not the person's.
-        await startTurn($, typed ? e.text : undefined)
+        await startTurn($, typed ? e.text : undefined, typed)
+      } else if (typed) {
+        freshNext = true // a typed command that runs a model turn starts a fresh one
       }
     } catch {
       // the prompt goes on whatever happens here
@@ -1415,6 +1477,7 @@ export const register: Register = on => {
         return isListChanged ? settled : list
       })
       if (isChanged) {
+        helperDoneAt = at
         await syncCounts($)
         await post($, 'helper-done')
       }

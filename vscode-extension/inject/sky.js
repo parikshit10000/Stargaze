@@ -226,6 +226,11 @@
     // holds still: the strip already breathes, and one cue at a time is enough.
     '#cra-sky .cra-floor{position:absolute;left:4%;right:4%;bottom:-48px;height:96px;transform:translateY(0);' +
       'transition:transform .4s cubic-bezier(.25,.8,.3,1)}' +
+    // On his turn the light's lower half is cut off at the composer's top
+    // edge; fade it out just above that cut, so no hard line shows there.
+    '#cra-sky[data-floor="his"] .cra-floor{' +
+      '-webkit-mask-image:linear-gradient(0deg,transparent 50%,#000 64%);' +
+      'mask-image:linear-gradient(0deg,transparent 50%,#000 64%)}' +
     '#cra-sky .cra-g{position:absolute;left:0;top:0;right:0;bottom:0;opacity:0;transition:opacity .4s ease}' +
     // Claude's turn: a thinner, fainter light (56 px, peak alpha .20) that lights
     // the strip's glass and not the reply line above it.
@@ -579,6 +584,38 @@
     }
     floorDy = floorWhere === 'claude' ? dy : 80;
     setStyle(parts.floor, 'transform', 'translateY(' + (-dy) + 'px)');
+    placeFloorX();
+  }
+
+  // Keep the floor light over the composer's column: centred on the message
+  // box, at most 1.3x its width, never past the chat column (so never over a
+  // docked side pane or the scrollbar). No composer: no floor light at all.
+  function placeFloorX() {
+    var box = null;
+    try {
+      if (composer && composer.isConnected) box = composer.getBoundingClientRect();
+    } catch (e) { box = null; }
+    if (!box || !(box.width > 0)) { setStyle(parts.floor, 'display', 'none'); return; }
+    var lw = layerSize().w, lx = 0;
+    try { lx = root.getBoundingClientRect().left || 0; } catch (e) {}
+    // The chat column: the widest ancestor of the composer that is still
+    // narrower than the layer (a parent holding a side pane is full width).
+    var colL = 0, colR = lw;
+    var a = composer.parentElement, best = 0;
+    for (var i = 0; a && a !== document.documentElement && i < 12; i++, a = a.parentElement) {
+      var r = null;
+      try { r = a.getBoundingClientRect(); } catch (e) {}
+      if (r && r.width > best && r.width < lw - 2 && r.width >= box.width) {
+        best = r.width; colL = Math.max(0, r.left - lx); colR = Math.min(lw, r.right - lx);
+      }
+    }
+    var cx = box.left - lx + box.width / 2;
+    var half = Math.min(box.width * 0.65, cx - colL, colR - cx);
+    if (!(half > 8)) { setStyle(parts.floor, 'display', 'none'); return; }
+    setStyle(parts.floor, 'display', '');
+    setStyle(parts.floor, 'left', Math.round(cx - half) + 'px');
+    setStyle(parts.floor, 'width', Math.round(half * 2) + 'px');
+    setStyle(parts.floor, 'right', 'auto');
   }
 
   function floor(phase) {

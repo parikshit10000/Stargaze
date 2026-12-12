@@ -2,6 +2,10 @@
 
 Newest first. One section per part.
 
+## Live screen fixes (2026-12-12)
+
+- When a helper finishes and Claude goes on by itself, the strip no longer starts over: the clock, files and "took" time run from your typed prompt, and line 2 says "Reading what the helper found".
+
 ## Round 2 in short (2026-12-12)
 
 - "Needs you" shows the whole question. After a minute it goes still and says since when.

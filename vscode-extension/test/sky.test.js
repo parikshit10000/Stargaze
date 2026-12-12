@@ -71,7 +71,8 @@ function boot(opts) {
   const rect = (top, h) => ({ top, bottom: top + h, left: 0, right: 420, width: 420, height: h, x: 0, y: top });
   w.Element.prototype.getClientRects = function () { return [1]; };
   const form = w.document.getElementById('composer');
-  if (form) form.getBoundingClientRect = () => rect(t.formTop, 120);
+  // t.formBox: optional left/right/width for the composer (default: full width).
+  if (form) form.getBoundingClientRect = () => Object.assign(rect(t.formTop, 120), t.formBox || {});
   // t.stripTop: where the strip is (null = just above the composer).
   t.stripTop = null;
   w.document.getElementById('strip').getBoundingClientRect = () => rect(t.stripTop == null ? t.formTop - 76 : t.stripTop, 70);
@@ -147,8 +148,26 @@ function boot(opts) {
     ok(ro && ro.els[0] === p.$('#composer'), 'a ResizeObserver watches the composer');
     p.t.formTop = 600; ro.cb([]);
     ok(p.$('#cra-sky').style.bottom === '220px', 'composer grows -> layer bottom follows: ' + p.$('#cra-sky').style.bottom);
+    // The floor light follows the composer's box, not the window width.
+    p.w.innerWidth = 1920;
+    p.t.formBox = { left: 700, right: 1150, width: 450 };
+    ro.cb([]);
+    const fl = p.$('#cra-sky .cra-floor');
+    const fw = parseFloat(fl.style.width), fx = parseFloat(fl.style.left);
+    ok(fl.style.display !== 'none' && fw > 450 && fw <= Math.ceil(450 * 1.3) && fw < 1920 * 0.5,
+      'floor light width follows the composer (<= 1.3x): ' + fl.style.width);
+    ok(Math.abs(fx + fw / 2 - 925) <= 1, 'floor light is centred on the composer: left ' + fl.style.left);
+    ok(fl.style.right === 'auto', 'floor light is not stretched to the right edge');
+    // A docked side pane: the chat column (body here) ends at 1000 px.
+    p.w.document.body.getBoundingClientRect = () => ({ top: 0, bottom: 820, left: 0, right: 1000, width: 1000, height: 820, x: 0, y: 0 });
+    ro.cb([]);
+    ok(parseFloat(fl.style.left) + parseFloat(fl.style.width) <= 1000 + 1 && Math.abs(parseFloat(fl.style.left) + parseFloat(fl.style.width) / 2 - 925) <= 1,
+      'floor light stays inside the chat column, still centred: ' + fl.style.left + ' + ' + fl.style.width);
+    ok(/\[data-floor="his"\] \.cra-floor\{[^}]*mask-image:linear-gradient/.test(p.$('#cra-sky style').textContent),
+      'his-turn light fades out above the composer edge (no hard line)');
     p.$('#composer').remove(); await sleep(1100);
     ok(p.$('#cra-sky').style.bottom === '0px', 'no composer -> the sky covers the panel');
+    ok(p.$('#cra-sky .cra-floor').style.display === 'none', 'no composer -> no floor light (not a full-width band)');
     p.close();
   }
 
