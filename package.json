@@ -14,7 +14,9 @@
     "test:patcher": "node tools/py.mjs vscode-extension/test/test_patcher.py",
     "preview": "node mods/live-feedback/tools/preview.mjs",
     "build:vsix": "node tools/py.mjs vscode-extension/tools/build_vsix.py",
-    "test:live": "node vscode-extension/test/live-smoke.mjs"
+    "test:live": "node vscode-extension/test/live-smoke.mjs",
+    "test:visual": "node tools/visual-regression.mjs",
+    "test:visual:update": "node tools/visual-regression.mjs --update"
   },
   "engines": {
     "node": ">=22.18"

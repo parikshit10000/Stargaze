@@ -121,5 +121,6 @@ More switches are in [the guide](docs/GUIDE.md#turn-a-part-off).
 
 - [The guide](docs/GUIDE.md): every feature, voices, settings, tests, troubleshooting.
 - [Design notes](docs/DESIGN.md): how it is built, and the rules it keeps.
+- [Why each thing is there](docs/WHY.md): the reason for every part and every move.
 - [Changes](CHANGELOG.md): what is new.
 - [Credits](NOTICE) and [license](LICENSE): MIT.

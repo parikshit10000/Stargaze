@@ -13,3 +13,6 @@ docs/preview/*.tmp
 .scratch/
 tmp/
 vscode-extension/test/out/
+
+# visual test: red-mark pictures from a failed run
+tests/visual/diff/

@@ -4,6 +4,10 @@ Newest first. One section per part.
 
 ## Live screen fixes (2026-12-12)
 
+- Visual regression test: `npm run test:visual` draws 225 pictures (every strip, card and header state at 320, 480 and 800 px) and fails with a plain list if any moved or changed colour. `npm run test:visual:update` saves new ones after a change you meant.
+- Helper constellations breathe on a 4 s loop (was 5 s), inside the 3-4 s rule.
+
+- New page [docs/WHY.md](docs/WHY.md): why each part and each move is there, and what breaks the rules.
 - When a helper asks for permission after Claude is done, the strip says "Needs you · A helper asks: OK to search files?" and the status bar flashes. Once you answer, it goes back to Done with the same time.
 - When a helper finishes and Claude goes on by itself, the strip no longer starts over: the clock, files and "took" time run from your typed prompt, and line 2 says "Reading what the helper found".
 - Also when you answer a helper's prompt minutes later: that helper's work no longer counts as a new turn, and the last time is kept, so the follow-up still shows the whole time (seen live: "last: 0:02" for a 10-minute request).

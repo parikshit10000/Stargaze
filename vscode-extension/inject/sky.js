@@ -292,7 +292,7 @@
     '#cra-sky .cra-con circle.cra-halo{fill:none;stroke:#E4EBFF;stroke-opacity:.08;stroke-width:2.2}' +
     '#cra-sky .cra-con path{fill:none;stroke:#D2E0FF;stroke-opacity:.22;stroke-width:.75;stroke-linecap:round;' +
       'stroke-linejoin:round;transition:stroke-dashoffset 1.8s ease-in-out}' +
-    '#cra-sky .cra-con.cra-run{animation:cra-pulse 5s ease-in-out infinite}' +
+    '#cra-sky .cra-con.cra-run{animation:cra-pulse 4s ease-in-out infinite}' +
     '@keyframes cra-pulse{0%,100%{opacity:.25}50%{opacity:.45}}' +
     '#cra-sky .cra-con.cra-done{opacity:.5}' +
     '#cra-sky .cra-con.cra-done circle{fill:#D8F5E6}' +
