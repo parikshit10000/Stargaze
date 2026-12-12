@@ -294,6 +294,11 @@
       'stroke-linejoin:round;transition:stroke-dashoffset 1.8s ease-in-out}' +
     '#cra-sky .cra-con.cra-run{animation:cra-pulse 4s ease-in-out infinite}' +
     '@keyframes cra-pulse{0%,100%{opacity:.25}50%{opacity:.45}}' +
+    // One cue at a time: while the strip itself moves (thinking, working) a
+    // running helper's stars hold a steady glow; they breathe only when the
+    // strip is still and the helper is the one thing left going.
+    '#cra-sky[data-phase="thinking"] .cra-con.cra-run:not(.cra-hid):not(.cra-gone),' +
+      '#cra-sky[data-phase="working"] .cra-con.cra-run:not(.cra-hid):not(.cra-gone){animation:none;opacity:.35}' +
     '#cra-sky .cra-con.cra-done{opacity:.5}' +
     '#cra-sky .cra-con.cra-done circle{fill:#D8F5E6}' +
     '#cra-sky .cra-con.cra-done circle.cra-halo{fill:none;stroke:#D8F5E6;stroke-opacity:.08}' +
@@ -1016,7 +1021,9 @@
     var n = starCount(pct), dust = dustCount(pct);
     if (n !== starN || dust !== starDust) drawStars(n, dust, true);
     tints(pct);
-    var bad = s.mood === 'bad';
+    // The cool "going badly" sky comes only with the crab's droop (art.ts draws
+    // the droop in idle, thinking and working), so it is never colour alone.
+    var bad = s.mood === 'bad' && (phase === 'idle' || phase === 'thinking' || phase === 'working');
     setStyle(parts.mood, 'opacity', bad ? '0.85' : '1');
     setStyle(parts.cool, 'opacity', bad ? '1' : '0');
     floor(phase);

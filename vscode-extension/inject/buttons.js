@@ -38,7 +38,7 @@
       '{background:var(--vscode-toolbar-activeBackground,rgba(128,128,128,.3))}' +
     '.cra-spin{animation:cra-rot .9s linear infinite;transform-origin:50% 50%}' +
     '@keyframes cra-rot{to{transform:rotate(360deg)}}' +
-    '@media (prefers-reduced-motion:reduce){.cra-spin{animation-duration:3s}}' +
+    '@media (prefers-reduced-motion:reduce){.cra-spin{animation:none}}' +
     // Follow-along: the word being spoken, and more faintly its sentence.
     '::highlight(cra-sentence){background-color:rgba(255,213,74,.22)}' +
     '::highlight(cra-word){background-color:#ffd54a;color:#141414}';
@@ -295,7 +295,8 @@
     if (!box || (!box.height && !box.width)) return;
     if (box.top < 48 || box.bottom > window.innerHeight - 170) {
       scrolledAt = now;
-      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      var calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      el.scrollIntoView({ block: 'center', behavior: calm ? 'auto' : 'smooth' });
     }
   }
 

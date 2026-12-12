@@ -1794,7 +1794,7 @@ export const register: Register = on => {
             </Text>
           )}
           {shown.map(x => (
-            <Text color={x.status === 'running' ? STATE_COLOURS.working : x.status === 'done' ? STATE_COLOURS.done : STATE_COLOURS.error}>
+            <Text color={x.status === 'running' ? STATE_COLOURS.working : x.status === 'done' ? STATE_COLOURS.done : x.status === 'stopped' ? STATE_COLOURS.idle : STATE_COLOURS.error}>
               {x.title} · {shortModel(x.model)} · {fmtClock((x.endedAt ?? at) - x.startedAt)} · {fmtTokens(x.tokens)} tokens ·{' '}
               {word[x.status]}
               {x.status !== 'running' && x.found ? ` · ${x.found}` : ''}

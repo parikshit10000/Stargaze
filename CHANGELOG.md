@@ -4,8 +4,13 @@ Newest first. One section per part.
 
 ## Live screen fixes (2026-12-12)
 
+- Terminal Helpers pane: a stopped helper is grey, not red, as on its card. Red is only for a real failure (seen live: 8 finished workflow helpers all showed red "stopped").
+
+- Every part and move now has a written reason (docs/WHY.md, "Where a rule bends, and why"). The five with no reason were fixed: helper stars hold still while the strip moves; the blue "going badly" sky shows only with the crab's droop; under reduced motion the read-aloud spinner stops and the follow-along scroll jumps; the walking crab keeps 12 px from words too.
+
 - Visual regression test: `npm run test:visual` draws 225 pictures (every strip, card and header state at 320, 480 and 800 px) and fails with a plain list if any moved or changed colour. `npm run test:visual:update` saves new ones after a change you meant.
 - Helper constellations breathe on a 4 s loop (was 5 s), inside the 3-4 s rule.
+- [docs/WHY.md](docs/WHY.md) now says where a rule bends and why, and lists 9 [still open](docs/WHY.md#still-open) points with a fix each. New tests check the breathing, the helper pulse, the still Milky Way and warm tint, and the spinner. The crab keeps 12 px from words, but 10 px while it walks.
 
 - New page [docs/WHY.md](docs/WHY.md): why each part and each move is there, and what breaks the rules.
 - When a helper asks for permission after Claude is done, the strip says "Needs you · A helper asks: OK to search files?" and the status bar flashes. Once you answer, it goes back to Done with the same time.

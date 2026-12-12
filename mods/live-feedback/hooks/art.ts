@@ -1013,7 +1013,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   // ---- crab on the leading edge, never over text
   const crabW = 12 * p
   // clear of the words on the left, of the chips (or the strip's edge) on the right
-  const lo = textEnd + CLEAR
+  const lo = textEnd + CLEAR + (swaying ? 2 : 0) // the sway's 2 px stays outside the 12 px gap
   const hi = right - reach
   let cx = lead - crabW / 2
   cx = clamp(cx, x0 - 2, x1 - crabW + 2)

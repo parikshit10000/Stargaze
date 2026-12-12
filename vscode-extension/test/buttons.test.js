@@ -51,6 +51,20 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); 
   ok(!$('.cra-draft') || $('.cra-draft').style.display === 'none', 'no draft button while the box is empty');
   ok($$('.cra-ctl').length === 0, 'no back/stop buttons while idle');
 
+  // --- reduced motion: the loading spinner stops, or turns far slower
+  {
+    const rules = [...(w.document.adoptedStyleSheets || []), ...$$('style').map(s => s.sheet)].filter(Boolean).flatMap(s => [...s.cssRules]);
+    const spin = r => r.selectorText != null && r.selectorText.split(',').some(s => s.trim() === '.cra-spin');
+    const secs = v => { const m = /^([\d.]+)(m?s)$/.exec(String(v).trim()); return m ? +m[1] / (m[2] === 'ms' ? 1000 : 1) : NaN; };
+    const base = rules.find(spin);
+    const calm = rules.filter(r => r.media && /prefers-reduced-motion:\s*reduce/.test(r.media.mediaText)).flatMap(r => [...r.cssRules]).filter(spin);
+    const normal = base ? secs(base.style.getPropertyValue('animation-duration')) : NaN;
+    const stops = calm.some(r => r.style.getPropertyValue('animation-name') === 'none');
+    const slow = calm.map(r => secs(r.style.getPropertyValue('animation-duration'))).filter(n => n > 0).pop();
+    ok(normal > 0 && stops,
+      'reduced motion: the loading spinner stops (' + normal + ' s -> ' + (stops ? 'still' : slow + ' s') + ')');
+  }
+
   // --- read reply 1, follow along
   b1.click(); await sleep(40);
   const said = srv.calls.find(c => c.startsWith('/speak'));

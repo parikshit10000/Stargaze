@@ -21,6 +21,30 @@ const watch = async (fn, ms, from) => {
 let fails = 0;
 const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) fails++; };
 
+// ---- reading the sky's own CSS (jsdom's CSSOM)
+// Style rules, with the ones inside @media opened up.
+const cssRules = sheet => [...sheet.cssRules].flatMap(r => (r.media && r.cssRules ? [...r.cssRules] : [r])).filter(r => r.selectorText != null);
+// The rules that reach this element (a selector jsdom cannot test counts as no match).
+const reaching = (el, sheet) => cssRules(sheet).filter(r => { try { return el.matches(r.selectorText); } catch (e) { return false; } });
+const secs = v => { const m = /^(-?[\d.]+)(m?s)$/.exec(String(v).trim()); return m ? +m[1] / (m[2] === 'ms' ? 1000 : 1) : NaN; };
+// A breath's curve: slow at both ends and the same up as down, like a sine.
+// CSS ease-in-out is cubic-bezier(.42,0,.58,1); a true sine is about (.37,0,.63,1).
+const sineLike = c => {
+  const b = c === 'ease-in-out' ? [0.42, 0, 0.58, 1] : ((/^cubic-bezier\(([^)]*)\)$/.exec(c) || [])[1] || '').split(',').map(Number);
+  if (b.length !== 4 || b.some(n => !Number.isFinite(n))) return false;
+  return Math.abs(b[1]) <= 0.05 && Math.abs(b[3] - 1) <= 0.05 && Math.abs(b[0] + b[2] - 1) <= 0.05 && b[0] >= 0.3;
+};
+// One loop as a breath: the time for a full rise and fall, its curve, and
+// whether it ends where it starts (round-trip keyframes, or back and forth).
+const breath = (r, sheet) => {
+  const s = r.style, name = s.getPropertyValue('animation-name');
+  const kf = [...sheet.cssRules].find(k => k.name === name && k.cssRules);
+  const keys = f => f.keyText.split(',').map(x => x.trim());
+  const there = !!kf && [...kf.cssRules].some(f => keys(f).includes('0%') && keys(f).includes('100%'));
+  const back = /alternate/.test(s.getPropertyValue('animation-direction'));
+  return { s: secs(s.getPropertyValue('animation-duration')) * (back && !there ? 2 : 1), curve: s.getPropertyValue('animation-timing-function'), smooth: there || back };
+};
+
 const PAGE = `<body class="__THEME__"><div id="root">
   <div class="messages"><div data-testid="assistant-message"><p>Hello there.</p></div></div>
   <img alt="Claude status: Working · 2:14" id="strip">
@@ -140,6 +164,27 @@ function boot(opts) {
     p.close();
   }
 
+  // ---------------------------------------------------------------- warm tint and Milky Way hold still
+  // They are background: a one-time fade when the chat fills, never a loop.
+  {
+    const p = boot(); await sleep(80);
+    p.t.state = payload({ contextPct: 90 }); await sleep(1100);
+    const sheet = p.$('#cra-sky style').sheet;
+    for (const [cls, what] of [['.cra-warm', 'warm tint'], ['.cra-milky', 'Milky Way']]) {
+      const el = p.$('#cra-sky ' + cls);
+      const hit = reaching(el, sheet);
+      const moves = hit.map(r => r.style.getPropertyValue('animation-name')).filter(n => n && n !== 'none');
+      const fades = hit.map(r => r.style.getPropertyValue('transition-property')).filter(x => x && x !== 'none');
+      ok(+el.style.opacity > 0 && moves.length === 0 && !el.style.animationName && fades.length > 0 && fades.every(x => x === 'opacity'),
+        what + ': no loop, only a one-time fade (animation ' + (moves.join() || 'none') + ', fade ' + fades.join() + ')');
+    }
+    const look = () => p.$('#cra-sky .cra-warm').style.opacity + '/' + p.$('#cra-sky .cra-milky').style.opacity;
+    const seen = new Set();
+    for (let i = 0; i < 5; i++) { seen.add(look()); await sleep(300); }
+    ok(seen.size === 1, 'warm tint and Milky Way keep one brightness while nothing changes (' + [...seen].join(', ') + ')');
+    p.close();
+  }
+
   // ---------------------------------------------------------------- layout
   {
     const p = boot(); await sleep(80);
@@ -205,8 +250,11 @@ function boot(opts) {
       'waiting: the amber light shows, and holds steady (opacity ' + amber.opacity + ', animation ' + (amber.animationName || 'none') + ')');
     ok(p.$$('#cra-sky .cra-streak').length === 0, 'waiting: streaks stop');
     p.t.state = payload({ phase: 'done', mood: 'bad' }); await sleep(1100);
-    ok(sky().dataset.glow === 'warm' && p.$('#cra-sky .cra-mood').style.opacity === '0.85' && p.$('#cra-sky .cra-cool').style.opacity === '1',
-      'mood bad: cooler and 15% dimmer');
+    ok(sky().dataset.glow === 'warm' && p.$('#cra-sky .cra-mood').style.opacity === '1' && p.$('#cra-sky .cra-cool').style.opacity === '0',
+      'mood bad at Done: no cool wash (the crab has no droop there, so it would be colour alone)');
+    p.t.state = payload({ phase: 'working', mood: 'bad' }); await sleep(1100);
+    ok(p.$('#cra-sky .cra-mood').style.opacity === '0.85' && p.$('#cra-sky .cra-cool').style.opacity === '1',
+      'mood bad while working: cooler and 15% dimmer, with the crab\'s droop');
     p.t.state = payload({ phase: 'done', mood: 'good' }); await sleep(1100);
     ok(p.$('#cra-sky .cra-mood').style.opacity === '1' && p.$('#cra-sky .cra-cool').style.opacity === '0', 'mood back: normal');
     p.close();
@@ -441,6 +489,21 @@ function boot(opts) {
     p.t.state = payload({ phase: 'working', helpers: [H('a', 'running'), H('b', 'running'), H('c', 'running')] }); await sleep(1100);
     const cons = () => p.$$('#cra-sky .cra-con:not(.cra-gone)');
     ok(cons().length === 3 && cons().every(c => c.classList.contains('cra-run')), '3 running helpers: 3 pulsing constellations');
+    // The pulse is a breath: 3-4 s on a sine-like curve (DESIGN.md motion rules).
+    const sheet = p.$('#cra-sky style').sheet;
+    const loops = reaching(cons()[0], sheet).filter(r => r.style.getPropertyValue('animation-iteration-count') === 'infinite');
+    const pb = loops.length === 1 ? breath(loops[0], sheet) : { s: NaN, curve: '', smooth: false };
+    ok(pb.s >= 3 && pb.s <= 4 && sineLike(pb.curve) && pb.smooth,
+      'helper pulse: one slow breath every 3-4 s, slow at both ends (' + pb.s + ' s, ' + pb.curve + ')');
+    const forever = cssRules(sheet).filter(r => r.style.getPropertyValue('animation-iteration-count') === 'infinite')
+      .map(r => r.style.getPropertyValue('animation-name'));
+    ok(forever.join() === 'cra-pulse', 'the helper pulse is the only endless loop in the sky: ' + forever.join());
+    // One cue at a time: while the strip moves (working here) the stars hold a steady glow.
+    const holds = () => reaching(cons()[0], sheet).some(r => r.style.getPropertyValue('animation-name') === 'none' && /data-phase=/.test(r.selectorText));
+    ok(holds(), 'helper stars hold still while the strip itself moves (working)');
+    p.t.state = payload({ phase: 'idle', helpers: [H('a', 'running'), H('b', 'running'), H('c', 'running')] }); await sleep(1100);
+    ok(cons()[0].classList.contains('cra-run') && !holds(), 'strip still, helper still running: its stars breathe (the one thing moving)');
+    p.t.state = payload({ phase: 'working', helpers: [H('a', 'running'), H('b', 'running'), H('c', 'running')] }); await sleep(1100);
     const pts = cons().map(c => c.querySelectorAll('circle:not(.cra-halo)').length);
     ok(pts.every(n => n >= 4 && n <= 6), 'each has 4-6 stars: ' + pts);
     const d1 = p.$('#cra-sky .cra-con[data-helper="a"] path').getAttribute('d');

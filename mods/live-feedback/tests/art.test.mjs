@@ -333,6 +333,39 @@ check('redraws continue the motion', () => {
   assert.ok(!c1.svg.includes('class="fa"') && c1.svg.includes('class="bob"'), 'card crabs do not walk; they bob slowly')
 })
 
+// ---- the breathing glow is slow like a breath (DESIGN.md: breathing 3-4 s on a sine curve)
+// A breath's curve: slow at both ends and the same up as down, like a sine.
+// CSS ease-in-out is cubic-bezier(.42,0,.58,1); a true sine is about (.37,0,.63,1).
+function sineLike(curve) {
+  const b = curve === 'ease-in-out' ? [0.42, 0, 0.58, 1] : ((/^cubic-bezier\(([^)]*)\)$/.exec(curve) || [])[1] || '').split(',').map(Number)
+  if (b.length !== 4 || b.some((n) => !Number.isFinite(n))) return false
+  const [x1, y1, x2, y2] = b
+  return Math.abs(y1) <= 0.05 && Math.abs(y2 - 1) <= 0.05 && Math.abs(x1 + x2 - 1) <= 0.05 && x1 >= 0.3
+}
+check('breathing glow: one breath every 3-4 s, slow at both ends like a sine, never linear', () => {
+  const seen = new Set()
+  for (const [name, m] of Object.entries(MODELS)) {
+    const svg = stripSvg(m, { width: 480 }).svg
+    if (!svg.includes('class="breathe"')) continue
+    seen.add(m.phase)
+    const decl = (svg.match(/\.breathe\{animation:([^;}]*)/) || [])[1]
+    assert.ok(decl, `${name}: the glow has an animation`)
+    const parts = decl.trim().split(/\s+(?![^(]*\))/) // spaces outside brackets
+    const times = parts.filter((x) => /^-?[\d.]+m?s$/.test(x)).map((x) => parseFloat(x) / (x.endsWith('ms') ? 1000 : 1))
+    const curve = parts.find((x) => /^(linear|ease|ease-in|ease-out|ease-in-out|step-start|step-end)$|^(cubic-bezier|steps|linear)\(/.test(x)) ?? 'ease'
+    const back = parts.some((x) => x.startsWith('alternate'))
+    const kf = (svg.match(/@keyframes breathe\{((?:[^{}]*\{[^{}]*\})*)\}/) || [])[1] ?? ''
+    const frames = {}
+    for (const [, keys, body] of kf.matchAll(/([^{}]+)\{([^{}]*)\}/g)) for (const k of keys.split(',')) frames[k.trim().replace(/^from$/, '0%').replace(/^to$/, '100%')] = body
+    const there = '0%' in frames && frames['0%'] === frames['100%'] && Object.keys(frames).length > 2 // rises, then falls back
+    const period = times[0] * (back && !there ? 2 : 1)
+    assert.ok(parts.includes('infinite') && (there || back), `${name}: it rises and falls, again and again: ${decl}`)
+    assert.ok(period >= 3 && period <= 4, `${name}: one breath every 3-4 s, not ${period} s`)
+    assert.ok(sineLike(curve), `${name}: a sine-like ease-in-out, not ${curve}`)
+  }
+  assert.ok(seen.has('thinking') && seen.has('waiting'), `thinking and waiting both breathe: ${[...seen]}`)
+})
+
 check('helper bars differ by shape', () => {
   const run = helperCardSvg(helper(), { width: 480, now: NOW }).svg
   assert.ok(!run.includes('class="hsh"') && run.includes('stroke-dasharray="0 5"') && /<rect x="18" y="75" width="\d+" height="5" rx="2.5" fill="url\(#hbar\)"\/>/.test(run), 'running: a short solid pill and a dotted rest')
@@ -902,7 +935,9 @@ check('gallery shows the waiting helper card', () => {
 })
 
 // ---- overlap: the crab stands on the bar and keeps clear of words, chips and flags
-check('no overlaps: crab on the bar, 8 px clear of words and chips, every state and width', () => {
+// art.ts keeps CLEAR (12 px) between the crab and the words. A walking crab
+// sways 2 px each way, so at the end of its sway it is 10 px from the words.
+check('no overlaps: crab on the bar, 12 px clear of words and chips (also while it walks), every state and width', () => {
   const cut = (a, b, gap = 0) => a.x0 < b.x1 + gap && b.x0 < a.x1 + gap && a.y0 < b.y1 + gap && b.y0 < a.y1 + gap
   const extra = [
     S({ phase: 'waiting', waitingFor: 'permission', waitingText: 'OK to read README.md?', waitingSince: NOW - 90000, helpers: { running: 1, total: 1 } }),
@@ -915,13 +950,15 @@ check('no overlaps: crab on the bar, 8 px clear of words and chips, every state 
   for (const m of models) {
     for (const w of [280, 320, 480, 800, 1000]) {
       const boxes = []
-      stripSvg(m, { width: w, boxes })
+      const { svg } = stripSvg(m, { width: w, boxes })
       const crab = boxes.find((b) => b.kind === 'crab')
       assert.ok(crab, 'the crab has a box')
       seen++
       const at = `${m.phase}${m.waitingText ? ' (asked)' : ''} @${w}`
+      const gap = 12
       for (const b of boxes) {
-        if (b.kind === 'text' || b.kind === 'chip') assert.ok(!cut(crab, b, 8), `crab within 8 px of ${b.kind} ${at}: ${JSON.stringify([crab, b])}`)
+        // (0.01 px allowed for rounding)
+        if (b.kind === 'text' || b.kind === 'chip') assert.ok(!cut(crab, b, gap - 0.01), `crab within ${gap} px of ${b.kind} ${at}: ${JSON.stringify([crab, b])}`)
         if (b.kind === 'flag') assert.ok(!cut(crab, b), `crab covers a flag ${at}`)
         if (b.kind === 'bar') assert.ok(crab.y1 <= b.y0 + 0.01 && crab.y1 >= b.y0 - 0.01, `crab's feet on the bar's top edge ${at}`)
       }
