@@ -27,6 +27,9 @@ def wait_for(check, seconds=5.0):
         time.sleep(0.01)
 
 
+REAL_CONFIG = speak.load_config
+
+
 class QueueTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -41,6 +44,9 @@ class QueueTest(unittest.TestCase):
             for name in ("PIDFILE", "STATEFILE", "CMDFILE", "QUEUEFILE",
                          "QUEUELOCK", "DRAINFILE", "LASTCHATFILE")
         }
+        env = mock.patch.dict(os.environ, CLAUDE_CODE_ENTRYPOINT="cli")
+        env.start()
+        self.addCleanup(env.stop)
         patches.update(
             DRAIN_POLL=0.01, DRAIN_SETTLE=0.05,
             load_config=lambda: dict(self.cfg),
@@ -420,6 +426,46 @@ class QueueTest(unittest.TestCase):
         self.hook("me", "Back.")
         self.assertEqual(self.texts()[-1], "Back.")
         self.assertEqual(self.cfg["chats"], {})         # as all the others again
+
+    def test_off_for_all_is_quiet_at_once(self):
+        child = self.auto_reading("me")
+        self.switch("--auto", "off")
+        child.wait(5)
+
+    def test_an_error_is_said(self):
+        for error, word in (("rate_limit", "usage limit"), ("unknown", "check the chat")):
+            stdin = io.TextIOWrapper(io.BytesIO(json.dumps({"session_id": error, "error": error}).encode()))
+            with mock.patch.object(sys, "stdin", stdin):
+                self.assertEqual(speak.hook_fail_mode(), 0)
+            self.assertIn(word, self.texts()[-1])
+
+    def test_a_script_running_claude_is_not_read(self):
+        with mock.patch.dict(os.environ, CLAUDE_CODE_ENTRYPOINT="sdk-cli"):
+            self.hook("me", "For a program.")
+            self.ask_hook("Edit", {})
+        self.assertEqual(self.texts(), [])
+
+    def test_settings_being_saved_are_waited_for(self):
+        path = self.dir / "config.json"
+        path.write_text('{"auto_', encoding="utf-8")
+        with mock.patch.object(speak, "config_path", lambda: path):
+            threading.Timer(0.03, lambda: speak.save_config({"auto_read": "short"})).start()
+            self.assertEqual(REAL_CONFIG()["auto_read"], "short")
+
+    @unittest.skipUnless(os.name == "nt", "the spare voice is Windows' own")
+    def test_a_failing_voice_service_is_never_silence(self):
+        calls = []
+
+        def down(_text, out):
+            calls.append(out)
+            raise OSError("429")
+        with mock.patch.object(speak.time, "sleep"), mock.patch.object(sys, "stderr", io.StringIO()):
+            synth = speak.never_silent(down, self.cfg)
+            for n in (1, 2):
+                out = self.dir / f"{n}.wav"
+                synth("It’s still heard, every word of it.", out)
+                self.assertGreater(speak.wav_seconds(out), 1)
+        self.assertEqual(len(calls), 2)                 # tried twice, then not again
 
     def test_one_chat_reads_while_the_others_do_not(self):
         self.cfg["auto_read"] = "short"

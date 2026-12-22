@@ -124,6 +124,8 @@ class PlanHookTest(unittest.TestCase):
         hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
         entry, ask = hooks["PreToolUse"]
         self.assertEqual(ask["matcher"], "AskUserQuestion")
+        self.assertIn("--hook-fail", hooks["StopFailure"][0]["hooks"][0]["command"])
+        self.assertEqual(hooks["SessionEnd"][0]["matcher"], "clear")
         for e in (ask, hooks["PermissionRequest"][0]):
             self.assertIn("speak.py\" --hook-ask", e["hooks"][0]["command"])
             self.assertTrue(e["hooks"][0]["command"].endswith("|| exit 0"))

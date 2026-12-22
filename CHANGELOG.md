@@ -7,6 +7,10 @@ Newest first. One section per part.
 - **Time left on the strip**, after the clock. A time limit you gave ("you have 20 minutes") is counted down. A to-do list goes by its own pace. Otherwise "likely under 10 min more", learned from your past jobs; it needs 20 of them first.
 - **Why "likely under" and not one number:** tried on 872 past jobs, a single guess was off by 3.5 times, whatever it was based on. "Likely under" held 79% of the time.
 - **Old replies are never read on.** The voice now watches the chat itself: send a message and it drops what that chat said before, within half a second. This works in every open chat, also one from before an update.
+- **Never silent when the voice service fails.** It tries twice, then Windows' own voice reads the rest.
+- **Tables are read**, row by row, up to 8 rows; a longer one is named. Headings and list items no longer run together. Commit ids, emoji and arrows are not spelled out.
+- **It waits while a microphone is on** (at most 90 seconds) instead of starting over you.
+- **You hear when Claude stops with an error**, such as a usage limit. `/clear` ends the old chat's reading, and "off for all chats" is quiet at once. Claude run by a script is not read.
 - **"Always read aloud" is per chat.** The switch beside "Aa" and the terminal button turn one chat on or off. The item in the bottom bar is for all chats.
 - **Questions and permissions are read aloud** when "Always read aloud" is on. They go before waiting replies. A command is never read out, only what it is for.
 

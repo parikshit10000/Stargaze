@@ -55,6 +55,7 @@ import sys
 import tempfile
 import time
 import threading
+import unicodedata
 import urllib.request
 import wave
 
@@ -136,10 +137,14 @@ DEFAULTS = {
 
 def load_config() -> dict:
     cfg = dict(DEFAULTS)
-    try:
-        cfg.update(json.loads(config_path().read_text(encoding="utf-8")))
-    except (OSError, json.JSONDecodeError):
-        pass
+    for _ in range(5):                           # another chat may be saving it
+        try:
+            cfg.update(json.loads(config_path().read_text(encoding="utf-8")))
+            break
+        except FileNotFoundError:
+            break
+        except (OSError, ValueError):
+            time.sleep(0.02)
     return cfg
 
 
@@ -165,7 +170,15 @@ def set_chat(cfg: dict, chat: str, on: bool) -> None:
 def save_config(cfg: dict) -> None:
     p = config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    for _ in range(20):                          # a reader may have it open this instant
+        try:
+            os.replace(tmp, p)
+            return
+        except OSError:
+            time.sleep(0.01)
+    os.replace(tmp, p)
 
 
 def api_key(cfg: dict, provider: str) -> str:
@@ -294,9 +307,48 @@ def drop_paths(s: str) -> str:
     return re.sub(r"^([ \t]*(?:\d+\.)?)[ \t]*[:\u2013\u2014-][ \t]+", r"\1 ", s, flags=re.M)
 
 
+TABLE_ROWS = 8              # a longer table is for the eyes
+_ITEM = r"[ \t]*(?:#{1,6}[ \t]|[-*+][ \t]|\d+[.)][ \t])"
+_HEX = (r"(?<![\w./\\-])(?:wf_)?(?=[0-9a-f-]*\d)(?=[0-9a-f-]*[a-f])"       # not inside a file name
+        r"[0-9a-f]{7,40}(?:-[0-9a-f]{3,12})*(?![\w/\\-]|\.\w)")
+
+
+def table_words(m: re.Match) -> str:
+    """A small table, row by row: "Name: this, that." A big one is only named."""
+    def cells(row: str) -> list[str]:
+        said = [c.strip() for c in row.strip().strip("|").split("|")]
+        return ["yes" if re.fullmatch(r"[✓✔✅]\ufe0f?", c) else "no" if re.fullmatch(r"[✗✘❌]\ufe0f?", c)
+                else c for c in said]
+
+    rows = [cells(r) for r in m.group(0).strip().splitlines()
+            if not re.fullmatch(r"[\s|:-]+", r)]
+    if len(rows) > TABLE_ROWS + 1:
+        return f"\n\nA table with {len(rows) - 1} rows is on screen.\n\n"
+    out = []
+    for row in rows:
+        row = [c.rstrip(" .;") for c in row if c]
+        if row:
+            out.append(row[0] + (": " + ", ".join(row[1:]) if row[1:] else "") + ".")
+    return "\n\n" + "\n".join(out) + "\n\n"
+
+
+def end_lines(s: str) -> str:
+    """A heading or list item with no full stop would run into the next line."""
+    lines = s.splitlines()
+    for i, line in enumerate(lines):
+        after = lines[i + 1] if i + 1 < len(lines) else ""
+        bare = line.rstrip().rstrip("*_`\"')]")
+        if (bare and (bare[-1].isalnum() or bare[-1] in "%\u201d\u2019")
+                and (not after.strip() or re.match(r"[ \t]*#{1,6}[ \t]", line) or re.match(_ITEM, after))):
+            lines[i] = line.rstrip() + "."
+    return "\n".join(lines)
+
+
 def spoken_form(md: str, max_chars: int) -> str:
     """Markdown reads terribly aloud — strip everything that is not prose."""
     s = re.sub(r"```.*?```", " (code omitted) ", md, flags=re.S)
+    s = re.sub(r"(?:^[ \t]*\|.*\|[ \t]*(?:\n|\Z)){2,}", table_words, s, flags=re.M)
+    s = end_lines(s) if "\n" in s.strip() else s
     # Inline code: a file or path goes; anything else is read as words.
     s = re.sub(r"`([^`]*)`", lambda m: "\x00" if _is_pathlike(m.group(1)) else m.group(1), s)
     s = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", s)
@@ -307,11 +359,19 @@ def spoken_form(md: str, max_chars: int) -> str:
     s = re.sub(r"^\s*\|.*\|\s*$", " ", s, flags=re.M)   # tables
     s = re.sub(r"^[ \t]*[-*+]\s+", "", s, flags=re.M)   # bullets
     s = re.sub(r"^#{1,6}\s*", "", s, flags=re.M)        # headings
-    s = re.sub(r"[*#>]+", "", s)                         # marks, before the holes are tidied
+    s = re.sub(r"[*#<>]+", "", s)                        # marks, before the holes are tidied
+    s = re.sub(r"[ \t]*(?:→|⇒|➜|=>)[ \t]*", ", ", s)     # "Settings → Display"
+    s = re.sub(r"(?<=\d)[ \t]?×[ \t]?(?=\d)", " by ", s)
+    s = re.sub(r"(?<![\w/])[~≈][ \t]?(?=\d)", "about ", s)
+    s = "".join(c for c in s if c in "°©®™" or unicodedata.category(c) not in ("So", "Cs")
+                and c not in "\ufe0f\u200d")               # emoji and ticks
+    s = re.sub(_HEX, "\x00", s)                          # commit and run ids
     s = drop_paths(s)
     s = re.sub(r"(?<=[^\W_])_(?=[^\W_])", " ", s)    # auto_read -> auto read
     s = re.sub(r"[*_>#`]+", "", s)
-    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s+", " ", s)
+    s = re.sub(r"(?:(?<=\s)|^)[.,;:](?= |$)", "", s)      # left alone by what went
+    s = re.sub(r" {2,}", " ", s).strip()
     if len(s) > max_chars:
         cut = s[:max_chars]
         end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
@@ -694,11 +754,49 @@ def _spawn_player(cmd: list[str]) -> subprocess.Popen:
 # ---------------------------------------------------------------------- providers
 
 
+def spare_voice(text: str, out: pathlib.Path, cfg: dict) -> None:
+    """Windows' own voice, into a file: no network, no key, no limit."""
+    rate = max(-10, min(10, int((float(cfg["speed"] or 1.0) - 1.0) * 10)))
+    subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         "[Console]::InputEncoding=[Text.Encoding]::UTF8;"
+         "Add-Type -AssemblyName System.Speech;"
+         "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+         f"$s.Rate={rate};$s.SetOutputToWaveFile('{str(out).replace(chr(39), chr(39) * 2)}');"
+         "$s.Speak([Console]::In.ReadToEnd());$s.Dispose()"],
+        input=text.encode("utf-8"), capture_output=True, check=True, timeout=60, **quiet_win())
+
+
+def never_silent(synth, cfg: dict):
+    """A voice service can be down, slow or at its limit. Try twice, then let
+    the spare voice say this part and the rest: plain is better than nothing."""
+    failed = threading.Event()
+
+    def speak_it(text: str, out: pathlib.Path):
+        for again in (True, False):
+            if failed.is_set():
+                break
+            try:
+                timed = synth(text, out)
+                if wav_seconds(out) < len(text) / 100:       # far too short to be all of it
+                    raise RuntimeError("the voice service sent no sound")
+                return timed
+            except Exception as e:               # noqa: BLE001 — any fault, same answer
+                print(f"read-aloud: {e}", file=sys.stderr)
+                if again:
+                    time.sleep(1)
+        failed.set()
+        spare_voice(text, out, cfg)
+        return None
+    return speak_it
+
+
 def http_json(url: str, payload: dict, headers: dict) -> bytes:
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json", **headers})
-    with urllib.request.urlopen(req, timeout=120) as r:
+    # A long part takes longer to make. Two minutes of silence is no answer, though.
+    with urllib.request.urlopen(req, timeout=20 + len(req.data) / 40) as r:
         return r.read()
 
 
@@ -1106,6 +1204,7 @@ def play_chunked(text: str, cfg: dict, synth) -> None:
 # One process, one audio session for the whole reading.
 
 SKIP_MS = 10_000            # one press of back / forward
+MIC_WAIT = 90               # seconds an automatic reading waits for a microphone in use
 PAUSE_LIMIT = 15 * 60       # a reading left paused this long has been forgotten
 
 
@@ -1218,6 +1317,8 @@ class _DictationWatch(threading.Thread):
         self._fired = threading.Event()
         self._unduck = threading.Event()
         self.busy = False                        # the listener is dictating right now
+        self.mic_on = False                      # any microphone in use, also from before
+        self.looked = threading.Event()
 
     def take(self) -> bool:
         """True once per event: dictation has just started."""
@@ -1236,6 +1337,8 @@ class _DictationWatch(threading.Thread):
             me = os.getpid()
             known = audio.active_capture_pids()      # mics already busy are not news
             usual = set(known)
+            self.mic_on = bool(known - {me})
+            self.looked.set()
             seen_own = False
             while True:
                 time.sleep(0.25)
@@ -1257,6 +1360,7 @@ class _DictationWatch(threading.Thread):
                     self._fired.set()
                 usual &= active
                 self.busy = bool(active - usual - {me})
+                self.mic_on = bool(active - {me})
                 known = active
         except Exception:                        # noqa: BLE001 — a watcher must never cost the reading
             pass
@@ -1304,6 +1408,12 @@ def _play_chunked_win(chunks: list, cfg: dict, synth) -> None:
                   t0=round(time.time() - pos_ms / 1000 + lag, 3))
 
     try:
+        if _FROM and watch.enabled:              # nobody pressed a button for this one
+            publish("loading", 0)
+            watch.looked.wait(2)
+            until = time.time() + MIC_WAIT       # some programs never let go of it
+            while watch.mic_on and time.time() < until:
+                time.sleep(0.1)
         while 0 <= i < n:
             with gate:
                 at["i"] = i
@@ -1825,7 +1935,8 @@ def hook_ask_mode() -> int:
         if (event.get("tool_name") == "AskUserQuestion"
                 and event.get("hook_event_name") == "PermissionRequest"):
             return 0
-        text = ask_words(event) if reads_chat(load_config(), event.get("session_id")) else ""
+        text = ("" if by_script() or not reads_chat(load_config(), event.get("session_id"))
+                else ask_words(event))
         if not text:
             return 0
         path = event.get("transcript_path", "")
@@ -1838,6 +1949,34 @@ def hook_ask_mode() -> int:
             detach(["--drain"])
     except Exception as e:                        # noqa: BLE001 — deliberate
         print(f"read-aloud ask hook: {e}", file=sys.stderr)
+    return 0
+
+
+def by_script() -> bool:
+    """A program running Claude (`claude -p`, the SDK): nobody is in that chat."""
+    return os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk")
+
+
+def hook_fail_mode() -> int:
+    """StopFailure entry: the turn ended on an error, so no reply will come."""
+    try:
+        event = json.loads(_stdin_text() or "{}")
+        if by_script() or not reads_chat(load_config(), event.get("session_id")):
+            return 0
+        text = {"rate_limit": "Claude stopped: you have reached your usage limit.",
+                "overloaded": "Claude stopped: the service is too busy. Try again in a minute.",
+                "billing_error": "Claude stopped: there is a billing problem.",
+                "authentication_failed": "Claude stopped: you need to sign in again.",
+                }.get(str(event.get("error")), "Claude stopped with an error. Please check the chat.")
+        path = event.get("transcript_path", "")
+        session = str(event.get("session_id") or path)
+        asked = last_asked(pathlib.Path(path)) if path else 0
+        enqueue(text, session, chat_label(event.get("cwd", ""), session, path), asked, path)
+        make_way(session, asked)
+        if not drain_alive():
+            detach(["--drain"])
+    except Exception as e:                        # noqa: BLE001 — deliberate
+        print(f"read-aloud error hook: {e}", file=sys.stderr)
     return 0
 
 
@@ -1885,7 +2024,7 @@ def hook_mode() -> int:
         event = json.loads(_stdin_text() or "{}")
         cfg = load_config()
         mode = reads_chat(cfg, event.get("session_id"))
-        if not mode:
+        if not mode or by_script():
             return 0
         # Captured now: a reading that waits its turn must not pick up whatever
         # this chat has said by then.
@@ -1944,7 +2083,7 @@ def hook_plan_mode() -> int:
     (that would be read as a decision about the tool) and always exit 0."""
     try:
         event = json.loads(_stdin_text() or "{}")
-        if not reads_chat(load_config(), event.get("session_id")):
+        if by_script() or not reads_chat(load_config(), event.get("session_id")):
             return 0
         given = event.get("tool_input") or {}
         md = given.get("plan") or ""
@@ -2125,6 +2264,7 @@ def main() -> int:
     ap.add_argument("--detach", action="store_true")
     ap.add_argument("--hook", action="store_true")
     ap.add_argument("--hook-plan", action="store_true", dest="hook_plan")
+    ap.add_argument("--hook-fail", action="store_true", dest="hook_fail")
     ap.add_argument("--hook-ask", action="store_true", dest="hook_ask")
     ap.add_argument("--hook-prompt", action="store_true", dest="hook_prompt")
     ap.add_argument("--status", action="store_true")
@@ -2164,6 +2304,8 @@ def main() -> int:
         return hook_mode()
     if args.hook_plan:
         return hook_plan_mode()
+    if args.hook_fail:
+        return hook_fail_mode()
     if args.hook_ask:
         return hook_ask_mode()
     if args.hook_prompt:
@@ -2265,6 +2407,8 @@ def main() -> int:
         save_config(cfg)
         if not cfg["auto_read"]:
             clear_queue()                        # off means off for what waits, too
+            if reading_now().get("session"):     # and for what is being read by itself
+                stop()
         print("auto-read " + ("short — the first lines of every reply will be spoken"
                               if args.auto == "short"
                               else "on — every reply will be spoken" if cfg["auto_read"] else "off"))
@@ -2332,9 +2476,16 @@ def read_out(text: str, cfg: dict) -> int:
     # waiting on a cloud voice is exactly the window a second click lands in.
     claim()
     try:
-        synth = make_synth(cfg)
+        try:
+            synth = make_synth(cfg)
+        except SystemExit:                       # no key, or not set up
+            if not (_FROM and IS_WIN):
+                raise                            # a button shows the reason
+            synth = lambda part, out: spare_voice(part, out, cfg)
         if synth is None:
             speak_direct(text, cfg)
+        elif IS_WIN:
+            play_chunked(text, cfg, never_silent(synth, cfg))
         else:
             play_chunked(text, cfg, synth)
     except Exception as e:                        # noqa: BLE001

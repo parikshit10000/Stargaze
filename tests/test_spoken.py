@@ -44,6 +44,30 @@ class SpokenFormTest(unittest.TestCase):
         self.assertEqual(said("Open the vscode-extension/ folder and ~/.claude/settings.json then run npm test."),
                          "Open the folder and then run npm test.")
 
+    def test_a_small_table_is_read_row_by_row(self):
+        self.assertEqual(
+            said("Results:\n\n| Time | Voice |\n|---|:--|\n| **0.2 s** | went silent |\n| 3 s | ✅ |\n\nGood."),
+            "Results: Time: Voice. 0.2 s: went silent. 3 s: yes. Good.")
+
+    def test_a_big_table_is_only_named(self):
+        rows = "".join(f"| {n} | x |\n" for n in range(20))
+        self.assertEqual(said("| A | B |\n|---|---|\n" + rows), "A table with 20 rows is on screen.")
+
+    def test_headings_and_items_do_not_run_together(self):
+        self.assertEqual(said("## What changed\nTwo things:\n- the switch\n- the voice\n\n1. **Open it**\n2. Is it on?"),
+                         "What changed. Two things: the switch. the voice. 1. Open it. 2. Is it on?")
+        self.assertEqual(said("- one long item that\n  goes on here\n- two"), "one long item that goes on here. two.")
+
+    def test_marks_and_ids_are_not_spelled_out(self):
+        self.assertEqual(said("Open Settings → Display. ✅ Done, ~20 left at 1920×1080."),
+                         "Open Settings, Display. Done, about 20 left at 1920 by 1080.")
+        self.assertEqual(said("It is committed (e554deb) and pushed."), "It is committed and pushed.")
+        self.assertEqual(said("Evidence: notes/a/b.md, notes/a/fix-on-63b8a38.md"), "Evidence:")
+        self.assertEqual(said("Run wf_5fef0090-dfe is going."), "Run is going.")
+        self.assertEqual(said("Search for from:<that address>."), "Search for from:that address.")
+        for text in ("It took 1234567 steps.", "The facade is effaced.", "It is 21°C."):
+            self.assertEqual(said(text), text)
+
     def test_ordinary_words_stay(self):
         text = "Type /speak to start. It works and/or fails on 2.1.354, e.g. today."
         self.assertEqual(said(text), text)
@@ -71,7 +95,7 @@ class SpokenFormTest(unittest.TestCase):
 
     def test_a_bullet_that_starts_with_a_file_reads_clean(self):
         self.assertEqual(said("- `speak.py`: reads text aloud\n- **`panel.js`**: shows the panel"),
-                         "reads text aloud shows the panel")
+                         "reads text aloud. shows the panel.")
 
     def test_long_input_is_quick(self):
         import time

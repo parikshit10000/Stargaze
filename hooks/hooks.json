@@ -54,6 +54,29 @@
           }
         ]
       }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/speak.py\" --hook-fail || python \"${CLAUDE_PLUGIN_ROOT}/scripts/speak.py\" --hook-fail || exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/speak.py\" --hook-prompt || python \"${CLAUDE_PLUGIN_ROOT}/scripts/speak.py\" --hook-prompt || exit 0",
+            "timeout": 15
+          }
+        ]
+      }
     ]
   }
 }
