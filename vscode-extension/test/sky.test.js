@@ -511,8 +511,8 @@ function boot(opts) {
     await sleep(2500);
     const [far, near] = at(p);
     ok(near > far && far > 0, 'the sky drifts, near stars further than far ones (' + near.toFixed(1) + ' and ' + far.toFixed(1) + ' px in 2.5 s)');
-    ok(near < 12, 'and slowly');
-    ok(at(r)[1] > near * 1.3, 'faster while Claude works (' + at(r)[1].toFixed(1) + ' px)');
+    ok(near > 6 && near < 30, 'enough to see, and still slow');
+    ok(at(r)[1] > near * 1.8, 'clearly faster while Claude works (' + at(r)[1].toFixed(1) + ' px)');
     ok(!place(q).replace(/\|/g, ''), 'reduced motion: no drift at all');
     ok(!place(v).replace(/\|/g, ''), 'Claude waits for you: the sky is at rest');
     const n = p.$$('#cra-sky .cra-glint').length;
@@ -524,12 +524,19 @@ function boot(opts) {
     ok(place(p) === held, 'typing: the sky comes to rest');
     await sleep(2500);
     ok(place(p) !== held && p.t.timers.size >= count, 'and drifts on afterwards');
+    // Read aloud: the same, though Claude works.
+    const b = r.w.document.createElement('button'); b.className = 'cra-btn cra-composer'; b.dataset.state = 'playing';
+    r.$('#composer').appendChild(b); await sleep(2600);
+    const quiet = place(r); await sleep(600);
+    ok(place(r) === quiet, 'reading aloud: the drift comes to rest too');
+    b.remove(); await sleep(2200);
+    ok(place(r) !== quiet, 'and goes on when the reading ends');
     r.t.config = Object.assign({}, r.t.config, { animations: false }); await sleep(1200);
     const off = place(r); await sleep(500);
     ok(place(r) === off, 'Animations off: it stops at once');
     // The drift never shows the edge of a picture: the furthest any layer goes.
     const far2 = +(/var EDGE = (\d+)/.exec(SRC) || [])[1], room = +(/ROOM = (\d+)/.exec(SRC) || [])[1];
-    ok(36 + 7 <= far2 && 22 + 7 <= far2 && 52 + 9 <= room, 'pictures are wider than the furthest drift: no edge can show');
+    ok(22 + 7 <= far2 && 52 + 9 <= room && /background-repeat:repeat-x/.test(p.$('#cra-sky style').textContent), 'pictures are wider than the furthest drift: no edge can show');
     [p, q, r, v].forEach(x => x.close());
   }
 

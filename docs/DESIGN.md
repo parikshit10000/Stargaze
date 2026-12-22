@@ -649,10 +649,11 @@ that grows covers more sky and nothing is repainted. Moments and the floor
 light live in `.cra-front`, which ends at the composer's top. No composer:
 no cut-out.
 
-Drift (`moveSky`): one 20-a-second clock moves five oversized layers (far
+Drift (`moveSky`): one 25-a-second clock moves five oversized layers (far
 stars, near stars, Milky Way, violet clouds, blue clouds) by `transform`
-only, near ones further. Up to 9 bright stars glint in turn. The layers lean
-up to 9 px towards the pointer. Pace: 1 in general, 2.2 while thinking or
+only. Stars flow left without end (the picture repeats): near ones 7 px a
+second at pace 1, far ones 3; the clouds sway. Up to 9 bright stars glint in turn. The layers lean
+up to 9 px towards the pointer. Pace: 1 in general, 3 while thinking or
 working, 0 while waiting, typing, dictating or reading aloud (it glides to
 rest, then no timer runs), under reduced motion and with animations off.
 

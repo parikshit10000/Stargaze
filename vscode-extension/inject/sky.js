@@ -19,7 +19,7 @@
  *   data-state="playing" (buttons.js keeps it), the picture is held.
  * - Behind the box: the sky fills the panel at one size, with a hole where the
  *   message box is. A box that grows covers more of it and moves nothing.
- * - Calm: the sky drifts a pixel or two a second, faster while Claude works; it
+ * - Calm: the stars flow slowly to the left, clearly faster while Claude works; the sky
  *   comes to rest while Claude waits for him, he types, or a reply is read. Only
  *   `transform` and `opacity` animate (plus the stroke of a finished helper's
  *   constellation); nothing flashes.
@@ -347,8 +347,8 @@
     '#cra-sky .cra-mood{transition:opacity .4s ease}' +
     // Stars over the text column are dimmed to 55% so none reads as a dot or
     // an accent inside a word; the side gutters keep their full brightness.
-    '#cra-sky .cra-stars,#cra-sky .cra-far{position:absolute;left:-' + EDGE + 'px;top:-' + EDGE + 'px;right:-' + EDGE + 'px;bottom:-' + EDGE + 'px;' +
-      'background-repeat:no-repeat}' +
+    '#cra-sky .cra-stars,#cra-sky .cra-far{position:absolute;left:-' + EDGE + 'px;top:-' + EDGE + 'px;bottom:-' + EDGE + 'px;' +
+      'width:calc(200% + ' + 4 * EDGE + 'px);background-repeat:repeat-x}' +   // the picture twice, side by side: it flows without end
     '#cra-sky .cra-starbox{' +
       '-webkit-mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.55) 9%,rgba(0,0,0,.55) 91%,#000 95%,#000 100%);' +
       'mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.55) 9%,rgba(0,0,0,.55) 91%,#000 95%,#000 100%)}' +
@@ -776,14 +776,15 @@
   // One slow clock moves everything. Every depth follows the same path, the near
   // ones further: that is what makes the sky look deep. The pace says what is
   // going on: quicker while Claude works, at rest when it is his moment.
-  var TICK_MS = 50, GLINTS = 9;
+  var TICK_MS = 40, GLINTS = 9;
+  var FLOW = 7, FAR_FLOW = 3;                  // px a second at pace 1: near stars, far stars
   var driftTimer = null, pace = 0, skyTime = 0, lastTick = 0;
   var lean = { x: 0, y: 0, toX: 0, toY: 0 };   // towards the pointer, -1..1
 
   function wantedPace() {
     var phase = live && live.phase;
     if (!root || !animOK() || document.hidden || held || touching || phase === 'waiting') return 0;
-    return phase === 'working' || phase === 'thinking' ? 2.2 : 1;
+    return phase === 'working' || phase === 'thinking' ? 3 : 1;
   }
 
   function wakeDrift() {
@@ -799,8 +800,8 @@
     if (!root) return;
     var at = now(), dt = clamp(at - lastTick, 0, 200) / 1000, to = wantedPace();
     lastTick = at;
-    pace += (to - pace) * Math.min(1, dt * 1.6);     // about a second to pick up or to settle
-    if (!to && pace < 0.02) { pace = 0; return; }    // at rest: no clock runs
+    pace += (to - pace) * Math.min(1, dt * 2.5);     // a second or so to pick up or to settle
+    if (!to && pace < 0.04) { pace = 0; return; }    // at rest: no clock runs
     skyTime += dt * pace;
     lean.x += (lean.toX - lean.x) * Math.min(1, dt * 1.4) * Math.min(1, pace);
     lean.y += (lean.toY - lean.y) * Math.min(1, dt * 1.4) * Math.min(1, pace);
@@ -812,15 +813,29 @@
     if (el) el.style.transform = 'translate3d(' + x.toFixed(2) + 'px,' + y.toFixed(2) + 'px,0)' + (scale ? ' scale(' + scale.toFixed(4) + ')' : '');
   }
 
+  // One picture of stars, in px: after that far the flow starts over, unseen.
+  function lap() { return starW + 2 * EDGE; }
+  function flowed() { return (skyTime * FLOW) % lap(); }
+
+  // Something that rides with the near stars, `x` px into their picture. When it
+  // has left on the left it goes to the second copy, still out of sight.
+  function ride(item, off) {
+    var left = item.x - EDGE + (item.x < off ? lap() : 0);
+    if (item.left !== left) { item.left = left; item.el.style.left = left.toFixed(1) + 'px'; }
+  }
+
   function moveSky(t) {
-    var x = Math.sin(t / 26), y = Math.sin(t / 35);
-    shift(parts.farBox, 13 * x - 2 * lean.x, 8 * y - 2 * lean.y);
-    shift(parts.nearBox, 36 * x - 7 * lean.x, 22 * y - 7 * lean.y);
-    shift(parts.band, 22 * x - 3 * lean.x, 13 * y - 3 * lean.y);
-    shift(parts.nebula, 48 * Math.sin(t / 19) - 5 * lean.x, 30 * Math.sin(t / 23) - 5 * lean.y, 1.04 - 0.04 * Math.cos(t / 31));
-    shift(parts.blue, -52 * Math.sin(t / 16) - 9 * lean.x, 36 * Math.sin(t / 21) - 9 * lean.y, 1.05 - 0.05 * Math.cos(t / 27));
+    var off = flowed(), x = Math.sin(t / 12), y = Math.sin(t / 15);
+    shift(parts.farBox, -((t * FAR_FLOW) % lap()) - 2 * lean.x, -2 * lean.y);
+    shift(parts.nearBox, -off - 7 * lean.x, -7 * lean.y);
+    shift(parts.band, 40 * x - 3 * lean.x, 22 * y - 3 * lean.y);
+    shift(parts.nebula, 48 * Math.sin(t / 9) - 5 * lean.x, 30 * Math.sin(t / 11) - 5 * lean.y, 1.04 - 0.04 * Math.cos(t / 15));
+    shift(parts.blue, -52 * Math.sin(t / 8) - 9 * lean.x, 36 * Math.sin(t / 10) - 9 * lean.y, 1.05 - 0.05 * Math.cos(t / 13));
+    if (bloomEl) ride(bloomEl.star, off);
     for (var i = 0; i < parts.glints.length; i++) {
-      var g = parts.glints[i], up = Math.max(0, Math.sin(t / g.slow + g.from));
+      var g = parts.glints[i];
+      ride(g, off);
+      var up = Math.max(0, Math.sin(t / g.slow + g.from));
       var o = Math.pow(up, 10);                      // dark most of the time, then a slow swell
       setStyle(g.el, 'opacity', o < 0.01 ? '0' : (0.9 * o).toFixed(2));
       if (o >= 0.01) g.el.style.transform = 'scale(' + (0.45 + 0.55 * o).toFixed(3) + ')';
@@ -834,9 +849,10 @@
     var shown = STARS.slice(0, Math.min(n, STAR_TOTAL)).sort(function (a, b) { return b.size - a.size; });
     parts.glints = shown.slice(0, GLINTS).map(function (s) {
       var el = div('cra-glint', parts.nearBox);
-      el.style.left = (s.x * w - EDGE).toFixed(1) + 'px';
       el.style.top = (s.y * h - EDGE).toFixed(1) + 'px';
-      return { el: el, slow: 3 + 2.5 * s.y, from: 40 * s.x };
+      var g = { el: el, x: s.x * w, slow: 3 + 2.5 * s.y, from: 40 * s.x };
+      ride(g, flowed());
+      return g;
     });
   }
 
@@ -1045,18 +1061,17 @@
   }
   function bloom(r, size) {
     var at = null, n = Math.max(0, Math.min(starN, STAR_TOTAL)), all = skySize();
-    var moved = /translate3d\(([-\d.]+)px,([-\d.]+)px/.exec(parts.nearBox.style.transform) || [0, 0, 0];
-    var mx = +moved[1], my = +moved[2];                  // where the drift has the near stars now
+    var off = flowed(), W = lap(), leanX = -7 * lean.x, leanY = -7 * lean.y;   // where the flow has the near stars now
     var start = Math.floor(r() * Math.max(1, n));
     for (var i = 0; i < n && i < 60 && !at; i++) {
-      var s = STARS[(start + i) % n], sx = Math.round(s.x * (all.w + 2 * EDGE) - EDGE + mx), sy = Math.round(s.y * (all.h + 2 * EDGE) - EDGE + my);
+      var s = STARS[(start + i) % n], sx = Math.round((s.x * W - off + W) % W - EDGE + leanX), sy = Math.round(s.y * (all.h + 2 * EDGE) - EDGE + leanY);
       if (sx > 8 && sx < size.w - 8 && sy < size.h - 8 && boxFree(sx, sy)) at = { x: sx, y: sy };
     }
     if (!at) {
       var cols = Math.max(1, Math.floor((size.w - 16) / 24)), rows = Math.max(1, Math.floor((size.h - HEADER_PX - 16) / 24));
-      var off = Math.floor(r() * cols * rows);
+      var first = Math.floor(r() * cols * rows);
       for (var j = 0; j < cols * rows && !at; j++) {
-        var c = (off + j) % (cols * rows);
+        var c = (first + j) % (cols * rows);
         var gx = 8 + (c % cols) * 24 + 6, gy = HEADER_PX + 8 + Math.floor(c / cols) * 24 + 6;
         if (boxFree(gx, gy)) at = { x: gx, y: gy };
       }
@@ -1064,8 +1079,9 @@
     if (!at) return null;
     if (bloomEl) bloomEl.remove();
     bloomEl = div('cra-bloom', parts.nearBox);           // it drifts on with the other stars
-    bloomEl.style.left = (at.x - 6 - mx) + 'px';
-    bloomEl.style.top = (at.y - 6 - my) + 'px';
+    bloomEl.star = { el: bloomEl, x: (at.x - 6 - leanX + EDGE + off) % W };
+    ride(bloomEl.star, off);
+    bloomEl.style.top = (at.y - 6 - leanY) + 'px';
     bloomTurn = live && live.turnStartedAt != null ? live.turnStartedAt : null;
     return bloomEl;
   }
