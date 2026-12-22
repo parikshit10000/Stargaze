@@ -755,7 +755,7 @@ async function focusClaude() {
 
 // What a chat's crab does, when the mod's post did not say (an older mod).
 const POSES = ['think', 'read', 'hammer', 'type', 'search', 'cheer', 'slump', 'wave', 'plan',
-  'clock', 'shrug', 'dizzy', 'ready', 'asleep', 'stopped'];
+  'clock', 'dizzy', 'ready', 'asleep', 'stopped'];
 const PHASE_POSE = { idle: 'ready', thinking: 'think', working: 'type', waiting: 'wave', done: 'cheer', error: 'slump' };
 
 // GET /sessions (SessionsReply in model.ts), newest first.

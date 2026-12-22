@@ -2,10 +2,11 @@
 
 **Hear Claude's replies. See what Claude is doing.**
 
-<img src="docs/preview/live-working.png" alt="Claude Code panel. Status strip above the message box: Working, 2:14, task 4 of 7, writing tests. A pixel crab walks the bar. Faint stars behind the chat." width="300"> <img src="docs/preview/live-done.png" alt="The same panel when done: Done, took 2:14, 3 files changed, all 7 tasks done, green bar. A small constellation in the sky." width="300">
+<img src="docs/preview/live-working.png" alt="Claude Code panel. Status strip above the message box: Working, 2:14, task 4 of 7, writing tests. A pixel crab with a thought cloud. Faint stars behind the chat." width="300"> <img src="docs/preview/live-done.png" alt="The same panel when done: Done, 2:14, what was read and changed. The crab cheers." width="300">
 
 - **Read aloud.** Claude's replies are read to you. The words light up as they are read.
-- **Live feedback.** A calm strip above the message box shows what Claude is doing.
+- **Live feedback.** A small crab above the message box shows what Claude is doing. One look answers "Do I need to do anything?"
+- **Plans, loops and other chats.** Plans are read aloud. Loops show the next check. A row of small crabs shows your other open chats.
 - **Calm by design.** One cue at a time. Nothing flashes. Nothing you have is removed or moved.
 
 Made for people who find long text hard to read: dyslexia, ADHD, low vision,
@@ -77,6 +78,7 @@ Start a new Claude Code session to see the strip.
 | Helper cards | yes | yes | yes | open by themselves only where they dock beside the chat; else the **Helpers** button or `/helpers` |
 | Make room button | no | yes | yes | shows when the chat is 85% full; it runs `/compact` |
 | Terminal buttons | yes | no | no | the panel has its own speaker buttons |
+| Speaker in the plan tab, read from here, Aa options | no | yes | yes | needs the in-chat buttons |
 | Sky | no | yes | yes | dark themes only |
 | Needs you in the status bar | no | yes | yes | |
 | Taskbar blink | no | yes | yes | Windows only |

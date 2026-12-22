@@ -227,10 +227,16 @@ const book = (): string => box(1.5, 5, 9, 4, '#3F6FD0') + box(2, 4.6, 3.8, 3.9, 
 const hammerAt = (P: Palette, turn: number): string => `<g transform="rotate(${turn} 12 4)">` +
   box(11.6, -2.6, 0.9, 6.8, '#C58B4C') + box(9.9, -4.2, 4.3, 2.1, '#AEB9CB') + box(9.9, -2.5, 4.3, 0.4, '#7F8BA0') + box(14.2, -3.8, 0.6, 1.3, '#7F8BA0') + fist(P, 11.1, 2.6) + '</g>'
 const nail = (d: number): string => box(14.6, 7, 5.4, 1.9, '#A87443') + box(14.6, 7, 5.4, 0.5, '#C58B4C') + box(16.8, 5.2 + d, 0.6, 1.9 - d, '#D5DCE8') + box(16.3, 4.9 + d, 1.6, 0.45, '#EEF2F8')
-const laptop = (): string => box(2, 4.4, 8, 3.7, '#39435C') + box(2.35, 4.75, 7.3, 3, '#4A5778') + box(5.4, 5.7, 1.2, 1.1, '#8FE3B4') + box(1.1, 8.1, 9.8, 0.8, '#97A3BD')
-const TRACK = [[0.4, 8.2], [1.7, 7.7], [2.8, 6.9], [4.3, 6.3], [5.6, 6.5], [6.8, 7.1]]
-const planMap = (): string => box(-1, 4.4, 14, 5, '#EBD6A4') + box(3.6, 4.4, 0.35, 5, '#CDB279') + box(8.2, 4.4, 0.35, 5, '#CDB279') + box(-1.4, 4.1, 0.8, 5.6, '#C79B57') + box(12.6, 4.1, 0.8, 5.6, '#C79B57') +
-  TRACK.map(([x = 0, y = 0]) => box(x, y, 0.7, 0.5, '#8A5A2B')).join('') + pixels(['X...X', '.X.X.', '..X..', '.X.X.', 'X...X'], { X: '#D9363E' }, 0.52, 9.3, 5.4)
+/** The screen faces the person: a prompt mark, and lines that fill as it types. */
+const screen = (typed: number): string => box(12.4, -2.6, 8.2, 8, '#97A3BD') + box(13, -2, 7, 6.6, '#1B2436') + box(15.6, 5.4, 1.8, 1.7, '#7F8BA0') + box(14, 7.1, 5, 0.8, '#97A3BD') +
+  pixels(['G..', '.G.', 'G..'], { G: '#8FE3B4' }, 0.55, 13.6, -1.3) + box(15.6, -0.8, typed, 0.6, '#8FE3B4') + box(13.6, 1.2, 4.6, 0.6, '#C9D3F5') + box(13.6, 2.6, 3.2, 0.6, '#C9D3F5')
+const keys = (): string => box(7.6, 8.1, 6.2, 0.9, '#C9D3F5') + box(8, 8.35, 5.4, 0.35, '#7F8BA0')
+/** A list held up for the person to look at. */
+const planBoard = (): string => box(0.6, -5.4, 10.8, 7.2, '#A87443') + box(1.2, -4.7, 9.6, 6, '#FFFDF4') + box(4.4, -5.6, 3.2, 1.3, '#AEB9CB') +
+  [-3.6, -1.8, 0].map((y, i) => box(1.8, y, 1.1, 1.1, '#3F6FD0') + box(2.1, y + 0.3, 0.5, 0.5, '#FFFDF4') + box(3.6, y + 0.3, i === 1 ? 4.6 : 6.2, 0.5, '#6E7A94')).join('')
+/** The yellow "!": only where the person has to act. */
+const bang = (): string => '<rect x="-5.6" y="-4.4" width="3.6" height="4.8" rx=".9" fill="#F4B740"/>' + box(-3.3, 0.2, 1, 1, '#F4B740') + box(-4.25, -3.6, 0.9, 2, '#3A2503') + box(-4.25, -1, 0.9, 0.8, '#3A2503')
+const cloud = (): string => '<g shape-rendering="auto" fill="#F4F6FF"><circle cx="13.9" cy="-1.9" r="2.1"/><circle cx="16.4" cy="-3.1" r="2.5"/><circle cx="18.5" cy="-1.8" r="2"/><circle cx="16.3" cy="-1" r="2.2"/><circle cx="12.7" cy="1.3" r=".8"/><circle cx="11.3" cy="2.5" r=".5"/></g>'
 const alarmClock = (x: number, y: number): string => box(x + 0.3, y - 0.9, 1.5, 1, '#D7A335') + box(x + 3.2, y - 0.9, 1.5, 1, '#D7A335') +
   `<g shape-rendering="auto"><circle cx="${n2(x + 2.5)}" cy="${n2(y + 2.7)}" r="2.75" fill="#F2BE4A"/><circle cx="${n2(x + 2.5)}" cy="${n2(y + 2.7)}" r="2.05" fill="#FFFDF4"/></g>` +
   box(x + 2.3, y + 1.3, 0.42, 1.6, '#2B3246') + box(x + 2.3, y + 2.5, 1.4, 0.42, '#2B3246') + box(x + 0.6, y + 5, 0.7, 0.7, '#D7A335') + box(x + 3.7, y + 5, 0.7, 0.7, '#D7A335')
@@ -239,9 +245,6 @@ const CONFETTI: [number, number, string][] = [
   [-2, 1, '#6FA8F2'], [14, 1, '#F6CB4C'], [4, -3.4, '#EF7FB1'], [8.4, -3.4, '#F6CB4C'],
 ]
 const star = (x: number, y: number): string => pixels(['..Y..', '..Y..', 'YYYYY', '.YYY.', '.Y.Y.'], { Y: '#F6CB4C' }, 0.42, x, y)
-const openArms = (P: Palette): string => '<g class="lift">' +
-  box(-1.2, 4.4, 2.4, 1, P.C) + box(-2, 3.6, 1, 1.4, P.C) + box(-5, 2.9, 3.6, 0.9, P.C) + box(-5, 2.1, 0.8, 0.9, P.C) +
-  box(10.8, 4.4, 2.4, 1, P.C) + box(13, 3.6, 1, 1.4, P.C) + box(13.4, 2.9, 3.6, 0.9, P.C) + box(16.2, 2.1, 0.8, 0.9, P.C) + '</g>'
 const wavingArm = (P: Palette, turn: number): string => `<g transform="rotate(${turn} 10.5 4)">${box(10.2, -1, 1, 5, P.C)}${claw(P, 9.2, -3.4)}${box(9.2, -1.6, 3, 0.7, P.C)}</g>`
 
 /** One loop, `t` seconds into it: "name 3s ease-in-out -1.2s infinite". */
@@ -262,10 +265,9 @@ type PoseArt = {
 export const POSES: Record<Pose, PoseArt> = {
   think: {
     says: 'thinking',
-    draw: (P) => leftUp(P) + torso(P) + eyes(P, 0.5, -0.6) + flatMouth(P) + box(10, 4.6, 1, 1, P.C) + box(8.6, 5.2, 1.6, 1.6, P.C) + box(8.6, 4.7, 0.5, 0.6, P.C) +
-      box(11.4, 1.2, 0.7, 0.7, '#F4F6FF') + box(12.4, -0.2, 1, 1, '#F4F6FF') + '<rect x="13.2" y="-4.6" width="6.6" height="3.9" rx=".9" fill="#F4F6FF"/>' +
-      [14.5, 16.1, 17.7].map((x, i) => `<g class="d${i}">${box(x, -3, 0.8, 0.8, '#4A5778')}</g>`).join(''),
-    move: (t) => [1, 0.5, 0].map((plus, i) => `.d${i}{${loopCss('fade', 1.5, 'ease-in-out', t, plus)}}`).join('') + FADE,
+    draw: (P) => box(0.6, 5, 1.4, 1, P.C) + box(-0.4, 5.6, 1.6, 1.4, P.C) + torso(P) + eyes(P, 0.6, -0.7) + box(5.4, 4.8, 1.6, 0.45, P.M) + box(9.6, 5, 1.6, 1, P.C) + box(6.6, 5.6, 3.2, 1.2, P.C) + box(6.6, 5, 0.7, 0.8, P.C) +
+      cloud() + `<g class="d0">${pixels(['.YYY.', 'YYYYY', 'YYYYY', '.YYY.'], { Y: '#F0A500' }, 0.6, 14.8, -4.3)}</g>` + box(15.7, -1.9, 1.2, 0.9, '#7F8BA0'),
+    move: (t) => `.d0{${loopCss('glow', 2, 'ease-in-out', t)}}@keyframes glow{0%,100%{opacity:.6}50%{opacity:1}}`,
   },
   read: {
     says: 'reading',
@@ -280,8 +282,8 @@ export const POSES: Record<Pose, PoseArt> = {
   },
   type: {
     says: 'running a command',
-    draw: (P) => armsLow(P) + torso(P) + box(4, 3, 1, 1.3, P.K) + box(7, 3, 1, 1.3, P.K) + laptop() +
-      flip(fist(P, -0.2, 5.6) + fist(P, 10.2, 6.8) + box(-1.6, 4.6, 0.6, 0.6, '#8FE3B4'), fist(P, -0.2, 6.8) + fist(P, 10.2, 5.6) + box(13, 4.6, 0.6, 0.6, '#8FE3B4')),
+    draw: (P) => box(0.6, 5, 1.4, 1, P.C) + torso(P) + eyes(P, 1, 0) + flatMouth(P) + keys() +
+      flip(screen(1.4) + fist(P, 8, 5.7) + fist(P, 11, 6.6), screen(3.6) + fist(P, 8, 6.6) + fist(P, 11, 5.7)),
     move: flipCss(0.6),
   },
   search: {
@@ -311,21 +313,16 @@ export const POSES: Record<Pose, PoseArt> = {
   wave: {
     says: 'needs you',
     draw: (P) => claw(P, -1.2, 2.2) + box(0.6, 4, 1.4, 1, P.C) + torso(P) + wideEyes(P) + box(4.75, 4.9, 2.5, 1.2, P.M) + box(5.25, 5.6, 1.5, 0.5, '#EF8E8E') +
-      flip(wavingArm(P, -16), wavingArm(P, 24)) + '<rect x="-5.6" y="-4.4" width="3.6" height="4.8" rx=".9" fill="#F4B740"/>' + box(-3.3, 0.2, 1, 1, '#F4B740') + box(-4.25, -3.6, 0.9, 2, '#3A2503') + box(-4.25, -1, 0.9, 0.8, '#3A2503'),
+      flip(wavingArm(P, -16), wavingArm(P, 24)) + bang(),
     move: flipCss(0.8),
   },
   plan: {
     says: 'plan ready',
-    draw: (P) => torso(P) + wideEyes(P, 0.1) + planMap() + fist(P, -1.9, 5.4) + fist(P, 11.9, 5.4),
+    draw: (P) => bang() + planBoard() + torso(P) + wideEyes(P) + box(5, 5.1, 2, 0.7, P.M) + box(0, 1.6, 1, 3.4, P.C) + box(0.4, 4, 1.8, 1, P.C) + box(11, 1.6, 1, 3.4, P.C) + box(9.8, 4, 1.8, 1, P.C) + fist(P, -0.6, 0) + fist(P, 10.6, 0),
   },
   clock: {
     says: 'waiting for the next check',
     draw: (P) => armsFlat(P) + torso(P, 1, false) + shutEyes(P) + zzz(8.6, 1.6) + alarmClock(14, 2.4),
-  },
-  shrug: {
-    says: 'nothing new',
-    draw: (P) => openArms(P) + torso(P) + eyes(P, 0, -0.6) + flatMouth(P) + pixels(['.QQQ.', 'Q...Q', '...Q.', '..Q..', '.....', '..Q..'], { Q: '#C9D3F5' }, 0.85, 4.7, -3.6),
-    move: (t) => `.lift{${loopCss('lift', 2.4, 'ease-in-out', t)}}@keyframes lift{0%,55%,100%{transform:translateY(0)}20%,40%{transform:translateY(-.9px)}}`,
   },
   dizzy: {
     says: 'going in circles',

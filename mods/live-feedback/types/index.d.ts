@@ -78,7 +78,7 @@ export type LiveState = {
   /** Which working pose fits the step shown in nowText; it moves with it. */
   doing?: 'read' | 'hammer' | 'type' | 'search'
   /** A result just now: cleared after 2 s. */
-  reaction?: 'cheer' | 'slump' | 'shrug'
+  reaction?: 'cheer' | 'slump'
   /** Whole minutes with no news, from 3 on. */
   quietMin?: number
   /** Times the same step with the same input failed in a row, from 1. */
@@ -126,7 +126,7 @@ export type LivePose =
   | 'think' | 'read' | 'hammer' | 'type' | 'search'
   | 'cheer' | 'slump'
   | 'wave' | 'plan'
-  | 'clock' | 'shrug' | 'dizzy'
+  | 'clock' | 'dizzy'
   | 'ready' | 'asleep' | 'stopped'
 
 /** What the companion says: whether it answers, and the other open chats. */

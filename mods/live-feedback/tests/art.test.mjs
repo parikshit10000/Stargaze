@@ -507,7 +507,7 @@ check('poseOf: the first rule that fits wins', () => {
     ['dizzy', { ...working, repeats: 3, reaction: 'cheer' }],
     ['dizzy', { phase: 'idle', loop: { ...LOOP, failedInRow: 3 } }],
     ['read', { ...working, repeats: 2 }],
-    ['cheer', { ...working, reaction: 'cheer' }], ['slump', { ...working, reaction: 'slump' }], ['shrug', { phase: 'done', reaction: 'shrug', loop: LOOP }],
+    ['cheer', { ...working, reaction: 'cheer' }], ['slump', { ...working, reaction: 'slump' }],
     ['cheer', { phase: 'done' }], ['clock', { phase: 'done', loop: { ...LOOP, nextAt: null } }],
     ['clock', { phase: 'done', loop: LOOP }], ['clock', { phase: 'done', reaction: 'cheer', loop: LOOP }],
     ['think', { phase: 'thinking' }], ['think', { phase: 'working' }],
@@ -522,7 +522,7 @@ check('poseOf: the first rule that fits wins', () => {
 const crabIn = (svg) => (svg.match(/<g transform="translate\([^)]*\) scale\([^)]*\)" shape-rendering="crispEdges">.*?(?=<text)/) || [])[0]
 const poseModel = {
   think: { phase: 'thinking' }, read: { phase: 'working', doing: 'read' }, hammer: { phase: 'working', doing: 'hammer' }, type: { phase: 'working', doing: 'type' }, search: { phase: 'working', doing: 'search' },
-  cheer: { phase: 'done' }, slump: { phase: 'error' }, wave: { phase: 'waiting' }, plan: { phase: 'waiting', planReady: true }, clock: { loop: LOOP }, shrug: { phase: 'done', reaction: 'shrug' },
+  cheer: { phase: 'done' }, slump: { phase: 'error' }, wave: { phase: 'waiting' }, plan: { phase: 'waiting', planReady: true }, clock: { loop: LOOP },
   dizzy: { phase: 'working', repeats: 3 }, ready: {}, asleep: { dozing: true }, stopped: { stopped: true },
 }
 check('every pose is drawn, and no two look alike', () => {
@@ -550,7 +550,7 @@ check('the crab stands in one fixed spot', () => {
 })
 check('only the crab moves; rest is still', () => {
   for (const o of [{ loop: LOOP }, {}, { dozing: true }, { stopped: true }, { phase: 'error' }]) assert.ok(!/\.(?:f1|d0|tear|scan|jump|lift|wob|page)\{/.test(stripSvg(S(o), { width: 800 }).svg), JSON.stringify(o))
-  const moves = { think: 'd0', read: 'page', hammer: 'f1', type: 'f1', search: 'scan', wave: 'f1', shrug: 'lift', dizzy: 'wob' }
+  const moves = { think: 'd0', read: 'page', hammer: 'f1', type: 'f1', search: 'scan', wave: 'f1', dizzy: 'wob' }
   for (const [pose, cls] of Object.entries(moves)) assert.ok(stripSvg(S(poseModel[pose]), { width: 800 }).svg.includes(`.${cls}{`), `${pose} moves`)
   assert.match(stripSvg(doneAt(0), { width: 480 }).svg, /\.jump\{animation:jump \.8s [^}]* 2 both\}/, 'cheer: two jumps')
   assert.ok(!stripSvg(doneAt(1700), { width: 480 }).svg.includes('.jump{'), 'then it holds still')

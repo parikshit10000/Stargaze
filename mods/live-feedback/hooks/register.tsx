@@ -44,7 +44,7 @@ const FOUND_MAX = 70
 const CONTINUE_MS = 10 * 60_000
 // A helper's permission prompt shows as Needs you at most this long with no news.
 const HELPER_ASK_MAX_MS = 10 * 60_000
-// A cheer, slump or shrug holds this long.
+// A cheer or slump holds this long.
 const REACTION_MS = 2_000
 // "No news for 3 min" from here on, while Claude works.
 const QUIET_FROM_MIN = 3
@@ -1008,7 +1008,7 @@ function holdPhrase($: E$, phrase: string, doing: StripModel['doing'], waitMs: n
   })
 }
 
-/** A cheer, slump or shrug: two seconds, then the crab goes back to what it does. */
+/** A cheer or slump: two seconds, then the crab goes back to what it does. */
 async function react($: E$, reaction: NonNullable<StripModel['reaction']>): Promise<void> {
   await update($, live, (s): LiveState => ({ ...s, reaction }))
   reactionTimer?.cancel()
@@ -2237,7 +2237,6 @@ export const register: Register = on => {
           syncTick($, 'done')
           fadeLater($, s.turn)
           stillLater($, s.turn)
-          if (isQuiet) await react($, 'shrug')
           // Nothing new is no news: a quiet round sets off no moment in the sky.
           await post($, isQuiet ? undefined : isAllDone ? 'tasks-done' : 'reply-done')
           // A helper's prompt is still up: Needs you again, Done shows once it is answered.

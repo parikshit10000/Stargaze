@@ -22,43 +22,57 @@ version, with install steps, is the [README](../README.md).
 | --- | --- | --- |
 | 🔊 | **Read aloud** | Reads Claude's last reply, a part you highlight, or your own draft. Pause, go back 10 s, skip 10 s, stop. |
 | 🖍️ | **Follow-along highlight** | The word being read is highlighted in the chat, so your eyes can follow your ears. |
-| 🦀 | **Status strip** | "Working · 2:14", a bar with one piece per task, and a small pixel crab that shows the mood at a glance. |
+| 🦀 | **Status strip** | A small crab whose body says what is happening, with real facts beside it. |
 | 🧑‍🤝‍🧑 | **Helper cards** | One card per helper agent: what it does, its model, its time, its tokens and cost. |
 | 🌌 | **Sky** | A quiet star field behind the chat (dark themes only). More stars as the chat fills up. A soft green aurora when the whole task list is done. |
 | 🔔 | **Needs you** | When Claude waits for you, the status bar says so, and the taskbar button blinks once if the window is in the back. |
 
 ### The status strip
 
-Claude is working. The bar has one piece per task. The crab walks along it.
-With no task list, the strip says what Claude is doing in plain words, like
-"Reading extension.js". A command is never shown as typed.
+The crab stands in one fixed spot. Its body says what is happening. The words
+beside it say what Claude really did. A bar shows only when Claude keeps a
+to-do list.
 
-<img src="preview/strip-working-7.png" alt="Status strip: Working, 2 minutes 14 seconds, task 4 of 7, writing tests" width="480">
+<img src="preview/strip-hammer.png" alt="Status strip: Working, editing extension.js, read 4 files, changed 2, 1 step failed. The crab hammers." width="480">
 
-Claude is done. The bar is full and green. The strip says how long it took.
-After that, a quiet note stays until you write again: how long the last
-reply took and which files changed.
+A yellow "!" always means "you".
 
-<img src="preview/strip-done.png" alt="Status strip: Done, took 2 minutes 14 seconds, 3 files changed" width="480">
+<img src="preview/strip-plan.png" alt="Status strip: Needs you, plan is ready. The crab holds up a list, with a yellow exclamation mark." width="480">
 
-Each state has its own colour **and** its own crab pose, so colour is never
-the only clue:
-
-| State | Colour | Crab |
+| The crab | What it means | Do I need to do anything? |
 | --- | --- | --- |
-| Ready, your turn | grey | awake and still; asleep with a "z" after 10 quiet minutes |
-| Thinking | lilac | still, three thought dots |
-| Working | orange | walks the bar |
-| Needs you | amber | holds up a "!" sign; the strip says what to approve, like "OK to edit extension.js?", and since when after a minute |
-| Done | green | one small hop, tiny crown, then still |
-| Stopped (you pressed Stop) | grey | holds up a pause sign; "Stopped · as you asked", never red |
-| Something went wrong | red | holds up an "x" sign |
+| waves, with a "!" | Claude needs an answer | **Yes** |
+| holds up a list, with a "!" | a plan is ready | **Yes** |
+| light bulb in a cloud, book, hammer, screen, magnifying glass | thinking, reading, changing files, running a command, searching | No |
+| cheers | done | Read the reply |
+| slumps under a rain cloud | something failed; if it stays, the whole turn failed | Only if it stays |
+| dizzy, with stars | the same step failed 3 times, or 3 loop rounds did | Have a look |
+| sleeps by a clock | a loop waits for its next check | No |
+| both claws up | your turn | When you like |
+| nightcap | your turn, quiet for 10 minutes | When you like |
+| pause sign | you pressed Stop | When you like |
+
+**Loops:** "Next check 2:30" counts down. Each round leaves a mark: small dot
+quiet, big dot changed, cross failed. Quiet rounds are not read aloud. The
+strip only watches a loop. It never stops one.
+
+<img src="preview/strip-loop-wait.png" alt="Status strip: Next check 2:29, 8 rounds, 6 quiet, 2 changed. The crab sleeps by a clock." width="480">
+
+**Other chats:** a row of small crabs, one for each other open chat.
+
+<img src="preview/strip-others.png" alt="Status strip with small crabs for other chats; one waves" width="480">
+
+### Plans and easier reading
+
+- When a plan is ready its main points are read aloud. **Read the plan** reads
+  all of it. The plan tab has its own speaker.
+- Point at a paragraph and press the speaker beside it to read from there.
+- **Aa** beside the message box: speed, short or full, easy read, and focus.
 
 ### Helper cards
 
-When Claude sends out helpers, each one gets a card. The crab wears a hat
-that matches the job: explorer hat, reviewer glasses, tester chef hat, and
-so on.
+When Claude sends out helpers, each one gets a card, with the same crab
+poses as the strip.
 
 <img src="preview/cards-480.png" alt="Helper cards: explore the codebase, review the change, run the tests (done)" width="480">
 
@@ -76,7 +90,7 @@ words for it until the chat is 85% full. Then, when Claude is not busy,
 the note says "chat nearly full" and a **Make room** button shows (VS Code
 and the desktop app). It runs `/compact`.
 
-<img src="preview/strip-chat-93-idle.png" alt="Status strip: Ready, your turn, chat nearly full" width="480">
+<img src="preview/strip-ready-full.png" alt="Status strip: Ready, your turn, chat nearly full" width="480">
 
 A "Chat 46% full" chip with a pixel weather icon is in the gallery as an
 option. It is off by default.

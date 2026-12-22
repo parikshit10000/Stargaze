@@ -1822,7 +1822,7 @@ test('a self-paced loop: rounds are counted by what Claude said of them, and a t
   const before = w.events().length
   await finish($, 'answer')
   await w.clock.advance(300)
-  expect(poseNow(w)).toBe('shrug')
+  expect(poseNow(w)).toBe('clock') // straight back to its nap
   expect(w.events().length).toBe(before) // nothing new sets off nothing
   await w.clock.advance(3000)
   expect(poseNow(w)).toBe('clock')
@@ -1928,7 +1928,7 @@ test('the loop survives a reload of the mod', async ($, on) => {
   expect(await text($)).toMatch(/1 round: 1 quiet/)
 })
 
-test('a ready plan holds up the map, and "Read the plan" sends its text to the reader', async ($, on) => {
+test('a ready plan holds up the list, and "Read the plan" sends its text to the reader', async ($, on) => {
   const w = world(on)
   await begin($, w)
   await submit($, 'plan it')

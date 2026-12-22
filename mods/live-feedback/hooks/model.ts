@@ -71,7 +71,7 @@ export type Pose =
   | 'think' | 'read' | 'hammer' | 'type' | 'search' // working
   | 'cheer' | 'slump' // a result
   | 'wave' | 'plan' // the person's turn to act
-  | 'clock' | 'shrug' | 'dizzy' // loops: waiting for the next round, nothing new, going in circles
+  | 'clock' | 'dizzy' // loops: waiting for the next round, going in circles
   | 'ready' | 'asleep' | 'stopped' // rest
 
 /** What Claude really did this turn (main agent only), for "Read 4 files · changed 2 · 1 command failed". */
@@ -187,8 +187,8 @@ export interface StripModel {
   repeats?: number
   /** Which working pose fits the tool now running (read, hammer, type, search). Absent: think. */
   doing?: 'read' | 'hammer' | 'type' | 'search'
-  /** A reaction that holds for 2 s after a result: cheer (tests passed), slump (a step failed), shrug (a quiet round). */
-  reaction?: 'cheer' | 'slump' | 'shrug'
+  /** A reaction that holds for 2 s after a result: cheer (tests passed), slump (a step failed). */
+  reaction?: 'cheer' | 'slump'
   /** waiting only: a plan is ready and wants a yes or no. */
   planReady?: boolean
   loop?: Loop

@@ -4,7 +4,7 @@ Newest first. One section per part.
 
 ## The crab tells you what is happening (2026-12-22)
 
-- **Crab:** bigger, in one fixed spot, with one pose per meaning. Waving always means "needs you"; a map means a plan is ready. The table is in docs/WHY.md.
+- **Crab:** bigger, in one fixed spot, with one pose per meaning. Waving always means "needs you"; a list held up means a plan is ready. A yellow "!" always means "you". The table is in docs/WHY.md.
 - **Strip:** real facts, such as "Read 4 files · changed 2 · 1 step failed". "No news for 3 min" when it goes quiet, "Same step failed 3 times" when it goes in circles. The bar shows only for a real task list. The comet, edge light, starburst and full green bar are gone.
 - **Loops:** "Next check 2:30", "Round 6", and one mark per round. The voice skips rounds where nothing changed. Three failed rounds in a row show a warning. Loops are only watched: nothing here stops or changes one.
 - **Plans:** the main points are read when a plan is ready. "Read the plan" on the strip, and a speaker with the yellow highlight in the plan tab, read all of it.

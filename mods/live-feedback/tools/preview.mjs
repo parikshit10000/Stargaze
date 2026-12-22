@@ -91,7 +91,6 @@ const STATES = [
   // loops
   ['loop-wait', 'A loop waits: next check, counting down', S({ loop: LOOP, lastTurnMs: 30000 })],
   ['loop-run', 'A loop round runs', S({ phase: 'working', turnStartedAt: NOW - 20000, doing: 'read', nowText: 'Checking the build', loop: { ...LOOP, round: 9, nextAt: null }, facts: FACTS })],
-  ['loop-quiet', 'A quiet round just ended: a shrug', S({ phase: 'done', lastTurnMs: 20000, reaction: 'shrug', loop: LOOP })],
   ['loop-unknown', 'A loop is on, the next time is not known', S({ phase: 'done', lastTurnMs: 20000, loop: { ...LOOP, nextAt: null } })],
   ['loop-fixed', 'A fixed-time loop: "checked", never "quiet"', S({ loop: { ...LOOP, kind: 'fixed', rounds: [...LOOP.rounds, 'failed'], round: 9, nextAt: NOW + 3000000 } })],
   ['loop-failing', 'Three rounds failed in a row', S({ loop: { ...LOOP, rounds: ['quiet', 'changed', 'failed', 'failed', 'failed'], round: 5, failedInRow: 3 } })],
