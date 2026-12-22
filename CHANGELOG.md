@@ -2,6 +2,13 @@
 
 Newest first. One section per part.
 
+## The voice keeps up with you (2026-12-22)
+
+- **Newest first to matter:** a full queue used to throw away the newest reply and keep old ones. It now lets go of the oldest. Nothing older than 15 minutes is read.
+- **When you send a message**, what that chat still had waiting is dropped. When the answer comes, it replaces an older automatic reading from the same chat.
+- **Dictation:** a reading paused by dictation carries on once you have sent a message or a new reply arrives, and the microphone is free. One you paused by hand stays paused.
+- **Always read aloud, on or off:** a switch beside "Aa", an item in the status bar, and a button in the terminal row. It comes back the way it was, whole or short.
+
 ## The crab tells you what is happening (2026-12-22)
 
 - **Crab:** bigger, in one fixed spot, with one pose per meaning. Waving always means "needs you"; a list held up means a plan is ready. A yellow "!" always means "you". The table is in docs/WHY.md.

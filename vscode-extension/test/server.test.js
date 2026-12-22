@@ -951,7 +951,8 @@ async function partUpdate() {
   const bar = vscode.__items[0];
   fs.writeFileSync(path.join(tmp, 'claude-read-aloud.pid'), String(process.pid));
   const state = path.join(tmp, 'claude-read-aloud.state');
-  fs.writeFileSync(state, JSON.stringify({ state: 'playing', queue_waiting: 2 }));
+  fs.writeFileSync(state, JSON.stringify({ state: 'playing', queue_waiting: 0 }));
+  fs.writeFileSync(queue, '[{"text":"a","ts":1},{"text":"b","ts":2}]');
   await sleep(550);
   ok(bar.text === '$(debug-pause) Pause reading \u00b7 Next: 2 waiting', 'status bar counts what waits: ' + bar.text);
   ok(bar.backgroundColor && bar.backgroundColor.id === 'statusBarItem.prominentBackground',
@@ -959,6 +960,7 @@ async function partUpdate() {
   fs.writeFileSync(state, JSON.stringify({ state: 'playing', queue_waiting: 0, head: 'The words being read' }));
   const st = await request(E.T.port(), 'GET', '/status');
   ok(st.json && st.json.head === 'The words being read', '/status says what is being read: ' + JSON.stringify(st.json && st.json.head));
+  fs.rmSync(queue, { force: true });
   await sleep(550);
   ok(bar.text === '$(debug-pause) Pause reading', 'nothing waiting: the plain words');
   fs.unlinkSync(path.join(tmp, 'claude-read-aloud.pid'));
@@ -1125,8 +1127,8 @@ function partUninstall() {
   ok(!/michaelpgifford/i.test(links) && /parikshit10000\/Stargaze/.test(pkg.repository.url) &&
      /issues$/.test(pkg.bugs.url) && pkg.homepage === 'https://github.com/parikshit10000/Stargaze',
     'repository, bugs and homepage point at parikshit10000/Stargaze: ' + links);
-  ok(pkg.version === '0.6.0' && pkg.name === 'claude-read-aloud-button' && pkg.publisher === 'MichaelGifford',
-    'version 0.6.0; name and publisher (the extension ID) unchanged');
+  ok(pkg.version === '0.7.0' && pkg.name === 'claude-read-aloud-button' && pkg.publisher === 'MichaelGifford',
+    'version 0.7.0; name and publisher (the extension ID) unchanged');
   const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cra-vsix-')), 'x.vsix');
   const py = process.platform === 'win32' ? 'python' : 'python3';
   const b = spawnSync(py, [path.join(__dirname, '..', 'tools', 'build_vsix.py'), '--out', out], { encoding: 'utf8' });
@@ -1146,7 +1148,7 @@ async function partChats() {
   const reader = path.join(tmp, 'reader.js');
   fs.writeFileSync(cfg, JSON.stringify({ speed: 1, auto_mode: 'off', calls: [] }));
   fs.writeFileSync(reader, `const fs=require('fs'),f=${JSON.stringify(cfg)},c=JSON.parse(fs.readFileSync(f));const [a,v]=process.argv.slice(2);
-if(a==='--get-config')console.log(JSON.stringify(c));else{c.calls.push(a+' '+v);if(a==='--set-speed')c.speed=+v;if(a==='--auto')c.auto_mode=v;fs.writeFileSync(f,JSON.stringify(c));}`);
+if(a==='--get-config')console.log(JSON.stringify(c));else{c.calls.push(a+' '+v);if(a==='--set-speed')c.speed=+v;if(a==='--auto')c.auto_mode=v==='last'?'on':v;fs.writeFileSync(f,JSON.stringify(c));}`);
   const saved = () => JSON.parse(fs.readFileSync(cfg, 'utf8'));
   const port = await freePort();
   process.env.CRA_TEST_PORT = String(port);
@@ -1202,8 +1204,12 @@ if(a==='--get-config')console.log(JSON.stringify(c));else{c.calls.push(a+' '+v);
   ok(r.code === 200 && r.json.length === 'short' && saved().auto_mode === 'short', 'auto-read on: length short');
   r = await post('/reading-options', { length: 'full' });
   ok(r.code === 200 && r.json.length === 'full' && saved().auto_mode === 'on', 'and back to full');
+  r = await post('/reading-options', { auto: false });
+  ok(r.code === 200 && r.json.auto === false && saved().auto_mode === 'off', 'always read: off');
+  r = await post('/reading-options', { auto: true });
+  ok(r.code === 200 && r.json.auto === true && saved().calls.at(-1) === '--auto last', 'always read: on again, the way it last was');
   const calls = saved().calls.length;
-  for (const bad of [{ speed: 3 }, { speed: '1' }, { length: 'off' }, { easyRead: 1 }, { focus: 'no' }, {}, { speed: 1, length: 'x' }]) {
+  for (const bad of [{ speed: 3 }, { speed: '1' }, { length: 'off' }, { easyRead: 1 }, { focus: 'no' }, { auto: 'on' }, {}, { speed: 1, length: 'x' }]) {
     r = await post('/reading-options', bad);
     ok(r.code === 400, 'refused: ' + JSON.stringify(bad));
   }

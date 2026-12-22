@@ -67,6 +67,8 @@ strip only watches a loop. It never stops one.
 - When a plan is ready its main points are read aloud. **Read the plan** reads
   all of it. The plan tab has its own speaker.
 - Point at a paragraph and press the speaker beside it to read from there.
+- The **switch with a speaker** beside the message box turns "Always read aloud"
+  on or off. The status bar and the terminal row have the same control.
 - **Aa** beside the message box: speed, short or full, easy read, and focus.
 
 ### Helper cards

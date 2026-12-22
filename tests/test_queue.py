@@ -2,6 +2,7 @@
 
     python tests/test_queue.py
 """
+import datetime
 import io
 import json
 import os
@@ -44,7 +45,7 @@ class QueueTest(unittest.TestCase):
             DRAIN_POLL=0.01, DRAIN_SETTLE=0.05,
             load_config=lambda: dict(self.cfg),
             detach=self.detached.append,
-            play_queued=lambda text: self.played.append(text) or 0)
+            play_queued=lambda text, item: self.played.append(text) or 0)
         for name, value in patches.items():
             p = mock.patch.object(speak, name, value)
             p.start()
@@ -88,7 +89,7 @@ class QueueTest(unittest.TestCase):
     def test_two_overlapping_replies_play_in_order(self):
         release = threading.Event()
 
-        def play(text):
+        def play(text, item):
             self.played.append(text)
             release.wait(5)
             return 0
@@ -202,7 +203,7 @@ class QueueTest(unittest.TestCase):
         codes = [speak.EXIT_BUSY, 0]
         self.hook("one", "Keep me.")
         with mock.patch.object(speak, "play_queued",
-                               lambda text: self.played.append(text) or codes.pop(0)):
+                               lambda text, item: self.played.append(text) or codes.pop(0)):
             speak.drain()
         self.assertEqual(self.played, ["Keep me.", "Keep me."])
 
@@ -240,10 +241,10 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(speak.drain(), 0)
         self.assertEqual(self.texts(), ["Theirs."])
 
-    def test_sixth_item_is_dropped(self):
+    def test_a_full_queue_lets_go_of_its_oldest(self):
         for n in range(6):
             self.hook(f"s{n}", f"Reply {n}.")
-        self.assertEqual(self.texts(), [f"Reply {n}." for n in range(5)])
+        self.assertEqual(self.texts(), [f"Reply {n}." for n in range(1, 6)])
 
     def test_old_items_are_dropped(self):
         now = time.time()
@@ -252,6 +253,167 @@ class QueueTest(unittest.TestCase):
             {"text": "New.", "session_id": "a", "label": "a", "ts": now}])
         speak.drain()
         self.assertEqual(self.played, ["New."])
+
+    def auto_reading(self, session, state="playing", ts=None, **extra):
+        child = self.reading()
+        speak.STATEFILE.write_text(json.dumps({
+            "state": state, "pid": child.pid, "session": session,
+            "ts": time.time() - 60 if ts is None else ts, **extra}))
+        return child
+
+    def asked_turn(self, session, ago, kind="human"):
+        when = datetime.datetime.fromtimestamp(time.time() - ago, datetime.timezone.utc)
+        path = self.dir / f"{session}-turn.jsonl"
+        path.write_text(json.dumps({"type": "user", "origin": {"kind": kind},
+                                    "timestamp": when.isoformat().replace("+00:00", "Z"),
+                                    "message": {"content": "next question"}}) + "\n", encoding="utf-8")
+        return str(path)
+
+    def prompt_hook(self, session, prompt="And now?", **extra):
+        event = {"session_id": session, "prompt": prompt, **extra}
+        stdin = io.TextIOWrapper(io.BytesIO(json.dumps(event).encode()), encoding="cp1252")
+        with mock.patch.object(sys, "stdin", stdin), \
+                mock.patch.object(sys, "stdout", io.StringIO()) as out:
+            self.assertEqual(speak.hook_prompt_mode(), 0)
+        self.assertEqual(out.getvalue(), "")
+
+    def command(self):
+        return speak.CMDFILE.read_text() if speak.CMDFILE.exists() else None
+
+    def test_the_answer_to_a_new_message_is_not_read_behind_the_old_one(self):
+        speak.write_queue([
+            {"text": "Old, mine.", "session_id": "me", "label": "me", "ts": time.time() - 60},
+            {"text": "Other chat.", "session_id": "you", "label": "you", "ts": time.time() - 60}])
+        child = self.auto_reading("me")
+        self.hook("me", "The answer.", transcript_path=self.asked_turn("me", 30),
+                  last_assistant_message="The answer.")
+        child.wait(5)                                   # the old one ends
+        self.assertEqual(self.texts(), ["Other chat.", "The answer."])
+
+    def test_two_replies_to_one_message_are_both_read(self):
+        child = self.auto_reading("me")
+        turn = self.asked_turn("me", 90)
+        for text in ("Part one.", "Part two."):
+            self.hook("me", text, transcript_path=turn, last_assistant_message=text)
+        self.assertIsNone(child.poll())
+        self.assertEqual(self.texts(), ["Part one.", "Part two."])
+
+    def test_a_loop_round_does_not_push_out_the_one_before(self):
+        child = self.auto_reading("me")
+        self.hook("me", "Round 2.", last_assistant_message="Round 2.",
+                  transcript_path=self.asked_turn("me", 30, kind="scheduled-trigger"))
+        self.assertIsNone(child.poll())
+
+    def test_a_reading_the_person_started_is_left_alone(self):
+        child = self.reading()
+        speak.STATEFILE.write_text(json.dumps({"state": "paused", "pid": child.pid}))
+        self.hook("me", "New.", transcript_path=self.asked_turn("me", 30),
+                  last_assistant_message="New.")
+        self.prompt_hook("me")
+        self.assertIsNone(child.poll())
+        self.assertIsNone(self.command())
+
+    def test_a_new_message_drops_what_that_chat_had_waiting(self):
+        self.hook("me", "Old.")
+        self.hook("you", "Keep.", folder="beta")
+        child = self.auto_reading("me", "paused", auto=True)
+        self.prompt_hook("me", source="user")
+        child.wait(5)
+        self.assertEqual(self.texts(), ["Keep."])
+
+    def test_a_new_message_lets_a_playing_reply_finish(self):
+        child = self.auto_reading("me")
+        self.prompt_hook("me")
+        self.assertIsNone(child.poll())
+
+    def test_loops_and_notices_are_not_the_person(self):
+        self.hook("me", "Waiting.")
+        self.prompt_hook("me", source="loop_wakeup")
+        self.prompt_hook("me", source="system")
+        self.prompt_hook("me", "<task-notification>done")
+        self.assertEqual(self.texts(), ["Waiting."])
+
+    def test_a_reading_dictation_paused_carries_on(self):
+        child = self.auto_reading("you", "paused", auto=True)
+        self.prompt_hook("me")
+        self.assertIsNone(child.poll())
+        self.assertEqual(self.command(), "carry-on")
+
+    def test_the_player_carries_on_only_when_the_talking_is_over(self):
+        class Watch:
+            busy = False
+            fire = False
+
+            def __init__(self, _enabled): pass
+            def start(self): pass
+            def unduck(self): pass
+
+            def take(self):
+                fired, Watch.fire = Watch.fire, False
+                return fired
+
+        class Player:
+            left = 1
+
+            def load(self, _path): return 60_000
+            def play(self, _pos): pass
+            def halt(self): pass
+            def close(self): pass
+            def pos(self): return 1000
+            def playing(self): return Player.left > 0
+
+        def state():
+            try:
+                return json.loads(speak.STATEFILE.read_text())
+            except (OSError, ValueError):
+                return {}
+
+        def is_now(name, auto):
+            wait_for(lambda: state().get("state") == name and state().get("auto") is auto)
+
+        with mock.patch.object(speak, "_DictationWatch", Watch), \
+                mock.patch.object(speak, "_Mci", Player), \
+                mock.patch.object(speak, "wav_seconds", lambda _p: 60), \
+                mock.patch.object(speak, "part_path", lambda i, ext="wav": self.dir / f"p{i}.{ext}"):
+            t = threading.Thread(target=speak._play_chunked_win, daemon=True,
+                                 args=(["Hello."], self.cfg, lambda _text, _out: None))
+            t.start()
+            is_now("playing", False)
+            Watch.busy = Watch.fire = True              # they start to talk
+            is_now("paused", True)
+            speak.CMDFILE.write_text("carry-on")
+            time.sleep(0.3)
+            is_now("paused", True)                      # still talking: wait
+            Watch.busy = False
+            is_now("playing", False)
+            speak.CMDFILE.write_text("pause")           # by hand
+            is_now("paused", False)
+            speak.CMDFILE.write_text("carry-on")
+            time.sleep(0.3)
+            is_now("paused", False)                     # that stays theirs
+            Player.left = 0
+            speak.CMDFILE.write_text("resume")
+            t.join(5)
+            self.assertFalse(t.is_alive())
+
+    def test_a_reading_paused_by_hand_stays_paused(self):
+        self.auto_reading("you", "paused", auto=False)
+        self.hook("me", "New.")
+        self.prompt_hook("me")
+        self.assertIsNone(self.command())
+
+    def test_always_read_goes_off_and_comes_back_as_it_was(self):
+        saved = {}
+        for start, back in (("short", "short"), (True, True)):
+            self.cfg["auto_read"] = start
+            for word in ("off", "last"):
+                with mock.patch.object(sys, "argv", ["speak.py", "--auto", word]), \
+                        mock.patch.object(speak, "save_config", saved.update), \
+                        mock.patch.object(sys, "stdout", io.StringIO()):
+                    saved.clear()
+                    self.assertEqual(speak.main(), 0)
+                self.cfg = dict(saved)
+                self.assertEqual(self.cfg["auto_read"], False if word == "off" else back)
 
     def test_prefix_only_when_the_chat_changes(self):
         for session, text in (("a", "One."), ("a", "Two."), ("b", "Three."),

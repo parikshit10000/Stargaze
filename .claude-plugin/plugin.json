@@ -1,7 +1,7 @@
 {
   "name": "read-aloud",
   "description": "Read Claude's replies aloud. Free voices out of the box: your system voice, Kokoro, or Fish Audio through OpenRouter's free model. Premium voices (Speechify, ElevenLabs, OpenAI) with your own API key. Long replies start speaking in seconds.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "author": {
     "name": "Michael Gifford"
   },

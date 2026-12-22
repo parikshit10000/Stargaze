@@ -36,6 +36,7 @@ let phaseTimer = null;
 let status;
 let backItem;
 let stopItem;
+let alwaysItem;
 let painted = '';
 let server = null;
 let retryTimer = null;       // takes the port over when the window holding it closes
@@ -67,11 +68,11 @@ function pythonBin() {
 // reading began: this button, a hotkey, the chat box, or auto-read.
 function followReader() {
   if (phaseTimer) return;
-  phaseTimer = setInterval(() => paintStatus(phase()), 400);
+  phaseTimer = setInterval(() => { paintStatus(phase()); paintAlways(); }, 400);
 }
 
 function paintStatus(state) {
-  const waiting = state === 'idle' ? 0 : Number((readState() || {}).queue_waiting) || 0;
+  const waiting = state === 'idle' ? 0 : queueWaiting();
   const key = `${state}|${waiting}`;
   if (key === painted) return;
   painted = key;
@@ -172,6 +173,40 @@ function isPlaying() {
 function readState() {
   try { return JSON.parse(fs.readFileSync(STATEFILE, 'utf8')); }
   catch { return null; }                    // not written yet, or mid-write
+}
+
+// Is every reply read by itself? Asked often, and the terminal may change it:
+// read speak.py's own settings file, at most once a second.
+const CONFIGFILE = path.join(process.platform === 'win32' ? process.env.APPDATA || os.homedir()
+  : process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'claude-read-aloud', 'config.json');
+let always = { at: 0, on: false };
+function alwaysReads() {
+  if (Date.now() - always.at < 1000) return always.on;
+  try { always.on = !!JSON.parse(fs.readFileSync(CONFIGFILE, 'utf8')).auto_read; }
+  catch (e) { if (e.code === 'ENOENT') always.on = false; }    // mid-write: keep the last answer
+  always.at = Date.now();
+  return always.on;
+}
+
+function paintAlways() {
+  if (!alwaysItem) return;
+  const on = alwaysReads();
+  alwaysItem.text = on ? '$(unmute) Always read: on' : '$(mute) Always read: off';
+  alwaysItem.tooltip = on ? 'Every reply is read aloud. Click to stop always reading aloud.'
+    : 'Replies are not read by themselves. Click to always read aloud.';
+}
+
+async function toggleAlways() {
+  try { await runCapture(['--auto', alwaysReads() ? 'off' : 'last']); }
+  catch { vscode.window.showErrorMessage('Read aloud: could not change "always read".'); }
+  always.at = 0;
+  paintAlways();
+}
+
+// Replies waiting their turn, from the queue itself: while a reading is paused
+// its own count stands still.
+function queueWaiting() {
+  try { return JSON.parse(fs.readFileSync(QUEUEFILE, 'utf8')).length || 0; } catch { return 0; }
 }
 
 function phase() {
@@ -377,6 +412,7 @@ function ensureServer() {
         playing: isPlaying(), phase: phase(), pid: st.pid, seq: st.seq,
         chunk: st.chunk, chunks: st.chunks, pos: st.pos, t0: st.t0,
         now: Date.now() / 1000,
+        auto: alwaysReads(),
         head: st.head,          // opening words: how a panel finds the message
       };
     },
@@ -803,21 +839,23 @@ async function readingOptions() {
   } catch { return { code: 503 }; }           // no reader, or no Python
 }
 
-// One or more of { speed, length, easyRead, focus }. All are checked before any is
+// One or more of { speed, length, easyRead, focus, auto }. All are checked before any is
 // saved. `length` only shapes auto-read, so with auto-read off it is refused
 // (409) and auto-read stays off.
 async function setReadingOptions(change) {
-  const { speed, length, easyRead, focus } = change;
-  if ([speed, length, easyRead, focus].every(v => v === undefined) ||
+  const { speed, length, easyRead, focus, auto } = change;
+  if ([speed, length, easyRead, focus, auto].every(v => v === undefined) ||
       (speed !== undefined && !(typeof speed === 'number' && speed >= 0.5 && speed <= 2)) ||
       (length !== undefined && length !== 'full' && length !== 'short') ||
       (easyRead !== undefined && typeof easyRead !== 'boolean') ||
+      (auto !== undefined && typeof auto !== 'boolean') ||
       (focus !== undefined && typeof focus !== 'boolean')) return { code: 400 };
   let refused = false;
   try {
     if (easyRead !== undefined && memento) await memento.update('cra.easyRead', easyRead);
     if (focus !== undefined && memento) await memento.update('cra.focus', focus);
     if (speed !== undefined) await runCapture(['--set-speed', String(speed)]);
+    if (auto !== undefined) { await runCapture(['--auto', auto ? 'last' : 'off']); always.at = 0; }
     if (length !== undefined) {
       const now = await readingOptions();
       if (now.code !== 200) return now;
@@ -1336,6 +1374,10 @@ function activate(context) {
   stopItem.text = '$(debug-stop)';
   stopItem.tooltip = 'Stop reading';
   stopItem.command = 'claudeReadAloud.stop';
+  alwaysItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99997);
+  alwaysItem.command = 'claudeReadAloud.toggleAlways';
+  paintAlways();
+  alwaysItem.show();
   paintStatus(phase());
   status.show();
   followReader();
@@ -1346,7 +1388,7 @@ function activate(context) {
   liveItem.command = 'claudeReadAloud.focusClaude';
 
   context.subscriptions.push(
-    status, backItem, stopItem, liveItem,
+    status, backItem, stopItem, alwaysItem, liveItem,
     { dispose: () => { if (phaseTimer) clearInterval(phaseTimer); phaseTimer = null; } },
     { dispose: () => {
       if (liveTimer) clearTimeout(liveTimer);
@@ -1359,6 +1401,7 @@ function activate(context) {
     vscode.commands.registerCommand('claudeReadAloud.focusClaude', focusClaude),
     vscode.commands.registerCommand('claudeReadAloud.speak', speakTranscript),
     vscode.commands.registerCommand('claudeReadAloud.stop', stop),
+    vscode.commands.registerCommand('claudeReadAloud.toggleAlways', toggleAlways),
     vscode.commands.registerCommand('claudeReadAloud.togglePause', () => tell('toggle')),
     vscode.commands.registerCommand('claudeReadAloud.back', () => tell('back')),
     vscode.commands.registerCommand('claudeReadAloud.forward', () => tell('forward')),

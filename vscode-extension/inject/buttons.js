@@ -54,6 +54,15 @@
       'border:1px solid var(--vscode-widget-border,rgba(128,128,128,.4))}' +
     // Reading options: a small sheet above the "Aa" button.
     '.cra-aa{width:auto;min-width:32px;padding:0 6px;font:inherit;font-size:14px;font-weight:600}' +
+    // Always read aloud: a switch, so its place and its knob say on or off without colour.
+    '.cra-always{width:auto;padding:0 6px;gap:5px}' +
+    '.cra-always i{position:relative;width:26px;height:14px;border-radius:7px;box-sizing:border-box;' +
+      'border:1.5px solid currentColor;transition:background-color .15s}' +
+    '.cra-always i::after{content:"";position:absolute;top:1.5px;left:2px;width:8px;height:8px;border-radius:50%;' +
+      'background:currentColor;transition:transform .15s}' +
+    '.cra-always[aria-checked="true"] i{background:#ffd54a;border-color:#ffd54a}' +
+    '.cra-always[aria-checked="true"] i::after{background:#141414;transform:translateX(11px)}' +
+    '@media (prefers-reduced-motion:reduce){.cra-always i,.cra-always i::after{transition:none}}' +
     '.cra-sheet{position:fixed;z-index:102;padding:12px 14px;border-radius:10px;display:grid;gap:10px;' +
       'font-size:14px;color:var(--app-primary-foreground,var(--vscode-foreground));' +
       'background:var(--vscode-editorWidget-background,#252526);' +
@@ -182,6 +191,8 @@
     return ask('/status').then(function (r) { return r.json(); }).then(function (j) {
       j.state = !j.playing ? 'idle'
         : (j.phase === 'playing' || j.phase === 'paused') ? j.phase : 'loading';
+      // Switched somewhere else: another tab, the status bar, the terminal.
+      if (typeof j.auto === 'boolean' && j.auto !== options.auto && Date.now() - alwaysAt > 3000) applyOptions({ auto: j.auto });
       return j;
     });
   }
@@ -712,6 +723,18 @@
   // `auto`: reads each reply by itself. Read: All / Short shapes only that, so it is off without it.
   var options = { speed: 1, length: 'full', easyRead: false, focus: true, auto: true };
   var sheet = null;
+  var alwaysAt = 0;                          // when the switch was last pressed here
+
+  function paintAlways() {
+    document.querySelectorAll('.cra-always').forEach(function (b) {
+      var name = options.auto ? 'Always read aloud is on. Click to stop always reading aloud'
+        : 'Always read aloud is off. Click to always read aloud';
+      if (b.title === name) return;
+      b.title = name;
+      b.setAttribute('aria-label', 'Always read aloud');
+      b.setAttribute('aria-checked', String(options.auto));
+    });
+  }
 
   function applyOptions(j) {
     if (!j) return;
@@ -722,6 +745,7 @@
     else document.body.removeAttribute('data-cra-easy');
     if (!options.focus) clearFocus();
     paintSheet();
+    paintAlways();
   }
 
   function loadOptions() {
@@ -932,6 +956,13 @@
     if (!wrap.querySelector('.cra-aa')) {
       var aa = plain('cra-plain cra-btn cra-aa', 'Aa', 'Reading options', function () { toggleSheet(aa); });
       wrap.insertBefore(aa, d && d.parentElement === wrap ? d : b);
+      var always = plain('cra-plain cra-btn cra-always', ICONS.idle + '<i></i>', '', function () {
+        alwaysAt = Date.now();
+        setOption('auto', !options.auto);
+      });
+      always.setAttribute('role', 'switch');
+      wrap.insertBefore(always, aa);
+      paintAlways();
     }
   }
 

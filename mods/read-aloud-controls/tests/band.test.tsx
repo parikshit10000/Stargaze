@@ -197,3 +197,31 @@ test('a second press while the reader is still being looked for does not say "no
   expect(runs.length).toBe(2)
   await ui.unmount()
 })
+
+test('one button turns always reading on and off', async ($, on) => {
+  const runs: string[][] = []
+  let saved = { auto_read: true as boolean | string }
+  on('process.run', (_, e) => {
+    runs.push([...e.argv])
+    saved = { auto_read: e.argv.includes('off') ? false : 'short' }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+  })
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.surfaces', () => ({ value: ['terminal'] }) as never)
+  on('session.machine', () => ({ value: { sysname: 'Linux' } }) as never)
+  on('command.register', () => ({ value: { command: 'readaloud' } }) as never)
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/a' : undefined }))
+  on('fs.exists', (_, e) => ({ value: /speak\.py$|config\.json$/.test(e.path) }))
+  on('fs.read', () => ({ value: JSON.stringify(saved) }))
+  await startAndPoll($, clock)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal', props: PROPS })
+  const label = async () => ((await ui.find({ key: 'always' })) as { props?: { label?: string } } | undefined)?.props?.label
+  expect(await label()).toBe('Stop always reading aloud')
+  await ui.press({ key: 'always' })
+  expect(await label()).toBe('Always read aloud')
+  await ui.press({ key: 'always' })
+  expect(await label()).toBe('Stop always reading aloud')
+  expect(runs.map(r => r.slice(2))).toEqual([['--auto', 'off'], ['--auto', 'last']])
+  await ui.unmount()
+})

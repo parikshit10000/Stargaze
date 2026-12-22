@@ -7,6 +7,6 @@ export type Reader = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'read-aloud-controls': { reader: Reader; isHidden: boolean }
+    'read-aloud-controls': { reader: Reader; isHidden: boolean; isAlways: boolean }
   }
 }

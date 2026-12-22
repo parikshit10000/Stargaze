@@ -14,7 +14,7 @@ const srv=http.createServer((q,r)=>{let b='';q.on('data',c=>b+=c);q.on('end',()=
  if(u==='/reading-options'){if(q.method==='OPTIONS'){r.setHeader('access-control-allow-headers','content-type');return r.end()}if(q.method==='POST'){if(!/json/.test(q.headers['content-type']||'')){r.statusCode=403;return r.end()}posts.push(b);opts={...opts,...JSON.parse(b)}}return r.end(JSON.stringify(opts))}
  if(u==='/speak'){spoke.push(b);words=b.split(/\s+/).map((w,i)=>[w,i*.4,i*.4+.4]);state={playing:true,phase:'playing',chunk:0,chunks:1,t0:Date.now()/1000,pos:0,head:b.slice(0,300)};return r.end('ok')}
  if(u==='/stop'){state={state:'idle'};return r.end('ok')}
- if(u==='/status')return r.end(JSON.stringify(state))
+ if(u==='/status')return r.end(JSON.stringify({...state,auto:opts.auto}))
  if(u.startsWith('/words'))return r.end(JSON.stringify({words}))
  r.end('{}')})}).listen(9771)
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rd-'))
@@ -46,6 +46,10 @@ ok('speed is saved',opts.speed===1.5); ok('new speed restarts from the paragraph
 await mouse(await box(`[...document.querySelectorAll('.cra-opt')].find(x=>x.textContent==='Easy read')`),true); await sleep(300); ok('easy read is on',await ev(`document.body.hasAttribute('data-cra-easy')`)); await shot('easy.png')
 opts.auto=false; await ev(`document.querySelector('.cra-aa').click()`); await ev(`document.querySelector('.cra-aa').click()`); await sleep(400); ok('Short / All is off while auto-read is off',await ev(`[...document.querySelectorAll('.cra-opt')].filter(x=>x.disabled).length`)===2)
 await mouse([5,5],true); ok('a click outside closes the sheet',await ev(`!document.querySelector('.cra-sheet')`))
+opts.auto=true; await sleep(3500)
+{const sw=`document.querySelector('.cra-always')`,on=`${sw}.getAttribute('aria-checked')`; ok('always read shows on',await ev(on)==='true'); await shot('always-on.png')
+await mouse(await box(sw),true); await sleep(300); ok('one click stops always reading',opts.auto===false&&await ev(on)==='false'); await shot('always-off.png')
+await mouse(await box(sw),true); await sleep(300); ok('and one click brings it back',opts.auto===true&&await ev(on)==='true')}
 // a highlighted part is never read past its end by a change of speed
 await ev(`(()=>{const p=document.querySelectorAll('p'),r=document.createRange();r.setStart(p[0].firstChild,0);r.setEnd(p[0].firstChild,p[0].textContent.length);const s=getSelection();s.removeAllRanges();s.addRange(r)})()`)
 state={state:'idle'}; await sleep(2200); await ev(`document.querySelector('.cra-composer').click()`); await sleep(1300); const said=spoke.length

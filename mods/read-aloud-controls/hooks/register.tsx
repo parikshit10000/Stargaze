@@ -11,9 +11,11 @@ import { joinPath, speakCandidates } from './paths'
 const IDLE: Reader = { phase: 'idle', chunk: 0, chunks: 0 }
 const reader = atom({ plugin: 'read-aloud-controls', key: 'reader' } as const, IDLE)
 const isHidden = atom({ plugin: 'read-aloud-controls', key: 'isHidden' } as const, false)
+// Is every reply read by itself? speak.py's settings file says.
+const isAlways = atom({ plugin: 'read-aloud-controls', key: 'isAlways' } as const, false)
 
 // %TEMP% paths the reader publishes its state to and reads commands from.
-const files = { state: '', cmd: '' }
+const files = { state: '', cmd: '', config: '' }
 
 // The reader: python + speak.py, found once per session (see paths.ts).
 const found: { python: string; speak: Promise<string | null> | undefined } = {
@@ -115,6 +117,33 @@ async function poll($: EngineInterface, showStatus: boolean): Promise<void> {
   }
 }
 
+async function pollAlways($: EngineInterface): Promise<void> {
+  if (!files.config) return
+  const cfg = (await readJson($, files.config)) as { auto_read?: unknown } | undefined
+  if (!cfg) return // none yet, or being written: keep what is shown
+  const next = Boolean(cfg.auto_read)
+  if ((await read($, isAlways)) !== next) await update($, isAlways, () => next)
+}
+
+async function toggleAlways($: EngineInterface): Promise<void> {
+  await pollAlways($)
+  await speak($, ['--auto', (await read($, isAlways)) ? 'off' : 'last'])
+  await pollAlways($)
+}
+
+// speak.py's config_path().
+async function configFile($: EngineInterface): Promise<string> {
+  const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME')) ?? ''
+  let isWindows = false
+  try {
+    isWindows = (await $.session.machine()).sysname === 'Windows_NT'
+  } catch {}
+  const base = isWindows
+    ? (await $.env.get('APPDATA')) || home
+    : (await $.env.get('XDG_CONFIG_HOME')) || (home && joinPath(home, '.config'))
+  return base ? joinPath(joinPath(base, 'claude-read-aloud'), 'config.json') : ''
+}
+
 async function readReply($: EngineInterface): Promise<void> {
   const { transcriptPath } = await $.session.info()
   await speak($, transcriptPath ? ['--transcript', transcriptPath, '--detach'] : ['--detach'])
@@ -158,6 +187,7 @@ export const register: Register = on => {
       files.state = joinPath(tmp, 'claude-read-aloud.state')
       files.cmd = joinPath(tmp, 'claude-read-aloud.cmd')
     }
+    files.config = await configFile($)
     // The status line is terminal furniture too: the panel shows its own.
     let onTerminal = true
     try {
@@ -165,7 +195,13 @@ export const register: Register = on => {
     } catch {}
     // Off the terminal this mod draws nothing, so it reads nothing either.
     pollTimer?.cancel()
-    pollTimer = onTerminal ? $.clock.every(500, () => void poll($, true)) : undefined
+    let beat = 0
+    pollTimer = onTerminal
+      ? $.clock.every(500, () => {
+          void poll($, true)
+          if (beat++ % 4 === 0) void pollAlways($)
+        })
+      : undefined
     // /readaloud brings the row back after × hid it.
     await $.command.register({ name: 'readaloud', description: 'Show the read-aloud buttons again' })
     return started
@@ -193,6 +229,14 @@ export const register: Register = on => {
 
     const r = await read($, reader)
     const { Box, Button, Text } = $.ui.resolve(e)
+    const always = (
+      <Button
+        key="always"
+        label={(await read($, isAlways)) ? 'Stop always reading aloud' : 'Always read aloud'}
+        hotkey="a"
+        onPress={() => toggleAlways($)}
+      />
+    )
 
     if (r.phase === 'idle') {
       return (
@@ -201,6 +245,8 @@ export const register: Register = on => {
           <Button key="reply" label="Read reply" hotkey="r" variant="primary" onPress={() => readReply($)} />
           <Text> </Text>
           <Button key="draft" label="Read my draft" hotkey="d" onPress={() => readDraft($)} />
+          <Text> </Text>
+          {always}
           <Text> </Text>
           <Button key="hide" label="×" role="dismiss" onPress={() => hide($, true)} />
         </Box>
@@ -230,6 +276,8 @@ export const register: Register = on => {
         {ready ? <Button key="fwd" label="10s ⏩" hotkey="f" onPress={() => tell($, 'forward')} /> : null}
         {ready ? <Text> </Text> : null}
         <Button key="stop" label="⏹ Stop" hotkey="s" onPress={() => speak($, ['--stop'])} />
+        <Text> </Text>
+        {always}
       </Box>
     )
   })

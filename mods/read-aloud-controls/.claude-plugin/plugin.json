@@ -1,6 +1,6 @@
 {
   "name": "read-aloud-controls",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Read-aloud buttons above the prompt in the terminal: read reply, read my draft, pause, back, forward, stop. Needs the read-aloud plugin.",
   "author": { "name": "parikshit10000" },
   "license": "MIT",
