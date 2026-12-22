@@ -214,7 +214,7 @@ function boot(opts) {
     const dots = f => (f.match(/M/g) || []).length;
     ok(dots(group('f')) > dots(f10) && dots(f10) > 0, 'far stars grow with the fill too (' + dots(f10) + ' -> ' + dots(group('f')) + ')');
     const rs = [...group('s').matchAll(/ r="([\d.]+)"/g)].map(m => +m[1]);
-    const big = rs.filter(r => r >= 1.2).length, small = rs.filter(r => r <= 0.7).length;
+    const big = rs.filter(r => r >= 1.2).length, small = rs.filter(r => r <= 0.95).length;
     ok(big > 0 && small > big * 5 && rs.length > big + small, 'three sizes, most of them small (' + small + ' small, ' + (rs.length - big - small) + ' medium, ' + big + ' bright)');
     ok((group('h').match(/<circle/g) || []).length === big, 'only the bright ones have a halo');
     ok(!/filter:blur/.test(css.replace(/#cra-sky \.cra-aurora\{[^}]*\}/, '')), 'no filter on anything that stays (only the 4 s aurora)');

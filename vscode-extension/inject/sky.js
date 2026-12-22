@@ -129,8 +129,9 @@
       var size = k < 0.70 ? 0 : k < 0.94 ? 1 : 2;
       out.push({
         x: x, y: y, size: size,
-        d: size === 0 ? 1.1 + b * 0.3 : size === 1 ? 1.7 + b * 0.4 : 2.4 + b * 0.7,
-        b: size === 0 ? 0.42 + b * 0.33 : size === 1 ? 0.68 + b * 0.22 : 0.96,
+        // A drifting dot sits between pixels and blurs, so none is under 1.6 px.
+        d: size === 0 ? 1.6 + b * 0.3 : size === 1 ? 2.1 + b * 0.25 : 2.6 + b * 0.8,
+        b: size === 0 ? 0.6 + b * 0.35 : size === 1 ? 0.9 + b * 0.1 : 1,
         c: c < 0.52 ? '#F1F4FF' : c < 0.82 ? '#BFD2FF' : c < 0.94 ? '#FFE9CF' : '#FFD0A6'
       });
     }
@@ -172,7 +173,7 @@
   function dustCount(pct) { return pct < 65 ? 0 : Math.round(DUST.length * (0.25 + 0.75 * clamp((pct - 65) / 35, 0, 1))); }
 
   // Many tiny dots as four paths, one per brightness: small and cheap to draw.
-  var TINY = [[0.8, 0.26], [0.9, 0.38], [1, 0.52], [1.1, 0.68]];
+  var TINY = [[1.2, 0.38], [1.2, 0.55], [1.3, 0.75], [1.43, 0.99]];
   function tinyPaths(buckets, color) {
     return buckets.map(function (b, k) {
       return b.length ? '<path d="' + b.join('') + '" fill="none" stroke="' + color + '" stroke-linecap="round" stroke-width="' +
