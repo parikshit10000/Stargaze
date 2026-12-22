@@ -119,8 +119,9 @@ a time.
 
 <img src="preview/sky-shower.png" alt="Green aurora after all tasks are done" width="480">
 
-The sky pauses while you type or talk to a dictation app. It never
-flashes, and it stops moving if your system asks for reduced motion.
+The sky drifts slowly, a little quicker while Claude works. It comes to rest
+when Claude needs you, while you type or dictate, and while a reply is read
+aloud. It never flashes, and it stops moving if your system asks for reduced motion.
 
 ## The parts
 

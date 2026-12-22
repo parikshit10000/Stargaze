@@ -54,7 +54,8 @@ Motion rules: animate only while something is pending; still when finished.
 One thing moves at a time.
 Breathing 3–4 s on a sine curve. State changes 300–400 ms. The "done"
 settle overshoots about 10% (spring bounce ≤ 0.25). Animate `transform`
-and `opacity` only. Stars do not twinkle.
+and `opacity` only. The sky's drift is the one exception to "one thing
+moves": see docs/WHY.md, rule 10.
 
 Text: system font stack `"Segoe UI", system-ui, -apple-system, sans-serif`
 (SVG drawn as an image cannot load web fonts). Strip text ≥ 13 px, helper
@@ -638,13 +639,22 @@ Runs inside the Claude Code webview. Dark themes only
 on the Sessions list: only in a conversation.
 
 Layer: one `div#cra-sky` (`position: fixed; left:0; right:0; top:0;
-bottom: <height from the composer form's top to the bottom>`,
+bottom: 0`, the whole panel,
 `pointer-events: none; z-index: 2147483000; mix-blend-mode: screen;
 aria-hidden="true"`; `contain: strict`). Screen blending only lightens, so
-text stays readable and the panel's own CSS is untouched. Recompute the
-bottom from `form` (the composer: `form` that contains
-`[role="textbox"]`) with a `ResizeObserver`; if no composer is found, the
-sky covers the whole panel.
+text stays readable and the panel's own CSS is untouched. The message box
+(the `fieldset` of the `form` that contains `[role="textbox"]`) is cut out
+of both layers with a `clip-path`, kept in step by a `ResizeObserver`: a box
+that grows covers more sky and nothing is repainted. Moments and the floor
+light live in `.cra-front`, which ends at the composer's top. No composer:
+no cut-out.
+
+Drift (`moveSky`): one 20-a-second clock moves five oversized layers (far
+stars, near stars, Milky Way, violet clouds, blue clouds) by `transform`
+only, near ones further. Up to 9 bright stars glint in turn. The layers lean
+up to 9 px towards the pointer. Pace: 1 in general, 2.2 while thinking or
+working, 0 while waiting, typing, dictating or reading aloud (it glides to
+rest, then no timer runs), under reduced motion and with animations off.
 
 Data: poll `GET /live?since=lastId` every 1 s while `!document.hidden`
 (each fetch gives up after 4 s; back off to 5 s after 10 failures; on
@@ -655,8 +665,8 @@ Stars by context (`contextPct`, 0–100; null → 10):
 - A fixed seed (mulberry32, seed 0xC1A0DE) makes 320 stars once: x,y in
   0–1 of the layer, size class (1 px 70%, 1.5 px 24%, 2.2 px 6%),
   brightness 0.35–0.9. Show the first `N = 14 + round(pct * 2.6)` stars.
-  Stars never move; when N grows the new ones fade in once (1.2 s).
-- Draw stars as one SVG data-URI background (rebuilt only when N changes).
+  Each keeps its place in its picture; when N grows the new ones fade in once (1.2 s).
+- Draw stars as two SVG data-URI backgrounds, far and near (rebuilt only when N changes).
 - ≥ 65%: a faint Milky Way band (diagonal, soft, opacity ramps 0 → .28 at
   100%). ≥ 80%: warm tint (amber radial wash, low opacity). ≥ 95%: red tint.
 - `dim` setting scales the whole layer's opacity down.

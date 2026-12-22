@@ -2,7 +2,7 @@
   "name": "claude-read-aloud-button",
   "displayName": "Claude Read Aloud — Buttons",
   "description": "Buttons and hotkeys for the claude-read-aloud plugin: status bar, Claude Code toolbar, right-click \"Read aloud\", an optional in-chat composer button, a calm sky behind the chat, and a \"Needs you\" cue when Claude is waiting.",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "publisher": "MichaelGifford",
   "icon": "icon.png",
   "license": "MIT",

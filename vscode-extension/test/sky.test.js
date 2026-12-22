@@ -188,20 +188,28 @@ function boot(opts) {
   {
     const p = boot(); await sleep(80);
     const svg = () => decodeURIComponent(p.$$('#cra-sky .cra-stars:not(.cra-out)').pop().style.backgroundImage);
-    const group = id => svg().split('<g id="' + id + '">')[1].split('</g>')[0];
+    const far = () => decodeURIComponent(p.$$('#cra-sky .cra-far:not(.cra-out)').pop().style.backgroundImage);
+    const group = id => (id === 'f' ? far() : svg()).split('<g id="' + id + '">')[1].split('</g>')[0];
     const deep = p.$('#cra-deep'), css = p.$('#cra-sky style').textContent;
-    ok(deep && deep.getAttribute('aria-hidden') === 'true' && deep.style.bottom === '120px' && /#cra-deep\{[^}]*pointer-events:none[^}]*mix-blend-mode:difference/.test(css),
-      'the deep: click-through, aria-hidden, ends at the composer top (the context wheel is not under it)');
-    ok(p.t.paints.length === 2, 'nebula and Milky Way are painted once: ' + p.t.paints.length);
-    const [neb, mil] = p.t.paints;
+    ok(deep && deep.getAttribute('aria-hidden') === 'true' && /^path\(evenodd,/.test(deep.style.clipPath || '') && /#cra-deep\{[^}]*pointer-events:none[^}]*mix-blend-mode:difference/.test(css),
+      'the deep: click-through, aria-hidden, cut out where the message box is (the context wheel is not under it)');
+    ok(p.t.paints.length === 3, 'two cloud layers and the Milky Way are painted once: ' + p.t.paints.length);
+    const [neb, blu, mil] = p.t.paints;
     const max = im => im.data.reduce((m, v, i) => (i % 4 === 3 ? m : Math.max(m, v)), 0);
     ok(max(neb) > 20 && max(neb) <= 80, 'nebula: there, and low contrast (brightest channel ' + max(neb) + ' of 255)');
     ok(max(mil) * 0.28 <= 70, 'Milky Way at its fullest adds at most 70 of 255 (' + Math.round(max(mil) * 0.28) + ')');
-    const last = neb.data.slice((neb.height - 1) * neb.width * 4);
-    ok(last.every((v, i) => i % 4 === 3 || v <= 2), 'the nebula fades out above the composer: no hard edge');
+    // The worst spot of all layers together, under the panel's #ccc words (screen
+    // blending lightens both): still readable, wherever the drift puts them.
+    const peak = (im, add) => { const o = [0, 0, 0]; for (let i = 0; i < im.data.length; i += 4) for (let c = 0; c < 3; c++) o[c] = Math.max(o[c], add(im.data, i, c)); return o; };
+    const pn = peak(neb, (d, i, c) => d[i + c]), pb = peak(blu, (d, i, c) => d[i + c] * d[i + 3] / 255), pm = peak(mil, (d, i, c) => d[i + c] * 0.28);
+    const screen = (...v) => 255 * (1 - v.reduce((m, x) => m * (1 - x / 255), 1));
+    const lum = v => { const f = v.map(x => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); }); return 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2]; };
+    const back = [0, 1, 2].map(c => screen(pn[c], pb[c], pm[c])), word = back.map(v => screen(v, 190));
+    const ratio = (lum(word) + 0.05) / (lum(back) + 0.05);
+    ok(ratio >= 4.5, 'words on the brightest possible spot keep 4.5 to 1 contrast (' + ratio.toFixed(1) + ')');
     const s10 = group('s'), f10 = group('f');
     p.t.state = payload({ contextPct: 60 }); await sleep(1100);
-    ok(p.t.paints.length === 2, 'a fuller chat does not repaint the clouds');
+    ok(p.t.paints.length === 3, 'a fuller chat does not repaint the clouds');
     ok(group('s').startsWith(s10), 'fuller chat: every old star stays exactly where it was');
     const dots = f => (f.match(/M/g) || []).length;
     ok(dots(group('f')) > dots(f10) && dots(f10) > 0, 'far stars grow with the fill too (' + dots(f10) + ' -> ' + dots(group('f')) + ')');
@@ -242,11 +250,16 @@ function boot(opts) {
   // ---------------------------------------------------------------- layout
   {
     const p = boot(); await sleep(80);
-    ok(p.$('#cra-sky').style.bottom === '120px', 'layer ends at the composer top: ' + p.$('#cra-sky').style.bottom);
+    const front = () => p.$('#cra-sky .cra-front').style.bottom, cut = () => p.$('#cra-sky').style.clipPath || '';
+    const look = () => p.$('#cra-sky .cra-stars').style.backgroundImage + p.$('#cra-sky .cra-far').style.backgroundImage;
+    ok(!p.$('#cra-sky').style.bottom && front() === '120px', 'the sky fills the panel; the moments play above the composer: ' + front());
+    const was = look(), cutWas = cut(), painted = p.t.paints.length;
     const ro = p.t.ros.find(r => r.on);
     ok(ro && ro.els[0] === p.$('#composer'), 'a ResizeObserver watches the composer');
     p.t.formTop = 600; ro.cb([]);
-    ok(p.$('#cra-sky').style.bottom === '220px', 'composer grows -> layer bottom follows: ' + p.$('#cra-sky').style.bottom);
+    ok(front() === '220px' && cut() !== cutWas && /^path\(evenodd,/.test(cut()), 'composer grows -> the cut-out follows it: ' + front());
+    await sleep(700);
+    ok(p.t.paints.length === painted && look() === was, 'composer grows -> no star or cloud moves, nothing is painted again');
     // The floor light follows the composer's box, not the window width.
     p.w.innerWidth = 1920;
     p.t.formBox = { left: 700, right: 1150, width: 450 };
@@ -265,7 +278,7 @@ function boot(opts) {
     ok(/\[data-floor="his"\] \.cra-floor\{[^}]*mask-image:linear-gradient/.test(p.$('#cra-sky style').textContent),
       'his-turn light fades out above the composer edge (no hard line)');
     p.$('#composer').remove(); await sleep(1100);
-    ok(p.$('#cra-sky').style.bottom === '0px', 'no composer -> the sky covers the panel');
+    ok(front() === '0px' && cut() === 'none', 'no composer -> the sky covers the panel');
     ok(p.$('#cra-sky .cra-floor').style.display === 'none', 'no composer -> no floor light (not a full-width band)');
     p.close();
   }
@@ -403,7 +416,8 @@ function boot(opts) {
     p.t.emit('task-done');
     const bl = await watch(() => count('.cra-bloom') === 1, 3200, Date.now());
     const b = p.$('#cra-sky .cra-bloom');
-    const bx = b ? parseFloat(b.style.left) + 6 : -1, by = b ? parseFloat(b.style.top) + 6 : -1;
+    const off = /translate3d\(([-\d.]+)px, ?([-\d.]+)px/.exec(b ? b.parentNode.style.transform : '') || [0, 0, 0];   // it drifts with the stars
+    const bx = b ? parseFloat(b.style.left) + 6 + +off[1] : -1, by = b ? parseFloat(b.style.top) + 6 + +off[2] : -1;
     ok(bl > 0 && count('.cra-met') === 0, 'no clear path at all: a star blooms instead (' + bl + ' ms)');
     ok(bx >= 106 && bx <= 294 && by >= 306 && by <= 334, 'in the clear spot, its 12x12 box off the words (' + bx + ', ' + by + ')');
     ok(/@keyframes cra-bloom\{0%\{transform:scale\(\.6\)[^}]*\}50%\{transform:scale\(1\.4\)[^}]*\}100%\{transform:scale\(1\)/.test(css) &&
@@ -488,6 +502,37 @@ function boot(opts) {
     q.close();
   }
 
+  // ---------------------------------------------------------------- the drift
+  {
+    const at = p => ['.cra-far', '.cra-stars'].map(s => { const m = /translate3d\(([-\d.]+)px, ?([-\d.]+)px/.exec(p.$('#cra-sky ' + s).parentNode.style.transform); return m ? Math.hypot(+m[1], +m[2]) : 0; });
+    const place = p => p.$$('#cra-sky .cra-drift,#cra-sky canvas').map(e => e.style.transform).join('|');
+    const p = boot(), q = boot({ reduce: true }), r = boot(), v = boot();
+    r.t.state = payload({ phase: 'working' }); v.t.state = payload({ phase: 'waiting' });
+    await sleep(2500);
+    const [far, near] = at(p);
+    ok(near > far && far > 0, 'the sky drifts, near stars further than far ones (' + near.toFixed(1) + ' and ' + far.toFixed(1) + ' px in 2.5 s)');
+    ok(near < 12, 'and slowly');
+    ok(at(r)[1] > near * 1.3, 'faster while Claude works (' + at(r)[1].toFixed(1) + ' px)');
+    ok(!place(q).replace(/\|/g, ''), 'reduced motion: no drift at all');
+    ok(!place(v).replace(/\|/g, ''), 'Claude waits for you: the sky is at rest');
+    const n = p.$$('#cra-sky .cra-glint').length;
+    ok(n > 0 && n <= 9, 'a few bright stars can glint: ' + n);
+    // Typing: it glides to a stop, and no clock is left running.
+    const key = () => p.$('#input').dispatchEvent(new p.w.Event('input', { bubbles: true }));
+    for (let i = 0; i < 4; i++) { key(); await sleep(1000); }
+    const held = place(p), count = p.t.timers.size; key(); await sleep(600);
+    ok(place(p) === held, 'typing: the sky comes to rest');
+    await sleep(2500);
+    ok(place(p) !== held && p.t.timers.size >= count, 'and drifts on afterwards');
+    r.t.config = Object.assign({}, r.t.config, { animations: false }); await sleep(1200);
+    const off = place(r); await sleep(500);
+    ok(place(r) === off, 'Animations off: it stops at once');
+    // The drift never shows the edge of a picture: the furthest any layer goes.
+    const far2 = +(/var EDGE = (\d+)/.exec(SRC) || [])[1], room = +(/ROOM = (\d+)/.exec(SRC) || [])[1];
+    ok(36 + 7 <= far2 && 22 + 7 <= far2 && 52 + 9 <= room, 'pictures are wider than the furthest drift: no edge can show');
+    [p, q, r, v].forEach(x => x.close());
+  }
+
   // ---------------------------------------------------------------- the Sessions list page
   {
     const p = boot({ sessionList: true, noForm: true }); await sleep(3000);
@@ -514,7 +559,7 @@ function boot(opts) {
     ok(cur.signal && cur.signal.aborted && p.t.timers.size === 0, 'switching itself off aborts the request in flight');
     p.close();
     const q = boot(); await sleep(5200);
-    ok(q.t.fetches.length >= 4 && q.t.fetchOpts.every(o => o.signal && !o.signal.aborted) && q.t.timers.size <= 2,
+    ok(q.t.fetches.length >= 4 && q.t.fetchOpts.every(o => o.signal && !o.signal.aborted) && q.t.timers.size <= 3,
       'normal replies: never aborted, no timeouts left over (' + q.t.fetches.length + ' fetches, ' + q.t.timers.size + ' timers)');
     q.close();
   }

@@ -2,6 +2,12 @@
 
 Newest first. One section per part.
 
+## The sky drifts (2026-12-22)
+
+- **The sky no longer squeezes** when the message box grows. It fills the whole panel at one size and the box stands in front of it.
+- **Slow motion:** stars, dust and clouds drift at different speeds, so the sky has depth. A few bright stars glint now and then, and the sky leans a little towards the pointer.
+- **It says something too:** quicker while Claude works, at rest when Claude needs you, when you type and while a reply is read aloud. Off with reduced motion or the Animations switch.
+
 ## How much longer (2026-12-22)
 
 - **Time left on the strip**, after the clock. A time limit you gave ("you have 20 minutes") is counted down. A to-do list goes by its own pace. Otherwise "likely under 10 min more", learned from your past jobs; it needs 20 of them first.

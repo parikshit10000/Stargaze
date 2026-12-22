@@ -17,8 +17,12 @@
  * - Fail quiet and stock: any error removes the layer and stops everything.
  * - Still while it reads aloud: while one of the read-aloud buttons shows
  *   data-state="playing" (buttons.js keeps it), the picture is held.
- * - Calm: stars never move or twinkle; only `transform` and `opacity` animate
- *   (plus the stroke of a finished helper's constellation); nothing flashes.
+ * - Behind the box: the sky fills the panel at one size, with a hole where the
+ *   message box is. A box that grows covers more of it and moves nothing.
+ * - Calm: the sky drifts a pixel or two a second, faster while Claude works; it
+ *   comes to rest while Claude waits for him, he types, or a reply is read. Only
+ *   `transform` and `opacity` animate (plus the stroke of a finished helper's
+ *   constellation); nothing flashes.
  *
  * Meteor motion follows the idea of Magic UI's "Meteors" component
  * (MIT, https://magicui.design): rotate(215deg) translateX(-500px).
@@ -176,13 +180,19 @@
     }).join('');
   }
 
-  function starSvg(n, dust, w, h) {
-    var far = [[], [], [], []], fine = [[], [], [], []], halos = [], i;
-    var out = ['<svg xmlns="http://www.w3.org/2000/svg" width="', w, '" height="', h,
-      '" viewBox="0 0 ', w, ' ', h, '"><defs>',
-      '<radialGradient id="hb"><stop offset="0" stop-color="#A9C4FF" stop-opacity=".42"/><stop offset=".3" stop-color="#8FB0FF" stop-opacity=".13"/><stop offset="1" stop-color="#7C9CFF" stop-opacity="0"/></radialGradient>',
-      '<radialGradient id="hw"><stop offset="0" stop-color="#FFDDB8" stop-opacity=".40"/><stop offset=".3" stop-color="#FFC998" stop-opacity=".12"/><stop offset="1" stop-color="#FFB87C" stop-opacity="0"/></radialGradient>',
-      '</defs><g id="f">'];
+  // Two pictures, `EDGE` px larger than the panel on every side: the far stars
+  // and the band's dust, and the near stars. They drift at different speeds.
+  var EDGE = 48;
+  function svgHead(w, h) {
+    return '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '">';
+  }
+  function svgUrl(out) {
+    // Brackets too: encodeURIComponent leaves them, and the halos use url(#...).
+    return 'url("data:image/svg+xml,' + encodeURIComponent(out.join('')).replace(/\(/g, '%28').replace(/\)/g, '%29') + '")';
+  }
+  function farSvg(n, dust, w, h) {
+    var far = [[], [], [], []], fine = [[], [], [], []], i;
+    var out = [svgHead(w, h), '<g id="f">'];
     for (i = 0; i < farCount(n, w, h); i++) {
       var f = FAR[i];
       far[f.k].push('M' + (f.x * w).toFixed(1) + ' ' + (f.y * h).toFixed(1) + 'h0');
@@ -196,7 +206,16 @@
       if (x < 0 || y < 0 || x > w || y > h) continue;
       fine[d.k].push('M' + x.toFixed(1) + ' ' + y.toFixed(1) + 'h0');
     }
-    out.push(tinyPaths(fine, '#E3E4FF'), '</g><g id="s">');
+    out.push(tinyPaths(fine, '#E3E4FF'), '</g></svg>');
+    return svgUrl(out);
+  }
+
+  function starSvg(n, w, h) {
+    var halos = [], i;
+    var out = [svgHead(w, h), '<defs>',
+      '<radialGradient id="hb"><stop offset="0" stop-color="#A9C4FF" stop-opacity=".42"/><stop offset=".3" stop-color="#8FB0FF" stop-opacity=".13"/><stop offset="1" stop-color="#7C9CFF" stop-opacity="0"/></radialGradient>',
+      '<radialGradient id="hw"><stop offset="0" stop-color="#FFDDB8" stop-opacity=".40"/><stop offset=".3" stop-color="#FFC998" stop-opacity=".12"/><stop offset="1" stop-color="#FFB87C" stop-opacity="0"/></radialGradient>',
+      '</defs><g id="s">'];
     for (i = 0; i < n && i < STAR_TOTAL; i++) {
       var s = STARS[i], sx = (s.x * w).toFixed(1), sy = (s.y * h).toFixed(1);
       out.push('<circle cx="', sx, '" cy="', sy, '" r="', (s.d / 2).toFixed(2),
@@ -207,8 +226,7 @@
       }
     }
     out.push('</g><g id="h">', halos.join(''), '</g></svg>');
-    // Brackets too: encodeURIComponent leaves them, and the halos use url(#...).
-    return 'url("data:image/svg+xml,' + encodeURIComponent(out.join('')).replace(/\(/g, '%28').replace(/\)/g, '%29') + '")';
+    return svgUrl(out);
   }
 
   // ------------------------------------------------------------- the clouds
@@ -238,41 +256,48 @@
   }
   function ramp(v, lo, hi) { v = clamp((v - lo) / (hi - lo), 0, 1); return v * v * (3 - 2 * v); }
 
-  // Paint the depth, the nebula and the Milky Way once per panel size, on two
-  // tiny canvases (one dot per CELL px); the browser stretches them smooth.
+  // Paint the depth with its violet clouds, the blue clouds, and the Milky Way
+  // once per panel size, on three tiny canvases (one dot per CELL px, `ROOM` px
+  // larger than the panel on every side); the browser stretches them smooth. The
+  // two cloud layers drift apart and together, so the nebula changes shape.
   // No filter and no repaint: after this they are plain still pictures.
-  var CELL = 5;
+  var CELL = 5, ROOM = 80;
   function paintClouds(w, h) {
-    var cw = Math.max(2, Math.ceil(w / CELL)), ch = Math.max(2, Math.ceil(h / CELL));
-    var neb = parts.nebula, mil = parts.band;
-    neb.width = mil.width = cw; neb.height = mil.height = ch;
-    var nc = null, mc = null;
-    try { nc = neb.getContext('2d'); mc = mil.getContext('2d'); } catch (e) {}
-    if (!nc || !mc) return;                // no canvas: the CSS depth and the stars still show
-    var ni = nc.createImageData(cw, ch), mi = mc.createImageData(cw, ch), A = ni.data, B = mi.data;
+    var cw = Math.max(2, Math.ceil((w + 2 * ROOM) / CELL)), ch = Math.max(2, Math.ceil((h + 2 * ROOM) / CELL));
+    var neb = parts.nebula, blu = parts.blue, mil = parts.band;
+    neb.width = blu.width = mil.width = cw; neb.height = blu.height = mil.height = ch;
+    var nc = null, bc = null, mc = null;
+    try { nc = neb.getContext('2d'); bc = blu.getContext('2d'); mc = mil.getContext('2d'); } catch (e) {}
+    if (!nc || !bc || !mc) return;                // no canvas: the CSS depth and the stars still show
+    var ni = nc.createImageData(cw, ch), bi = bc.createImageData(cw, ch), mi = mc.createImageData(cw, ch);
+    var A = ni.data, L = bi.data, B = mi.data;
     var ang = bandAngle(w, h), ca = Math.cos(ang), sa = Math.sin(ang), bw = bandWidth(w, h);
     var dither = mulberry32(SEED + 4), k = 0;
     for (var j = 0; j < ch; j++) {
       for (var i = 0; i < cw; i++, k += 4) {
-        var x = (i + 0.5) * CELL, y = (j + 0.5) * CELL, v = y / h;
-        var low = clamp((h - y) / FADE_PX, 0, 1);      // fades out above the composer: no edge there
-        low = low * low * (3 - 2 * low);
+        var x = (i + 0.5) * CELL - ROOM, y = (j + 0.5) * CELL - ROOM, v = clamp(y / h, 0, 1);
         var wx = clouds(x / 260 + 3, y / 260), wy = clouds(x / 260, y / 260 + 40);
         var a = clouds(x / 330 + wx * 1.6, y / 330 + wy * 1.6);
         var b = clouds(x / 420 + wy * 1.4 + 21, y / 420 + wx * 1.4 + 33);
         var violet = ramp(a, 0.46, 0.80), blue = ramp(b, 0.42, 0.80), teal = ramp(1 - a, 0.52, 0.80) * blue;
         var q = dither() - 0.5;
-        A[k] = low * (1 + 5 * v + 22 * violet + 2 * blue) + q;
-        A[k + 1] = low * (3 + 7 * v + 7 * violet + 12 * blue + 10 * teal) + q;
-        A[k + 2] = low * (13 + 20 * v + 29 * violet + 26 * blue + 6 * teal) + q;
+        A[k] = 1 + 5 * v + 25 * violet + q;
+        A[k + 1] = 3 + 7 * v + 8 * violet + q;
+        A[k + 2] = 13 + 20 * v + 33 * violet + q;
         A[k + 3] = 255;
+        // Light with its strength in the alpha: it lies over the violet, never hides it.
+        var lg = 15 * blue + 13 * teal, lb = 34 * blue + 8 * teal;
+        if (lb > 0.5) {
+          L[k] = 255 * 3 * blue / lb; L[k + 1] = 255 * Math.min(1, lg / lb); L[k + 2] = 255;
+          L[k + 3] = lb + q;
+        }
         // The band: a wide glow, a bright core, and dark dust lanes cut in it.
         var dx = x - BAND.cx * w, dy = y - BAND.cy * h;
         var t = dx * ca + dy * sa, p = (-dx * sa + dy * ca) / bw + (wx - 0.5) * 1.3;
         var knots = clouds(t / 150 + 7, p * 1.5 + 5), lane = clouds(t / 190 + 50, p * 2.1 + 11);
         var core = Math.exp(-p * p * 1.1), wide = Math.exp(-p * p * 0.28);
         var cut = 1 - 0.80 * ramp(lane, 0.47, 0.66) * Math.exp(-(p - 0.15) * (p - 0.15) * 2.2);
-        var m = low * cut * (wide * 0.22 + core * (0.14 + 0.58 * ramp(knots, 0.30, 0.78)));
+        var m = 0.97 * cut * (wide * 0.22 + core * (0.14 + 0.58 * ramp(knots, 0.30, 0.78)));
         var heat = core * ramp(knots, 0.45, 0.75);
         B[k] = m * (172 + 70 * heat) + q;
         B[k + 1] = m * (176 + 32 * heat) + q;
@@ -281,6 +306,7 @@
       }
     }
     nc.putImageData(ni, 0, 0);
+    bc.putImageData(bi, 0, 0);
     mc.putImageData(mi, 0, 0);
   }
 
@@ -301,9 +327,6 @@
       '#cra-sky[data-glow="' + name + '"] .cra-g-' + name + '{opacity:1}';
   }
 
-  // How far above the composer the night fades back into the panel's own grey.
-  var FADE_PX = 110;
-
   var CSS_TEXT =
     // The deep: a plain gradient taken AWAY from what is under it (blend mode
     // "difference" with a very dark colour). The grey panel turns near-black
@@ -311,24 +334,34 @@
     // cannot do this: it only lightens.
     '#cra-deep{position:fixed;left:0;right:0;top:0;bottom:0;pointer-events:none;z-index:2147482999;' +
       'mix-blend-mode:difference;contain:strict;transition:opacity .4s ease;' +
-      'background:linear-gradient(0deg,#000 0,#080601 ' + FADE_PX * 0.5 + 'px,#0f0c02 ' + FADE_PX + 'px,#130f03 100%)}' +
+      'background:linear-gradient(0deg,#0f0c02,#130f03)}' +
     '#cra-sky{position:fixed;left:0;right:0;top:0;bottom:0;pointer-events:none;z-index:2147483000;' +
       'mix-blend-mode:screen;contain:strict;overflow:hidden;transition:opacity .4s ease}' +
-    '#cra-sky canvas{position:absolute;left:0;top:0;width:100%;height:100%}' +
+    '#cra-sky canvas{position:absolute;left:-' + ROOM + 'px;top:-' + ROOM + 'px;width:calc(100% + ' + 2 * ROOM + 'px);' +
+      'height:calc(100% + ' + 2 * ROOM + 'px);will-change:transform}' +
+    '#cra-sky .cra-front{overflow:hidden}' +       // the part above the message box: moments and the floor light
+    '#cra-sky .cra-drift{will-change:transform}' +
     '#cra-sky *{pointer-events:none;box-sizing:border-box}' +
     '#cra-sky .cra-l{position:absolute;left:0;top:0;right:0;bottom:0}' +
     '#cra-sky .cra-mood{transition:opacity .4s ease}' +
     // Stars over the text column are dimmed to 55% so none reads as a dot or
     // an accent inside a word; the side gutters keep their full brightness.
-    '#cra-sky .cra-stars{background-repeat:no-repeat;background-size:100% 100%;' +
+    '#cra-sky .cra-stars,#cra-sky .cra-far{position:absolute;left:-' + EDGE + 'px;top:-' + EDGE + 'px;right:-' + EDGE + 'px;bottom:-' + EDGE + 'px;' +
+      'background-repeat:no-repeat}' +
+    '#cra-sky .cra-starbox{' +
       '-webkit-mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.55) 9%,rgba(0,0,0,.55) 91%,#000 95%,#000 100%);' +
       'mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.55) 9%,rgba(0,0,0,.55) 91%,#000 95%,#000 100%)}' +
     // In a narrow panel the words fill the whole width: dim to 40% there.
-    '@media (max-width:700px){#cra-sky .cra-stars{' +
+    '@media (max-width:700px){#cra-sky .cra-starbox{' +
       '-webkit-mask-image:linear-gradient(90deg,#000 0,rgba(0,0,0,.4) 6%,rgba(0,0,0,.4) 94%,#000 100%);' +
       'mask-image:linear-gradient(90deg,#000 0,rgba(0,0,0,.4) 6%,rgba(0,0,0,.4) 94%,#000 100%)}}' +
-    '#cra-sky .cra-stars.cra-in{animation:cra-in 1.2s ease-out 1 both}' +
-    '#cra-sky .cra-stars.cra-out{animation:cra-out 1.2s ease-in 1 both}' +
+    '#cra-sky .cra-in{animation:cra-in 1.2s ease-out 1 both}' +
+    '#cra-sky .cra-out{animation:cra-out 1.2s ease-in 1 both}' +
+    // A glint: one of the bright stars catches the light, with four fine rays.
+    '#cra-sky .cra-glint{position:absolute;width:44px;height:44px;margin:-22px 0 0 -22px;opacity:0;will-change:transform,opacity;background:' +
+      'radial-gradient(circle,rgba(255,255,255,.95) 0,rgba(214,228,255,.40) 2px,rgba(150,184,255,.12) 7px,rgba(150,184,255,0) 15px),' +
+      'radial-gradient(ellipse 22px .8px,rgba(236,243,255,.85),rgba(190,212,255,0)),' +
+      'radial-gradient(ellipse .8px 22px,rgba(236,243,255,.85),rgba(190,212,255,0))}' +
     '@keyframes cra-in{from{opacity:0}to{opacity:1}}' +
     '@keyframes cra-out{from{opacity:1}to{opacity:0}}' +
     // The Milky Way's picture is painted by paintClouds; this only fades it.
@@ -434,8 +467,8 @@
     // waits on him everything pauses too (the amber floor light is steady).
     '#cra-sky.cra-touch *,#cra-sky.cra-touch *::before{animation-play-state:paused !important}' +
     '#cra-sky.cra-hold *,#cra-sky.cra-hold *::before{animation-play-state:paused !important}' +
-    '#cra-sky.cra-wait .cra-flash>:not(.cra-floor),' +
-      '#cra-sky.cra-wait .cra-flash>:not(.cra-floor) *,#cra-sky.cra-wait .cra-flash>:not(.cra-floor) *::before' +
+    '#cra-sky.cra-wait .cra-flash>:not(.cra-front),' +
+      '#cra-sky.cra-wait .cra-flash>:not(.cra-front) *,#cra-sky.cra-wait .cra-fx *,#cra-sky.cra-wait .cra-fx *::before' +
       '{animation-play-state:paused !important}' +
     '#cra-sky.cra-still *,#cra-sky.cra-still *::before{animation:none !important;transition:none !important}' +
     '@media (prefers-reduced-motion:reduce){#cra-sky *,#cra-sky *::before{animation:none !important;transition:none !important}}';
@@ -563,17 +596,23 @@
     parts.flash = div('cra-l cra-flash', parts.breath);
     parts.nebula = document.createElement('canvas');
     parts.flash.appendChild(parts.nebula);
+    parts.blue = document.createElement('canvas');
+    parts.flash.appendChild(parts.blue);
     parts.milky = div('cra-l cra-milky', parts.flash);
     parts.band = document.createElement('canvas');
     parts.milky.appendChild(parts.band);
     parts.starBox = div('cra-l cra-starbox', parts.flash);
+    parts.farBox = div('cra-l cra-drift', parts.starBox);
+    parts.nearBox = div('cra-l cra-drift', parts.starBox);
+    parts.glints = [];
     parts.warm = div('cra-l cra-warm', parts.flash);
     parts.red = div('cra-l cra-red', parts.flash);
     parts.cool = div('cra-l cra-cool', parts.flash);
     parts.cons = div('cra-l cra-cons', parts.flash);
-    parts.fx = div('cra-l cra-fx', parts.flash);
+    parts.front = div('cra-l cra-front', parts.flash);
+    parts.fx = div('cra-l cra-fx', parts.front);
     parts.errwash = div('cra-l cra-errwash', parts.flash);
-    parts.floor = div('cra-floor', parts.flash);
+    parts.floor = div('cra-floor', parts.front);
     div('cra-g cra-g-warm', parts.floor);
     div('cra-g cra-g-think', parts.floor);
     div('cra-g cra-g-work', parts.floor);
@@ -591,12 +630,13 @@
 
   // Take the layer away but keep watching (disabled, or a light theme).
   function hideLayer() {
-    ['fx', 'flow', 'stars', 'cons', 'moments', 'touch'].forEach(cancelScope);
+    ['fx', 'flow', 'stars', 'cons', 'moments', 'touch', 'drift'].forEach(cancelScope);
     fadeTimer = resizeTimer = pumpTimer = touchTimer = null;
     queue = [];
     cons = {}; gone = {}; slots = [];
     bloomEl = null; bloomTurn = null;
     flowOn = false;
+    driftTimer = null; pace = 0;
     touching = false;
     floorWhere = 'his';
     if (resizeObs) { try { resizeObs.disconnect(); } catch (e) {} watchers = watchers.filter(function (w) { return w !== resizeObs; }); }
@@ -609,12 +649,43 @@
 
   // ------------------------------------------------------------- layout
 
+  // The whole panel: the sky's own size, whatever the message box does.
+  function skySize() {
+    var r = root ? root.getBoundingClientRect() : null;
+    return { w: Math.round(r && r.width || window.innerWidth || 400), h: Math.round(r && r.height || window.innerHeight || 600) };
+  }
+
+  // The part above the message box, where the moments play.
   function layerSize() {
     var w = 0, h = 0;
-    if (root) { var r = root.getBoundingClientRect(); w = r.width; h = r.height; }
+    if (parts.front) { var r = parts.front.getBoundingClientRect(); w = r.width; h = r.height; }
     if (!w) w = window.innerWidth || 400;
     if (!h) h = Math.max(100, (window.innerHeight || 600) - bottomPx);
     return { w: Math.round(w), h: Math.round(h) };
+  }
+
+  // Cut the message box out of the sky, round corners and all, so the box
+  // stands in front of it and keeps its own colours.
+  var hole = '';
+  function cutHole() {
+    var box = null, el = null, path = 'none';
+    if (composer && composer.isConnected) {
+      el = composer.querySelector('fieldset') || composer;
+      box = el.getBoundingClientRect();
+      if (!(box.width > 0 && box.height > 0)) { el = composer; box = el.getBoundingClientRect(); }
+    }
+    if (box && box.width > 0 && box.height > 0) {
+      var css = window.getComputedStyle(el), size = skySize();
+      var q = clamp(parseFloat(css.borderTopLeftRadius) || 0, 0, Math.min(box.width, box.height) / 2);
+      var f = function (v) { return Math.round(v * 100) / 100; };
+      var arc = function (x, y) { return 'a' + f(q) + ' ' + f(q) + ' 0 0 1 ' + f(x) + ' ' + f(y); };
+      path = 'path(evenodd,"M0 0H' + size.w + 'V' + size.h + 'H0Z M' + f(box.left + q) + ' ' + f(box.top) +
+        'h' + f(box.width - 2 * q) + arc(q, q) + 'v' + f(box.height - 2 * q) + arc(-q, q) +
+        'h' + f(2 * q - box.width) + arc(-q, -q) + 'v' + f(2 * q - box.height) + arc(q, -q) + 'Z")';
+    }
+    if (path === hole && root.style.clipPath) return;
+    hole = path;
+    root.style.clipPath = deep.style.clipPath = path;
   }
 
   function layout() {
@@ -629,6 +700,7 @@
           watchers.push(resizeObs);
         }
         resizeObs.observe(f);
+        if (f.querySelector('fieldset')) resizeObs.observe(f.querySelector('fieldset'));
       }
     }
     var b = 0;
@@ -637,10 +709,10 @@
       b = Math.max(0, Math.round(vh - composer.getBoundingClientRect().top));
     }
     bottomPx = b;
-    setStyle(root, 'bottom', b + 'px');
-    setStyle(deep, 'bottom', b + 'px');
+    setStyle(parts.front, 'bottom', b + 'px');
+    cutHole();
     placeFloor();
-    var size = layerSize();
+    var size = skySize();
     if (starN >= 0 && (Math.abs(size.w - starW) > 24 || Math.abs(size.h - starH) > 24) && !resizeTimer) {
       resizeTimer = later(function () { resizeTimer = null; drawStars(starN, starDust, false); }, 250, 'stars');
     }
@@ -649,53 +721,127 @@
   // ------------------------------------------------------------- stars
 
   function drawStars(n, dust, fade) {
-    var size = layerSize();
+    var size = skySize();
     if (size.w !== starW || size.h !== starH) paintClouds(size.w, size.h);
     starW = size.w; starH = size.h;
-    var grow = n > starN && starN >= 0;
-    var shrink = n < starN;
-    var first = starN < 0;
+    var was = starN, w = size.w + 2 * EDGE, h = size.h + 2 * EDGE;
     starN = n; starDust = dust;
     root.setAttribute('data-stars', String(n));
-    var box = parts.starBox;
-    // A fade still running finishes now, so at most two layers ever exist.
+    // A fade still running finishes now, so at most two pictures ever exist per depth.
     if (fadeTimer) { fadeTimer = cancel(fadeTimer); settleStars(); }
-    var bg = starSvg(n, dust, size.w, size.h);
-    var layers = box.querySelectorAll('.cra-stars');
-    var cur = layers[layers.length - 1];
     var moving = fade && animOK();
-    if (!cur || !moving) {
-      if (!cur) cur = div('cra-l cra-stars', box);
+    var a = swapStars(parts.farBox, 'cra-far', farSvg(n, dust, w, h), n - was, was < 0, moving);
+    var b = swapStars(parts.nearBox, 'cra-stars', starSvg(n, w, h), n - was, was < 0, moving);
+    if (a || b) fadeTimer = later(settleStars, 1300, 'stars');
+    placeGlints(n, w, h);
+  }
+
+  // One depth's picture for the next; true when it fades.
+  function swapStars(box, cls, bg, more, first, moving) {
+    var all = box.querySelectorAll('.' + cls), cur = all[all.length - 1];
+    if (!cur || !moving || !more) {
+      if (!cur) cur = div(cls, box);
       cur.style.backgroundImage = bg;
-      if (first && moving) { cur.classList.add('cra-in'); fadeTimer = later(settleStars, 1300, 'stars'); }
-      return;
+      if (first && moving) cur.classList.add('cra-in');
+      return first && moving;
     }
-    var next = div('cra-l cra-stars');
+    var next = div(cls);
     next.style.backgroundImage = bg;
-    if (grow || first) {
+    if (more > 0) {
       next.classList.add('cra-in');        // new stars fade in over the old ones
-      box.appendChild(next);
-    } else if (shrink) {
+      box.insertBefore(next, cur.nextSibling);
+    } else {
       box.insertBefore(next, cur);         // the old picture fades away above
       cur.classList.add('cra-out');
-    } else {
-      cur.style.backgroundImage = bg;
-      next = null;
-      return;
     }
-    fadeTimer = later(settleStars, 1300, 'stars');
+    return true;
   }
 
   function settleStars() {
     fadeTimer = null;
-    if (!parts.starBox) return;
-    var layers = parts.starBox.querySelectorAll('.cra-stars');
-    var keep = null;
-    for (var i = layers.length - 1; i >= 0; i--) {
-      if (!keep && !layers[i].classList.contains('cra-out')) { keep = layers[i]; continue; }
-      layers[i].remove();
+    [[parts.farBox, '.cra-far'], [parts.nearBox, '.cra-stars']].forEach(function (d) {
+      if (!d[0]) return;
+      var all = d[0].querySelectorAll(d[1]), keep = null;
+      for (var i = all.length - 1; i >= 0; i--) {
+        if (!keep && !all[i].classList.contains('cra-out')) { keep = all[i]; continue; }
+        all[i].remove();
+      }
+      if (keep) keep.classList.remove('cra-in');
+    });
+  }
+
+  // ------------------------------------------------------------- the drift
+
+  // One slow clock moves everything. Every depth follows the same path, the near
+  // ones further: that is what makes the sky look deep. The pace says what is
+  // going on: quicker while Claude works, at rest when it is his moment.
+  var TICK_MS = 50, GLINTS = 9;
+  var driftTimer = null, pace = 0, skyTime = 0, lastTick = 0;
+  var lean = { x: 0, y: 0, toX: 0, toY: 0 };   // towards the pointer, -1..1
+
+  function wantedPace() {
+    var phase = live && live.phase;
+    if (!root || !animOK() || document.hidden || held || touching || phase === 'waiting') return 0;
+    return phase === 'working' || phase === 'thinking' ? 2.2 : 1;
+  }
+
+  function wakeDrift() {
+    if (!root) return;
+    if (!animOK()) { driftTimer = cancel(driftTimer); pace = 0; return; }
+    if (driftTimer || !wantedPace()) return;
+    lastTick = now();
+    driftTimer = later(tick, TICK_MS, 'drift');
+  }
+
+  function tick() {
+    driftTimer = null;
+    if (!root) return;
+    var at = now(), dt = clamp(at - lastTick, 0, 200) / 1000, to = wantedPace();
+    lastTick = at;
+    pace += (to - pace) * Math.min(1, dt * 1.6);     // about a second to pick up or to settle
+    if (!to && pace < 0.02) { pace = 0; return; }    // at rest: no clock runs
+    skyTime += dt * pace;
+    lean.x += (lean.toX - lean.x) * Math.min(1, dt * 1.4) * Math.min(1, pace);
+    lean.y += (lean.toY - lean.y) * Math.min(1, dt * 1.4) * Math.min(1, pace);
+    moveSky(skyTime);
+    driftTimer = later(tick, TICK_MS, 'drift');
+  }
+
+  function shift(el, x, y, scale) {
+    if (el) el.style.transform = 'translate3d(' + x.toFixed(2) + 'px,' + y.toFixed(2) + 'px,0)' + (scale ? ' scale(' + scale.toFixed(4) + ')' : '');
+  }
+
+  function moveSky(t) {
+    var x = Math.sin(t / 26), y = Math.sin(t / 35);
+    shift(parts.farBox, 13 * x - 2 * lean.x, 8 * y - 2 * lean.y);
+    shift(parts.nearBox, 36 * x - 7 * lean.x, 22 * y - 7 * lean.y);
+    shift(parts.band, 22 * x - 3 * lean.x, 13 * y - 3 * lean.y);
+    shift(parts.nebula, 48 * Math.sin(t / 19) - 5 * lean.x, 30 * Math.sin(t / 23) - 5 * lean.y, 1.04 - 0.04 * Math.cos(t / 31));
+    shift(parts.blue, -52 * Math.sin(t / 16) - 9 * lean.x, 36 * Math.sin(t / 21) - 9 * lean.y, 1.05 - 0.05 * Math.cos(t / 27));
+    for (var i = 0; i < parts.glints.length; i++) {
+      var g = parts.glints[i], up = Math.max(0, Math.sin(t / g.slow + g.from));
+      var o = Math.pow(up, 10);                      // dark most of the time, then a slow swell
+      setStyle(g.el, 'opacity', o < 0.01 ? '0' : (0.9 * o).toFixed(2));
+      if (o >= 0.01) g.el.style.transform = 'scale(' + (0.45 + 0.55 * o).toFixed(3) + ')';
     }
-    if (keep) keep.classList.remove('cra-in');
+  }
+
+  // The biggest stars of the picture take turns to glint. A star keeps its own
+  // rhythm when the chat fills up.
+  function placeGlints(n, w, h) {
+    parts.glints.forEach(function (g) { g.el.remove(); });
+    var shown = STARS.slice(0, Math.min(n, STAR_TOTAL)).sort(function (a, b) { return b.size - a.size; });
+    parts.glints = shown.slice(0, GLINTS).map(function (s) {
+      var el = div('cra-glint', parts.nearBox);
+      el.style.left = (s.x * w - EDGE).toFixed(1) + 'px';
+      el.style.top = (s.y * h - EDGE).toFixed(1) + 'px';
+      return { el: el, slow: 3 + 2.5 * s.y, from: 40 * s.x };
+    });
+  }
+
+  function onPointer(e) {
+    lean.toX = clamp(2 * e.clientX / (window.innerWidth || 1) - 1, -1, 1);
+    lean.toY = clamp(2 * e.clientY / (window.innerHeight || 1) - 1, -1, 1);
   }
 
   function tints(pct) {
@@ -897,10 +1043,12 @@
       spotFree(x - 6, y + 6) && spotFree(x + 6, y + 6);
   }
   function bloom(r, size) {
-    var at = null, n = Math.max(0, Math.min(starN, STAR_TOTAL));
+    var at = null, n = Math.max(0, Math.min(starN, STAR_TOTAL)), all = skySize();
+    var moved = /translate3d\(([-\d.]+)px,([-\d.]+)px/.exec(parts.nearBox.style.transform) || [0, 0, 0];
+    var mx = +moved[1], my = +moved[2];                  // where the drift has the near stars now
     var start = Math.floor(r() * Math.max(1, n));
     for (var i = 0; i < n && i < 60 && !at; i++) {
-      var s = STARS[(start + i) % n], sx = Math.round(s.x * size.w), sy = Math.round(s.y * size.h);
+      var s = STARS[(start + i) % n], sx = Math.round(s.x * (all.w + 2 * EDGE) - EDGE + mx), sy = Math.round(s.y * (all.h + 2 * EDGE) - EDGE + my);
       if (sx > 8 && sx < size.w - 8 && sy < size.h - 8 && boxFree(sx, sy)) at = { x: sx, y: sy };
     }
     if (!at) {
@@ -914,9 +1062,9 @@
     }
     if (!at) return null;
     if (bloomEl) bloomEl.remove();
-    bloomEl = div('cra-bloom', parts.fx);
-    bloomEl.style.left = (at.x - 6) + 'px';
-    bloomEl.style.top = (at.y - 6) + 'px';
+    bloomEl = div('cra-bloom', parts.nearBox);           // it drifts on with the other stars
+    bloomEl.style.left = (at.x - 6 - mx) + 'px';
+    bloomEl.style.top = (at.y - 6 - my) + 'px';
     bloomTurn = live && live.turnStartedAt != null ? live.turnStartedAt : null;
     return bloomEl;
   }
@@ -1100,7 +1248,7 @@
   }
 
   function syncCons(list, turn) {
-    var seen = {}, size = layerSize();
+    var seen = {}, size = skySize();
     list = Array.isArray(list) ? list : [];
     for (var i = 0; i < list.length; i++) {
       var hp = list[i];
@@ -1156,6 +1304,7 @@
     toggle(root, 'cra-still', !moving);
     toggle(root, 'cra-touch', touching);
     toggle(root, 'cra-hold', held);
+    wakeDrift();
     if (held && starN >= 0) return;        // being read to: the picture stays as it is
     toggle(root, 'cra-wait', phase === 'waiting' && !touching);
     if (root.getAttribute('data-phase') !== phase) root.setAttribute('data-phase', phase);
@@ -1439,6 +1588,7 @@
     listen(document, 'keydown', onType, { capture: true, passive: true });
     listen(document, 'visibilitychange', function () { if (!document.hidden) schedule(0); });
     listen(window, 'resize', function () { if (root) layout(); });
+    listen(window, 'mousemove', onPointer, { passive: true });
     if (motionQuery && motionQuery.addEventListener) {
       listen(motionQuery, 'change', function () { if (reducedMotion()) dropFades(); render(); });
     }
