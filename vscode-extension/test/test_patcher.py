@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """python vscode-extension/test/test_patcher.py
 
-Builds INJECTION from the inject files, checks the v6 marker (with the inject
+Builds INJECTION from the inject files, checks the v7 marker (with the inject
 files' hash) and the wrapping, applies the patch to a fake Claude Code
 extension in a temp folder, re-applies, upgrades from v5, from a v6 without a
 hash and from a v6 with another hash, reverts, and refuses a FOREIGN patch or
@@ -89,6 +89,91 @@ def read(p: pathlib.Path) -> str:
     return p.read_text(encoding="utf-8")
 
 
+# The plan page as Claude Code carries it: a template literal in extension.js.
+PLAN_TPL = (b"var page=`<!DOCTYPE html>\n<html>\n<head>\n<meta content=\"default-src 'none'; "
+            b"script-src 'nonce-{{NONCE}}'; img-src data:;\">\n</head>\n<body>\n<div id=\"content\"></div>\n"
+            b"<script nonce=\"{{NONCE}}\">var own=1;</script>\n</body>\n</html>\n`;\n")
+PLAN_EJ = ORIG_EJ + PLAN_TPL
+
+
+def page_of(ext: pathlib.Path) -> str:
+    """The plan page as the patched extension.js would hand it to the tab."""
+    code = ("const s=require('fs').readFileSync(process.argv[1],'utf8');"
+            "const i=s.indexOf('var page=');"
+            "process.stdout.write(eval(s.slice(i)+';page'))")
+    r = subprocess.run([NODE, "-e", code, str(ext / "extension.js")], capture_output=True, timeout=60)
+    return r.stdout.decode("utf-8")
+
+
+def parses(p: pathlib.Path) -> bool:
+    return subprocess.run([NODE, "--check", str(p)], capture_output=True, timeout=60).returncode == 0
+
+
+def plan_tab(tmp: pathlib.Path, copy: pathlib.Path, m) -> None:
+    if not NODE:
+        print("(node not found: plan tab checks skipped)")
+        return
+    root = tmp / "plan"
+    ext = fake_extension(root, ej=PLAN_EJ)
+    ej, wv = ext / "extension.js", ext / "webview" / "index.js"
+    code, out = run(copy, ext)
+    patched = ej.read_bytes()
+    ok(code == 0 and "plan tab: speaker added" in out, "plan tab: patched: " + out.strip())
+    ok(parses(ej), "plan tab: the patched extension.js parses")
+    page = page_of(ext)
+    want = read(copy / "inject" / "buttons.js").replace("__SERVER__", m.SERVER).rstrip()
+    ok(want in page, "plan tab: the page's script is buttons.js, character for character")
+    ok("script-src 'nonce-{{NONCE}}'; connect-src http://127.0.0.1:48777; img-src data:;" in page,
+       "plan tab: the page may reach the local server, and only that is added to its policy")
+    ok(page.count('<script nonce="{{NONCE}}">') == 2 and "var own=1;" in page,
+       "plan tab: one nonce'd script added, the page's own kept")
+
+    code, out = run(copy, ext)
+    ok(code == 0 and ej.read_bytes() == patched and "plan tab: already added" in out,
+       "plan tab: a second run changes nothing")
+    code, out = run(copy, ext, "--status")
+    ok(code == 0 and "plan tab        : speaker added" in out, "plan tab: --status says so")
+    code, out = run(copy, ext, "--revert")
+    ok(ej.read_bytes() == PLAN_EJ and wv.read_bytes() == ORIG_WV, "plan tab: --revert gives the originals byte for byte")
+
+    # A copy the previous patcher left: chat patched with the v6 marker, plan page untouched.
+    i = PLAN_EJ.index(b"`;return h}")
+    v6_ej = PLAN_EJ[:i] + CSP_ADDED + PLAN_EJ[i:]
+    ej.write_bytes(v6_ej)
+    wv.write_bytes(ORIG_WV + b";/* claude-read-aloud composer v6 0123456789ab */\n")
+    (ext / "extension.js.cra-orig").write_bytes(PLAN_EJ)
+    (ext / "webview" / "index.js.cra-orig").write_bytes(ORIG_WV)
+    code, out = run(copy, ext)
+    ok(code == 0 and ej.read_bytes() == patched and wv.read_bytes().count(m.MARKER_ANY) == 1,
+       "plan tab: a v6 copy is re-patched from its originals: " + out.strip())
+
+    # An older plan script (another hash) is swapped, not stacked.
+    old = patched.replace(m.plan_marker(m.inject_hash(copy / "inject")), m.plan_marker("0123456789ab"))
+    ej.write_bytes(old)
+    code, out = run(copy, ext, "--status")
+    ok("plan tab        : an older version" in out, "plan tab: --status spots an older script")
+    code, out = run(copy, ext)
+    ok(ej.read_bytes() == patched and ej.read_bytes().count(m.PLAN_MARKER) == 1,
+       "plan tab: the older script is replaced, never doubled")
+
+    # No plan page to be found: the chat patch still works.
+    bare = fake_extension(root / "bare")
+    code, out = run(copy, bare)
+    ok(code == 0 and "plan tab: skipped" in out and CSP_ADDED in (bare / "extension.js").read_bytes()
+       and m.MARKER_ANY in (bare / "webview" / "index.js").read_bytes(),
+       "no plan page: the chat buttons are still patched in")
+    code, out = run(copy, bare, "--status")
+    ok(code == 0 and "plan tab        : NO" in out, "no plan page: --status says NO and still exits 0")
+
+    # A result node cannot parse: nothing at all is written.
+    broken = fake_extension(root / "broken", ej=PLAN_EJ + b"function (\n")
+    code, out = run(copy, broken)
+    ok(code != 0 and (broken / "extension.js").read_bytes() == PLAN_EJ + b"function (\n"
+       and (broken / "webview" / "index.js").read_bytes() == ORIG_WV
+       and not list(broken.rglob("*.cra-orig")),
+       "fails node --check: refused, both files untouched, no backups: " + out.strip())
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -114,13 +199,13 @@ def main() -> int:
         m = load(copy / "patch-composer-button.py")
         h = m.inject_hash(copy / "inject")
         mark = m.marker(h)
-        ok(re.fullmatch(r"/\* claude-read-aloud composer v6 [0-9a-f]{12} \*/", mark) is not None,
-           "patcher marker is v6 plus 12 hex characters: " + mark)
+        ok(re.fullmatch(r"/\* claude-read-aloud composer v7 [0-9a-f]{12} \*/", mark) is not None,
+           "patcher marker is v7 plus 12 hex characters: " + mark)
         raw = (copy / "inject" / "buttons.js").read_bytes() + (copy / "inject" / "sky.js").read_bytes()
         ok(h == hashlib.sha256(raw).hexdigest()[:12], "the hash is sha256(buttons.js + sky.js raw bytes)[:12]")
         ok(m.MARKER_ANY == b"/* claude-read-aloud composer", "MARKER_ANY is unchanged (as bytes)")
         ext_js = read(HERE / "extension.js")
-        ok("'claude-read-aloud composer v6'" in ext_js, "extension.js marker is v6")
+        ok("'claude-read-aloud composer v7'" in ext_js, "extension.js marker is v7")
         ok(not hasattr(m, "INJECTION"), "INJECTION is built on demand, not at import (revert works without inject files)")
 
         # One changed byte in sky.js gives another marker.
@@ -137,7 +222,7 @@ def main() -> int:
         inj = m.build_injection(copy / "inject")
         buttons = read(copy / "inject" / "buttons.js").replace("__SERVER__", m.SERVER)
         sky = read(copy / "inject" / "sky.js").replace("__SERVER__", m.SERVER)
-        ok(inj.startswith(mark + "\n"), "INJECTION starts with the hashed v6 marker")
+        ok(inj.startswith(mark + "\n"), "INJECTION starts with the hashed v7 marker")
         ok(buttons.rstrip() in inj and sky.rstrip() in inj, "INJECTION holds buttons.js and sky.js")
         ok(inj.index(buttons.rstrip()) < inj.index(sky.rstrip()), "buttons.js comes before sky.js")
         ok("__SERVER__" not in inj and inj.count("http://127.0.0.1:48777") >= 1, "__SERVER__ replaced with the local server")
@@ -222,19 +307,19 @@ def main() -> int:
 
         # --- a v6 patch from before the hash (what is installed today) counts as older
         run(copy, ext)
-        wv.write_bytes(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v6 */\n(function () { try {\nold();\n} catch (e) {} })();\n")
+        wv.write_bytes(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v6 */\n(function () { try {\nstale_v6();\n} catch (e) {} })();\n")
         code, out = run(copy, ext, "--status")
         ok(code == 1 and "older version" in out, "--status: a v6 without a hash is older")
         code, out = run(copy, ext)
         txt = wv.read_bytes()
-        ok(code == 0 and b"old();" not in txt and txt.count(m.MARKER_ANY) == 1 and txt.count(markb) == 1
+        ok(code == 0 and b"stale_v6();" not in txt and txt.count(m.MARKER_ANY) == 1 and txt.count(markb) == 1
            and txt.count(b"(function () { try {\n") == 2,
            "a v6 without a hash is replaced once from the backup")
         # Same hash text with an older hash, and a backup that is itself patched: refuse, change nothing.
         bak = wv.with_suffix(".js.cra-orig")
         good_bak = bak.read_bytes()
         bak.write_bytes(ORIG_WV + b";/* claude-read-aloud composer v5 */\n")
-        wv.write_bytes(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v6 0123456789ab */\n")
+        wv.write_bytes(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v7 0123456789ab */\n")
         ej.write_bytes(ORIG_EJ)
         before_wv = wv.read_bytes()
         code, out = run(copy, ext)
@@ -251,7 +336,7 @@ def main() -> int:
         run(copy, ext, "--revert")
         run(copy, ext)
         crlf = lambda b: b.replace(b"\n", b"\r\n")
-        wv.write_bytes(crlf(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v6 0123456789ab */\n(function(){})();\n"))
+        wv.write_bytes(crlf(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v7 0123456789ab */\n(function(){})();\n"))
         ej.write_bytes(crlf(ej.read_bytes()))
         code, out = run(copy, ext)
         i = ORIG_EJ.index(b"`;return")
@@ -265,7 +350,7 @@ def main() -> int:
         # line endings is never "rebuilt": it is left exactly as it is.
         other = ej.read_bytes() + b"// not the backup's build\n"
         ej.write_bytes(other)
-        wv.write_bytes(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v6 0123456789ab */\n(function(){})();\n")
+        wv.write_bytes(ORIG_WV.rstrip() + b"\n;/* claude-read-aloud composer v7 0123456789ab */\n(function(){})();\n")
         code, out = run(copy, ext)
         ok(code == 0 and ej.read_bytes() == other and "csp     : already widened" in out,
            "an extension.js that differs from its backup in more than line endings is left alone")
@@ -374,6 +459,8 @@ def main() -> int:
         ok(len(copies) == 1 and m.choose(copies).path == srv, "with only .vscode-server, picks it")
         code, out = run_home(copy, tmp / "empty-home", "--status")
         ok(code != 0 and "No Claude Code" in out, "no copy at all: a plain message")
+
+        plan_tab(tmp, copy, m)
 
         # --- the .vsix builder ships the inject files and leaves tests out
         pkg_copy = tmp / "pkg"

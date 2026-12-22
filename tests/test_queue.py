@@ -125,6 +125,47 @@ class QueueTest(unittest.TestCase):
         self.hook("one", "Quiet.")
         self.assertEqual((self.texts(), self.detached), ([], []))
 
+    def loop_turn(self, *entries):
+        """A turn's transcript, played through the Stop hook."""
+        path = self.dir / "turn.jsonl"
+        path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+        self.hook("loop", "unused", transcript_path=str(path),
+                  last_assistant_message="Round over.")
+        return self.texts()
+
+    @staticmethod
+    def prompt(kind):
+        return {"type": "user", "origin": {"kind": kind}, "message": {"content": "check it"}}
+
+    @staticmethod
+    def wakeup(**given):
+        return [{"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "ScheduleWakeup", "input": given}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "Round over."}]}}]
+
+    def test_a_quiet_loop_round_is_not_read(self):
+        for kind in ("scheduled-trigger", "human"):
+            self.assertEqual(self.loop_turn(self.prompt(kind), *self.wakeup(noop=True)), [])
+        self.assertEqual(self.detached, [])
+
+    def test_a_loop_round_with_news_is_read(self):
+        self.assertEqual(self.loop_turn(self.prompt("scheduled-trigger"), *self.wakeup(noop=False)),
+                         ["Round over."])
+
+    def test_a_reply_after_a_quiet_round_is_read(self):
+        answer = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Round over."}]}}
+        self.assertEqual(self.loop_turn(self.prompt("scheduled-trigger"), *self.wakeup(noop=True),
+                                        self.prompt("human"), answer), ["Round over."])
+
+    def test_a_quiet_round_in_doubt_is_read(self):
+        self.assertEqual(self.loop_turn(*self.wakeup(noop=True)), ["Round over."])  # no prompt in reach
+        speak.QUEUEFILE.unlink()
+        self.assertEqual(self.loop_turn(self.prompt("human"), *self.wakeup(noop="true")), ["Round over."])
+        speak.QUEUEFILE.unlink()
+        self.assertEqual(self.loop_turn(self.prompt("human"), *self.wakeup(stop=True, noop=True)),
+                         ["Round over."])                                          # the loop's last word
+
     def test_queue_waits_for_a_reading_in_progress(self):
         manual = self.reading()
         self.hook("one", "Waiting.")

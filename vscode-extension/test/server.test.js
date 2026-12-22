@@ -349,8 +349,8 @@ async function partTwo() {
   ok(vscode.__warnings.length === 0, 'and said nothing while it waited: ' + JSON.stringify(vscode.__warnings));
 
   ok(T.port() === port, 'test port honoured (real :48777 left alone)');
-  ok(fs.readFileSync(path.join(__dirname, '..', 'extension.js'), 'utf8').includes("'claude-read-aloud composer v6'"),
-    'extension.js marker is v6');
+  ok(fs.readFileSync(path.join(__dirname, '..', 'extension.js'), 'utf8').includes("'claude-read-aloud composer v7'"),
+    'extension.js marker is v7');
   r = await request(port, 'GET', '/live');
   ok(r.code === 200 && r.json.state === null, 'server started for the live cues even without the patch');
 
@@ -382,17 +382,17 @@ async function partTwo() {
   if (py !== null) ok(pyHash(path.join(other, 'inject')) === h2, 'and the patcher agrees on that one too');
   ok(T.computeInjectHash(path.join(other, 'nothing-here')) === null, 'no inject files: no hash (quietly)');
   fs.rmSync(other, { recursive: true, force: true });
-  fs.writeFileSync(fakeWv, `x;\n/* claude-read-aloud composer v6 ${h} */`);
+  fs.writeFileSync(fakeWv, `x;\n/* claude-read-aloud composer v7 ${h} */`);
   ok(T.patchIsApplied() === true, 'patchIsApplied: true when the panel carries this hash');
-  fs.writeFileSync(fakeWv, 'x;\n/* claude-read-aloud composer v6 0123456789ab */');
+  fs.writeFileSync(fakeWv, 'x;\n/* claude-read-aloud composer v7 0123456789ab */');
   ok(T.patchIsApplied() === false, 'patchIsApplied: false for another hash (new sky or buttons code must go in)');
-  fs.writeFileSync(fakeWv, 'x;\n/* claude-read-aloud composer v6 */');
-  ok(T.patchIsApplied() === false, 'patchIsApplied: false for the v6 marker from before the hash');
+  fs.writeFileSync(fakeWv, 'x;\n/* claude-read-aloud composer v7 */');
+  ok(T.patchIsApplied() === false, 'patchIsApplied: false for the v7 marker from before the hash');
   ok(T.patchIsApplied(true) === true, 'but some version is there, so the first-run offer is not shown again');
   T.setInjectHash(null);
-  ok(T.patchIsApplied() === true, 'inject files unreadable: falls back to the v6 prefix check');
+  ok(T.patchIsApplied() === true, 'inject files unreadable: falls back to the v7 prefix check');
   T.setInjectHash(h);
-  fs.writeFileSync(fakeWv, `x;\n/* claude-read-aloud composer v6 ${h} */`);
+  fs.writeFileSync(fakeWv, `x;\n/* claude-read-aloud composer v7 ${h} */`);
   // Start-up with the patch already in (e.g. applied by hand just before the
   // reload): nothing runs, nothing is shown. A reload is asked for only when
   // the patcher really changed the files.
@@ -402,22 +402,22 @@ async function partTwo() {
     const infos0 = vscode.__infos.length;
     ok(await T.ensurePatched() === 'already' && runs.length === 0 && vscode.__infos.length === infos0,
       'ensurePatched: patch already matches, so the patcher is not run and no reload toast shows');
-    fs.writeFileSync(fakeWv, 'x;\n/* claude-read-aloud composer v6 0123456789ab */');
+    fs.writeFileSync(fakeWv, 'x;\n/* claude-read-aloud composer v7 0123456789ab */');
     ok(await T.ensurePatched() === 'unchanged' && runs.length === 1 && vscode.__infos.length === infos0,
       'ensurePatched: the patcher ran but wrote nothing, so no reload toast either');
     T.setPatcherRunner((args, done) => {
-      fs.writeFileSync(fakeWv, `x;\n/* claude-read-aloud composer v6 ${h} */ /* changed */`);
+      fs.writeFileSync(fakeWv, `x;\n/* claude-read-aloud composer v7 ${h} */ /* changed */`);
       done(0, '  webview : buttons and sky injected');
     });
     ok(await T.ensurePatched() === 'changed' && vscode.__infos.length === infos0 + 1 &&
        /Reload to see them/.test(vscode.__infos[vscode.__infos.length - 1]),
       'ensurePatched: the patcher changed the files, so one reload toast shows');
     T.setPatcherRunner((args, done) => done(1, 'boom'));
-    fs.writeFileSync(fakeWv, 'x;\n/* claude-read-aloud composer v6 0123456789ab */');
+    fs.writeFileSync(fakeWv, 'x;\n/* claude-read-aloud composer v7 0123456789ab */');
     const warn0 = vscode.__warnings.length;
     ok(await T.ensurePatched() === 'failed' && vscode.__infos.length === infos0 + 1 && vscode.__warnings.length === warn0 + 1,
       'ensurePatched: a failed patch warns once and asks for no reload');
-    fs.writeFileSync(fakeWv, `x;\n/* claude-read-aloud composer v6 ${h} */`);
+    fs.writeFileSync(fakeWv, `x;\n/* claude-read-aloud composer v7 ${h} */`);
   }
   const extSrc = fs.readFileSync(path.join(__dirname, '..', 'extension.js'), 'utf8');
   ok(extSrc.includes("'Read-aloud panel extras updated. Reload to see them.'"), 'the re-apply message is the plain one');
@@ -893,11 +893,11 @@ async function partUpdate() {
   T.setPatcherRunner((args, done) => {
     const dir = T.claudeCodeExtDir();
     runs.push(dir);
-    if (!exit) fs.writeFileSync(path.join(dir, 'webview', 'index.js'), `stock;\n/* claude-read-aloud composer v6 ${T.injectHash()} */`);
+    if (!exit) fs.writeFileSync(path.join(dir, 'webview', 'index.js'), `stock;\n/* claude-read-aloud composer v7 ${T.injectHash()} */`);
     setTimeout(() => done(exit, exit ? 'csp : anchor not found' : 'injected'), 10);
   });
   T.setUpdateDelay?.(80);
-  fs.writeFileSync(path.join(own, 'webview', 'index.js'), `stock;\n/* claude-read-aloud composer v6 ${T.computeInjectHash()} */`);
+  fs.writeFileSync(path.join(own, 'webview', 'index.js'), `stock;\n/* claude-read-aloud composer v7 ${T.computeInjectHash()} */`);
   E.activate();
   await sleep(150);
   const reloadItem = () => vscode.__items.find(i => /reload to finish/.test(i.text));
@@ -1036,7 +1036,7 @@ function partUninstall() {
     const wv = path.join(dir, 'webview', 'index.js'), ej = path.join(dir, 'extension.js');
     fs.writeFileSync(wv + '.cra-orig', o.wv);
     fs.writeFileSync(ej + '.cra-orig', o.ej);
-    fs.writeFileSync(wv, Buffer.concat([o.wv, Buffer.from('\n;/* claude-read-aloud composer v6 0123456789ab */\n(function(){})();')]));
+    fs.writeFileSync(wv, Buffer.concat([o.wv, Buffer.from('\n;/* claude-read-aloud composer v7 0123456789ab */\n(function(){})();')]));
     fs.writeFileSync(ej, Buffer.from(o.ej.toString('utf8').replace('${e.cspSource}`', '${e.cspSource}; connect-src http://127.0.0.1:48777`')));
   };
   for (const d of [old, cur, srvCopy, foreign]) fs.writeFileSync(path.join(d, 'webview', 'index.js'), 'stock;');
@@ -1104,7 +1104,7 @@ function partUninstall() {
     'a copy with the claude-tts-button patch is left alone');
   // A backup that is not clean is never copied back.
   patch(cur, curO);
-  fs.writeFileSync(path.join(cur, 'webview', 'index.js.cra-orig'), 'x;/* claude-read-aloud composer v6 aaa */');
+  fs.writeFileSync(path.join(cur, 'webview', 'index.js.cra-orig'), 'x;/* claude-read-aloud composer v7 aaa */');
   const before = fs.readFileSync(path.join(cur, 'webview', 'index.js'));
   const run2 = spawnSync(process.execPath, ['./uninstall.js'], { cwd: path.join(__dirname, '..'), env, encoding: 'utf8' });
   ok(run2.status === 0 && same(path.join(cur, 'webview', 'index.js'), before) && same(path.join(cur, 'extension.js'), curO.ej),
@@ -1138,6 +1138,82 @@ function partUninstall() {
   }
 }
 
+async function partChats() {
+  console.log('--- /sessions, /open, /reading-options');
+  // A stand-in reader, run by node as "python": it keeps speak.py's settings.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cra-chats-'));
+  const cfg = path.join(tmp, 'cfg.json');
+  const reader = path.join(tmp, 'reader.js');
+  fs.writeFileSync(cfg, JSON.stringify({ speed: 1, auto_mode: 'off', calls: [] }));
+  fs.writeFileSync(reader, `const fs=require('fs'),f=${JSON.stringify(cfg)},c=JSON.parse(fs.readFileSync(f));const [a,v]=process.argv.slice(2);
+if(a==='--get-config')console.log(JSON.stringify(c));else{c.calls.push(a+' '+v);if(a==='--set-speed')c.speed=+v;if(a==='--auto')c.auto_mode=v;fs.writeFileSync(f,JSON.stringify(c));}`);
+  const saved = () => JSON.parse(fs.readFileSync(cfg, 'utf8'));
+  const port = await freePort();
+  process.env.CRA_TEST_PORT = String(port);
+  const vscode = stubVscode({ composerButton: false, 'notify.statusBar': true, 'notify.flashTaskbar': false,
+    python: process.execPath, script: reader });
+  const opened = [];
+  vscode.commands.executeCommand = async (...a) => { opened.push(a); };
+  delete require.cache[require.resolve('../extension.js')];
+  const load = Module._load;
+  Module._load = function (req, ...rest) { return req === 'vscode' ? vscode : load.call(this, req, ...rest); };
+  const ext = require('../extension.js');
+  Module._load = load;
+  const store = {}, subs = [];
+  ext.activate({ subscriptions: subs, globalState: { get: k => (k === 'cra.dontAsk' ? true : store[k]), update: async (k, v) => { store[k] = v; } } });
+  await sleep(150);
+  const WEBVIEW = 'vscode-webview://0abc123';
+  const json = { 'Content-Type': 'application/json', Origin: WEBVIEW };
+  const post = (route, b) => request(port, 'POST', route, typeof b === 'string' ? b : JSON.stringify(b), json);
+  const get = route => request(port, 'GET', route, undefined, { Origin: WEBVIEW });
+
+  await post('/live', payload({ session: 'aaa', title: 'Fix the\nplayer ' + 'very '.repeat(40), pose: 'plan', phase: 'waiting' }));
+  await sleep(5);
+  await post('/live', payload({ session: 'bbb', cwd: 'C:\\work\\other', pose: 'nonsense', phase: 'working' }));
+  let r = await get('/sessions');
+  const [b, a] = r.json.sessions;
+  ok(r.code === 200 && r.json.sessions.length === 2 && b.session === 'bbb' && a.session === 'aaa', '/sessions: newest first');
+  ok(a.title.startsWith('Fix the player very') && a.title.length <= 60 && a.pose === 'plan' && a.phase === 'waiting' && typeof a.at === 'number',
+    'title on one line and capped, pose as sent: ' + a.title);
+  ok(b.title === 'other' && b.pose === 'type', 'no title: the folder name; unknown pose: from the phase');
+  r = await request(port, 'GET', '/sessions', undefined, { Origin: 'https://evil.example' });
+  ok(r.code === 403, '/sessions from a web page: 403');
+
+  r = await post('/open', { session: 'aaa' });
+  ok(r.code === 204 && opened.length === 1 && opened[0][0] === 'claude-vscode.editor.open' && opened[0][1] === 'aaa',
+    '/open a chat of this window: 204 and Claude Code opens that id');
+  ok((await post('/open', { session: 'bbb' })).code === 409, '/open a chat of another folder: 409');
+  ok((await post('/open', { session: 'zzz' })).code === 404, '/open an unknown chat: 404');
+  ok((await post('/open', { session: '../x' })).code === 400 && (await post('/open', '{bad')).code === 400, '/open with a bad id or body: 400');
+  r = await request(port, 'POST', '/open', '{"session":"aaa"}', { 'Content-Type': 'text/plain' });
+  ok(r.code === 403 && opened.length === 1, '/open not as JSON: 403; nothing else was opened');
+
+  r = await get('/reading-options');
+  ok(r.code === 200 && r.json.speed === 1 && r.json.length === 'full' && r.json.auto === false && r.json.easyRead === false,
+    'GET /reading-options: ' + r.text);
+  r = await post('/reading-options', { speed: 1.5, easyRead: true });
+  ok(r.code === 200 && r.json.speed === 1.5 && r.json.easyRead === true && saved().speed === 1.5, 'speed and easy read are saved: ' + r.text);
+  r = await post('/reading-options', { focus: false });
+  ok(r.code === 200 && r.json.focus === false && r.json.speed === 1.5, 'focus is saved, the rest is left alone: ' + r.text);
+  r = await post('/reading-options', { length: 'short' });
+  ok(r.code === 409 && r.json.auto === false && saved().auto_mode === 'off', 'length with auto-read off: 409, stays off');
+  fs.writeFileSync(cfg, JSON.stringify({ ...saved(), auto_mode: 'on' }));
+  r = await post('/reading-options', { length: 'short' });
+  ok(r.code === 200 && r.json.length === 'short' && saved().auto_mode === 'short', 'auto-read on: length short');
+  r = await post('/reading-options', { length: 'full' });
+  ok(r.code === 200 && r.json.length === 'full' && saved().auto_mode === 'on', 'and back to full');
+  const calls = saved().calls.length;
+  for (const bad of [{ speed: 3 }, { speed: '1' }, { length: 'off' }, { easyRead: 1 }, { focus: 'no' }, {}, { speed: 1, length: 'x' }]) {
+    r = await post('/reading-options', bad);
+    ok(r.code === 400, 'refused: ' + JSON.stringify(bad));
+  }
+  ok(saved().calls.length === calls, 'and nothing was saved by them');
+
+  ext.deactivate();
+  for (const s of subs) { try { s.dispose(); } catch { /* stub */ } }
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
 (async () => {
   try {
     await partOne();
@@ -1147,6 +1223,7 @@ function partUninstall() {
     await partWindows();
     await partUpdate();
     partUninstall();
+    await partChats();
   } catch (e) {
     fails++;
     console.log('FAIL threw: ' + (e && e.stack || e));

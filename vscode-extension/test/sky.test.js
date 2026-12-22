@@ -669,6 +669,25 @@ function boot(opts) {
     p.close();
   }
 
+  // ---------------------------------------------------------------- still while it reads aloud
+  {
+    const p = boot(); p.t.state = payload({ phase: 'working', contextPct: 10 }); await sleep(120);
+    const b = p.w.document.createElement('button'); b.className = 'cra-btn cra-composer'; b.dataset.state = 'loading';
+    p.$('#composer').appendChild(b); await sleep(30);
+    const sky = p.$('#cra-sky'), paused = el => reaching(el, p.$('#cra-sky style').sheet).some(r => r.style.getPropertyValue('animation-play-state') === 'paused');
+    ok(!paused(p.$('#cra-sky .cra-stars')), 'voice still loading: the sky is not held');
+    b.dataset.state = 'playing'; await sleep(30);
+    ok(paused(p.$('#cra-sky .cra-stars')), 'reading aloud: every sky animation is paused');
+    p.t.state = payload({ phase: 'waiting', contextPct: 90 }); p.t.emit('tasks-done'); await sleep(2900);
+    ok(p.stars() === 40 && sky.dataset.glow === 'work', 'and the picture stays as it was (' + p.stars() + ' stars, glow ' + sky.dataset.glow + ')');
+    ok(!p.$('#cra-sky .cra-met') && !p.$('#cra-sky .cra-aurora') && !p.$('#cra-sky .cra-streak'), 'no meteor, aurora or streak while reading');
+    b.dataset.state = 'paused'; await sleep(30);
+    ok(!sky.classList.contains('cra-hold') && sky.dataset.glow === 'wait' && p.stars() === 248, 'reading paused: the sky moves on and catches up (' + p.stars() + ')');
+    b.dataset.state = 'playing'; await sleep(30); b.remove(); await sleep(1200);
+    ok(!sky.classList.contains('cra-hold'), 'the button gone: released at the next poll');
+    p.close();
+  }
+
   // ---------------------------------------------------------------- an error switches it off cleanly
   {
     const p = boot(); await sleep(80);

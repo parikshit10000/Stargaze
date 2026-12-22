@@ -9,6 +9,7 @@
   speak.py --stop               stop playback and forget what is waiting
   speak.py --detach             re-launch detached, return immediately
   speak.py --hook               Stop-hook mode: exit fast unless auto_read is on
+  speak.py --hook-plan          PreToolUse(ExitPlanMode): speak a plan's main points
   speak.py --status             show current configuration
   speak.py --auto on|off        toggle read-every-reply
   speak.py --print              show what would be spoken, speak nothing
@@ -40,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import pathlib
@@ -81,6 +83,11 @@ QUEUEFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud-queue.json"
 QUEUELOCK = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.queue.lock"
 DRAINFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.drain.pid"
 LASTCHATFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.lastchat"
+# Which plan each chat was last read, so an unchanged one is not read again.
+PLANSEENFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.plans.json"
+PLAN_BUDGET = 550           # characters of main points: about half a minute aloud
+TURN_TAIL = 4 * 1024 * 1024  # bytes read back to find the prompt a turn answers
+STDIN_MAX = 40000           # a button press asked for all of it: a whole plan fits
 QUEUE_MAX = 5
 QUEUE_MAX_AGE = 15 * 60
 DRAIN_POLL = 0.5
@@ -301,6 +308,47 @@ def first_lines(s: str, sentences: int) -> str:
             break
         out = f"{out} {part}".strip()
     return out
+
+
+def plan_points(md: str) -> str:
+    """A plan's main points: title, the opening of its Context, then the step
+    headings (else section headings), as many as fit in PLAN_BUDGET."""
+    body = re.sub(r"^[ \t]*```.*?(?:^[ \t]*```[ \t]*$|\Z)", "", md, flags=re.S | re.M)
+    heads = [(len(m[1]), m[2].strip(), m.start(), m.end())
+             for m in re.finditer(r"^(#{1,6})[ \t]+(.+?)[ \t]*$", body, flags=re.M)]
+
+    def said(text: str) -> str:
+        s = spoken_form(text, PLAN_BUDGET).rstrip(" .:;")
+        return s if not s or s[-1] in "!?" else s + "."
+
+    def under(i: int) -> str:
+        end = heads[i + 1][2] if i + 1 < len(heads) else len(body)
+        return body[heads[i][3]:end]
+
+    title = next((i for i, h in enumerate(heads) if h[0] == 1), None)
+    context = next((i for i, h in enumerate(heads)
+                    if h[1].rstrip(":").lower() == "context"), title)
+    points = []
+    if title is not None:
+        points.append(said(heads[title][1]))
+    if context is not None:
+        opening = first_lines(spoken_form(under(context), len(body) + 1), 2)
+        points.append(said(opening))
+    rest = [h for i, h in enumerate(heads) if i not in (title, context)]
+    named = [h for h in rest if re.match(r"(?:step|phase)\s*\d", h[1], flags=re.I)]
+    if len(named) < 2:
+        named = [h for h in rest if h[0] == 2]
+    if len(named) < 2:
+        named = [h for h in rest if h[0] in (2, 3)]
+    out = " ".join(x for x in points if x)
+    for n, h in enumerate(named):
+        line = said(h[1])
+        if n and len(out) + len(line) > PLAN_BUDGET:
+            left = len(named) - n
+            out += f" And {left} more part{'s' if left > 1 else ''}."
+            break
+        out = f"{out} {line}".strip()
+    return out or first_lines(spoken_form(body, len(body) + 1), 3)
 
 # ------------------------------------------------------------------------ chunking
 
@@ -1565,6 +1613,42 @@ def _stdin_text() -> str:
     return buf.read().decode("utf-8", errors="replace") if buf else sys.stdin.read()
 
 
+def quiet_round(path: pathlib.Path) -> bool:
+    """True when this turn's own ScheduleWakeup says noop: a loop round that
+    found nothing new. The turn is what follows the last prompt, typed or
+    scheduled. Any doubt is False: better a needless reading than a lost one."""
+    try:
+        with path.open("rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - TURN_TAIL))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+        noop = None
+        for line in reversed(lines):
+            if '"user"' not in line and '"ScheduleWakeup"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue                         # a line cut by the tail, or half written
+            if not isinstance(e, dict) or e.get("isSidechain"):
+                continue
+            content = (e.get("message") or {}).get("content")
+            blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+            if e.get("type") == "user":
+                if any(b.get("type") == "tool_result" for b in blocks) or e.get("turnCompanion"):
+                    continue
+                return noop is True              # the prompt this turn answers
+            if e.get("type") == "assistant" and noop is None:
+                for b in reversed(blocks):
+                    if b.get("type") == "tool_use" and b.get("name") == "ScheduleWakeup":
+                        given = b.get("input") or {}
+                        noop = given.get("noop") is True and not given.get("stop")
+                        break
+    except Exception:                             # noqa: BLE001 — deliberate
+        return False
+    return False                                 # the prompt is not in reach: not sure
+
+
 def hook_mode() -> int:
     """Stop-hook entry: exit fast and NEVER fail — Claude's flow comes first."""
     try:
@@ -1577,6 +1661,8 @@ def hook_mode() -> int:
         # this chat has said by then.
         raw = event.get("last_assistant_message") or ""
         path = event.get("transcript_path", "")
+        if path and quiet_round(pathlib.Path(path)):
+            return 0                             # a loop round with nothing new
         if not raw and path and pathlib.Path(path).exists():
             raw = last_reply(pathlib.Path(path))
         text = spoken_form(raw, int(cfg["max_chars"]))
@@ -1590,6 +1676,47 @@ def hook_mode() -> int:
             detach(["--drain"])
     except Exception as e:                        # noqa: BLE001 — deliberate
         print(f"read-aloud hook: {e}", file=sys.stderr)
+    return 0
+
+
+def _plans_seen() -> dict:
+    try:
+        seen = json.loads(PLANSEENFILE.read_text(encoding="utf-8"))
+        return seen if isinstance(seen, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def hook_plan_mode() -> int:
+    """PreToolUse entry for ExitPlanMode. It only observes: nothing on stdout
+    (that would be read as a decision about the tool) and always exit 0."""
+    try:
+        event = json.loads(_stdin_text() or "{}")
+        if not load_config().get("auto_read"):
+            return 0
+        given = event.get("tool_input") or {}
+        md = given.get("plan") or ""
+        if not md and given.get("planFilePath"):
+            md = pathlib.Path(given["planFilePath"]).read_text(encoding="utf-8", errors="replace")
+        text = plan_points(md)
+        if not text:
+            return 0
+        path = event.get("transcript_path", "")
+        session = str(event.get("session_id") or path)
+        digest = hashlib.sha256(md.encode("utf-8", errors="replace")).hexdigest()
+        if _plans_seen().get(session) == digest:
+            return 0
+        if not enqueue(text, session, chat_label(event.get("cwd", ""), session, path)):
+            return 0                             # queue full: not heard, so not "seen"
+        with queue_lock():
+            seen = _plans_seen()
+            seen.pop(session, None)
+            seen[session] = digest
+            PLANSEENFILE.write_text(json.dumps(dict(list(seen.items())[-50:])), encoding="utf-8")
+        if not drain_alive():
+            detach(["--drain"])
+    except Exception as e:                        # noqa: BLE001 — deliberate
+        print(f"read-aloud plan hook: {e}", file=sys.stderr)
     return 0
 
 
@@ -1744,6 +1871,7 @@ def main() -> int:
     ap.add_argument("--project")
     ap.add_argument("--detach", action="store_true")
     ap.add_argument("--hook", action="store_true")
+    ap.add_argument("--hook-plan", action="store_true", dest="hook_plan")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--drain", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--queued", action="store_true", help=argparse.SUPPRESS)
@@ -1775,6 +1903,8 @@ def main() -> int:
 
     if args.hook:
         return hook_mode()
+    if args.hook_plan:
+        return hook_plan_mode()
     if args.stop:
         user_stop()
         return 0
@@ -1874,7 +2004,8 @@ def main() -> int:
             return 1
         raw = last_reply(t)
 
-    text = spoken_form(raw, int(cfg["max_chars"]))
+    limit = int(cfg["max_chars"])
+    text = spoken_form(raw, max(limit, STDIN_MAX) if args.stdin else limit)
     if args.first_lines:
         text = first_lines(text, int(cfg.get("auto_sentences", 3)))
     if not text:

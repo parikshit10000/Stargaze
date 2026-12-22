@@ -15,6 +15,8 @@
  *   It only READS the panel: positions, theme classes, the textbox's input
  *   events (passive listeners).
  * - Fail quiet and stock: any error removes the layer and stops everything.
+ * - Still while it reads aloud: while one of the read-aloud buttons shows
+ *   data-state="playing" (buttons.js keeps it), the picture is held.
  * - Calm: stars never move or twinkle; only `transform` and `opacity` animate
  *   (plus the stroke of a finished helper's constellation); nothing flashes.
  *
@@ -431,6 +433,7 @@
     // Hold still: while he types or speaks everything pauses; while Claude
     // waits on him everything pauses too (the amber floor light is steady).
     '#cra-sky.cra-touch *,#cra-sky.cra-touch *::before{animation-play-state:paused !important}' +
+    '#cra-sky.cra-hold *,#cra-sky.cra-hold *::before{animation-play-state:paused !important}' +
     '#cra-sky.cra-wait .cra-flash>:not(.cra-floor),' +
       '#cra-sky.cra-wait .cra-flash>:not(.cra-floor) *,#cra-sky.cra-wait .cra-flash>:not(.cra-floor) *::before' +
       '{animation-play-state:paused !important}' +
@@ -525,6 +528,7 @@
   var composer = null, resizeObs = null, bottomPx = 0;
   var starN = -1, starDust = -1, starW = 0, starH = 0, fadeTimer = null, resizeTimer = null;
   var touching = false, touchTimer = null;
+  var held = false;                      // something is being read aloud
   var queue = [], pumpTimer = null;
   var cons = {}, gone = {}, slots = [];
   var flowOn = false, flowRng = null;
@@ -706,7 +710,7 @@
   var floorDy = 80;              // how far above the layer's bottom the floor light sits
 
   function placeFloor() {
-    if (!root || !parts.floor) return;
+    if (!root || !parts.floor || (held && starN >= 0)) return;
     var dy = 0;
     if (floorWhere === 'claude') {
       var vh = window.innerHeight || 0;
@@ -806,7 +810,7 @@
   function moment(kind, id, delay) {
     if (['reply-done', 'task-done', 'tasks-done', 'error'].indexOf(kind) < 0) return;
     if (delay > 0) { later(function () { moment(kind, id, 0); }, delay, 'moments'); return; }
-    if (!root || !animOK() || touching) return;
+    if (!root || !animOK() || touching || held) return;
     if (live && live.phase === 'waiting') return;
     if (queue.length >= 4) queue.shift();
     queue.push({ kind: kind, id: id });
@@ -1151,10 +1155,12 @@
     setStyle(deep, 'opacity', show);
     toggle(root, 'cra-still', !moving);
     toggle(root, 'cra-touch', touching);
+    toggle(root, 'cra-hold', held);
+    if (held && starN >= 0) return;        // being read to: the picture stays as it is
     toggle(root, 'cra-wait', phase === 'waiting' && !touching);
     if (root.getAttribute('data-phase') !== phase) root.setAttribute('data-phase', phase);
     var n = starCount(pct), dust = dustCount(pct);
-    if (n !== starN || dust !== starDust) drawStars(n, dust, true);
+    if (n !== starN || dust !== starDust) drawStars(n, dust, !held);
     tints(pct);
     // The cool "going badly" sky comes only with the crab's droop (art.ts draws
     // the droop in idle, thinking and working), so it is never colour alone.
@@ -1192,6 +1198,18 @@
     touch();
   }
 
+  // ------------------------------------------------------------- reading aloud
+
+  // The read-aloud buttons (buttons.js) already follow the reader; the one
+  // beside Send also shows a reading started by a hotkey or auto-read.
+  function checkHold() {
+    var h = !!document.querySelector('.cra-composer[data-state="playing"],.cra-msg[data-state="playing"],.cra-draft[data-state="playing"]');
+    if (h === held) return;
+    held = h;
+    if (h) { dropMoments(); flow(false); }
+    render();
+  }
+
   // ------------------------------------------------------------- polling
 
   function wanted() { return isDark() && !document.hidden; }
@@ -1211,6 +1229,7 @@
     pollTimer = null;
     if (!wanted()) return;
     if (isListening()) touch();
+    checkHold();                             // a button React removed is no mutation of data-state
     if (root) layout();
     var asked = stripSession();
     inflight = true;
@@ -1343,7 +1362,7 @@
     var oldH = (xfLast && xfLast.get(img)) || r.height;
     if (xfLast && r.height > 0 && !xfLast.get(img)) xfLast.set(img, r.height);
     if (!oldSrc || !src || oldSrc === src || !(r.width > 0) || !(oldH > 0)) return;
-    if (!xfSeen || !animOK() || document.hidden) return;
+    if (!xfSeen || !animOK() || document.hidden || held) return;
     var keyChanged = xfKey(alt) !== xfKey(oldAlt);
     if (keyChanged) ghost(oldSrc, r);
     // Hold the old height (and width, so the box keeps its shape) until the
@@ -1431,6 +1450,9 @@
       var pics = new MutationObserver(function (list) { run(function () { onPictures(list); }); });
       pics.observe(document.body, { attributes: true, attributeOldValue: true, subtree: true, attributeFilter: ['src', 'alt'] });
       watchers.push(pics);
+      var reads = new MutationObserver(function () { run(checkHold); });
+      reads.observe(document.body, { attributes: true, subtree: true, attributeFilter: ['data-state'] });
+      watchers.push(reads);
     }
     themeChanged();
   }

@@ -226,5 +226,44 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); 
     const draft = rules.find(r => r.selectorText === '.cra-plain.cra-draft');
     ok(draft && draft.style.getPropertyValue('font-size') === '13px', 'Draft label is 13px: ' + (draft && draft.style.getPropertyValue('font-size')));
   }
+  // --- the plan tab: the same script in Claude Code's plan page
+  {
+    const d = new JSDOM(`<body><div id="content"><h1>Faster search</h1><p>Search is slow today.</p></div>
+      <div id="comment-btn">Add Comment</div></body>`, { runScripts: 'outside-only', pretendToBeVisual: true });
+    const p = d.window, posted = [];
+    let reading = '';
+    Object.defineProperty(p.HTMLElement.prototype, 'innerText', { get() { return this.textContent.replace(/\s+/g, ' '); } });
+    p.Element.prototype.getClientRects = () => [1];
+    p.Element.prototype.scrollIntoView = () => {};
+    p.Highlight = function (r) { this.range = r; };
+    p.CSS = { highlights: new Map() };
+    p.fetch = (url, opts = {}) => {
+      const route = url.replace('http://127.0.0.1:48777', '');
+      if (route === '/speak') { posted.push(opts.body); reading = opts.body; }
+      if (route.startsWith('/words')) return Promise.resolve({ json: () => Promise.resolve({
+        words: reading.split(/\s+/).filter(Boolean).map((t, i) => [t, i * 0.05, i * 0.05 + 0.04]) }) });
+      const on = !!reading;
+      return Promise.resolve({ json: () => Promise.resolve({ playing: on, phase: on ? 'playing' : 'idle',
+        chunk: 0, pos: 0, t0: Date.now() / 1000 - 5, head: reading }) });
+    };
+    p.eval(src);
+    await sleep(100);
+    const all = () => p.document.querySelectorAll('.cra-plan');
+    const content = p.document.getElementById('content');
+    ok(all().length === 1 && !content.contains(all()[0]), 'plan tab: one speaker, outside the plan itself');
+    let ups = 0;
+    p.document.addEventListener('mouseup', () => ups++);
+    all()[0].dispatchEvent(new p.MouseEvent('mouseup', { bubbles: true }));
+    ok(ups === 0, 'plan tab: a click on it never reaches the page\'s comment box');
+    content.innerHTML = '<h1>Faster search</h1><p>Search is slow today. A new line.</p>';
+    await sleep(400);
+    ok(all().length === 1, 'plan tab: still one speaker after the plan is updated');
+    all()[0].click();
+    await sleep(800);
+    ok(posted.length === 1 && posted[0] === 'Faster searchSearch is slow today. A new line.',
+      'plan tab: the whole plan text is posted: ' + JSON.stringify(posted));
+    const h = p.CSS.highlights.get('cra-word');
+    ok(h && content.contains(h.range.startContainer), 'plan tab: the spoken word is marked inside the plan');
+  }
   console.log(fails ? `\n${fails} FAILED` : '\nall passed'); process.exit(fails ? 1 : 0);
 })();

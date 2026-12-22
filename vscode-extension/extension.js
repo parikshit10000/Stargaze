@@ -15,7 +15,7 @@ const { pickOne, newestBeside } = require('./find-claude-code');
 // The port is fixed because the patched CSP names it literally.
 // (CRA_TEST_PORT exists only so tests do not fight a real editor for it.)
 const PORT = Number(process.env.CRA_TEST_PORT) || 48777;
-const MARKER = 'claude-read-aloud composer v6';
+const MARKER = 'claude-read-aloud composer v7';
 const INJECT_FILES = ['buttons.js', 'sky.js'];   // same order as the patcher
 let injectHash = null;                           // set at activation
 // The one place that says whether a reading is in progress. speak.py claims
@@ -397,6 +397,10 @@ function ensureServer() {
     live,
     liveConfig,
     onLive,
+    sessions: sessionList,
+    openSession,
+    readingOptions,
+    setReadingOptions,
   }));
   server = s;
   s.on('error', e => {
@@ -745,6 +749,84 @@ async function focusClaude() {
   for (const id of FOCUS_COMMANDS) {
     try { await vscode.commands.executeCommand(id); return; } catch { /* try the next */ }
   }
+}
+
+// ------------------------------------------- the other chats, and reading options
+
+// What a chat's crab does, when the mod's post did not say (an older mod).
+const POSES = ['think', 'read', 'hammer', 'type', 'search', 'cheer', 'slump', 'wave', 'plan',
+  'clock', 'shrug', 'dizzy', 'ready', 'asleep', 'stopped'];
+const PHASE_POSE = { idle: 'ready', thinking: 'think', working: 'type', waiting: 'wave', done: 'cheer', error: 'slump' };
+
+// GET /sessions (SessionsReply in model.ts), newest first.
+function sessionList() {
+  sweepLive(Date.now());
+  return [...liveSessions.values()].reverse().map(({ p, phase, at }) => ({
+    session: p.session,
+    title: plainLine(p.title, 60) || plainLine(folderName(p.cwd), 60) || 'Chat',
+    pose: POSES.includes(p.pose) ? p.pose : PHASE_POSE[phase],
+    phase,
+    at,
+  }));
+}
+
+// POST /open: only a chat this server has heard from, and only in the window
+// whose folder it runs in. Several windows share the port; the one holding it
+// must not open another window's chat over its own work.
+async function openSession(id) {
+  sweepLive(Date.now());
+  const entry = liveSessions.get(id);
+  if (!entry) return 404;
+  if (!isThisWindow(entry.p.cwd)) return 409;
+  try {
+    // The arguments Claude Code itself passes; the last keeps the person's
+    // choice of sidebar or tab as it is.
+    await vscode.commands.executeCommand('claude-vscode.editor.open', id,
+      undefined, undefined, undefined, undefined, { programmatic: 'honor-preferred-location' });
+    return 204;
+  } catch { return 502; }
+}
+
+let memento = null;          // the extension's globalState, set at activation
+
+async function readingOptions() {
+  try {
+    const cfg = JSON.parse(await runCapture(['--get-config']));
+    const auto = cfg.auto_mode === 'short' || cfg.auto_mode === 'on';
+    return { code: 200, body: {
+      speed: Number(cfg.speed) || 1,
+      length: cfg.auto_mode === 'short' ? 'short' : 'full',
+      auto,
+      easyRead: !!(memento && memento.get('cra.easyRead') === true),
+      focus: !(memento && memento.get('cra.focus') === false),
+    } };
+  } catch { return { code: 503 }; }           // no reader, or no Python
+}
+
+// One or more of { speed, length, easyRead, focus }. All are checked before any is
+// saved. `length` only shapes auto-read, so with auto-read off it is refused
+// (409) and auto-read stays off.
+async function setReadingOptions(change) {
+  const { speed, length, easyRead, focus } = change;
+  if ([speed, length, easyRead, focus].every(v => v === undefined) ||
+      (speed !== undefined && !(typeof speed === 'number' && speed >= 0.5 && speed <= 2)) ||
+      (length !== undefined && length !== 'full' && length !== 'short') ||
+      (easyRead !== undefined && typeof easyRead !== 'boolean') ||
+      (focus !== undefined && typeof focus !== 'boolean')) return { code: 400 };
+  let refused = false;
+  try {
+    if (easyRead !== undefined && memento) await memento.update('cra.easyRead', easyRead);
+    if (focus !== undefined && memento) await memento.update('cra.focus', focus);
+    if (speed !== undefined) await runCapture(['--set-speed', String(speed)]);
+    if (length !== undefined) {
+      const now = await readingOptions();
+      if (now.code !== 200) return now;
+      if (now.body.auto) await runCapture(['--auto', length === 'short' ? 'short' : 'on']);
+      else refused = true;
+    }
+  } catch { return { code: 503 }; }
+  const after = await readingOptions();
+  return refused && after.code === 200 ? { code: 409, body: after.body } : after;
 }
 
 // --------------------------------------------------- composer-button patch upkeep
@@ -1243,6 +1325,7 @@ vs.postMessage({type:'init'});
 
 function activate(context) {
   injectHash = computeInjectHash(__dirname);
+  memento = context.globalState || null;
   // Bottom-LEFT, highest priority: nearest the chat input, where eyes already are.
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100000);
   backItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99999);

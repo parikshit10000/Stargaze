@@ -12,6 +12,9 @@
 //                       null) and S's own events. Each Claude Code panel asks
 //                       for the session its status strip names, so each sky
 //                       follows its own conversation.
+//   GET  /sessions      a SessionsReply: every chat that posted lately
+//   POST /open {session}          opens that chat: 204, 404 unknown, 409 other window
+//   GET/POST /reading-options     { speed, length, auto, easyRead, focus }
 
 const MAX_BODY = 60_000;              // bytes; the same cap every route has always had
 const DRAIN_CAP = 1_000_000;          // a too-big body is read and dropped up to here, then cut off
@@ -166,6 +169,9 @@ function livePostAllowed(req) {
 //   live                -> createLive() instance
 //   liveConfig()        -> { enabled, animations, dim, flash }
 //   onLive(payload)     called after a post is accepted (status bar, flash)
+//   sessions()          -> the list for GET /sessions
+//   openSession(id)     -> Promise of a status code
+//   readingOptions(), setReadingOptions(change) -> Promise of { code, body? }
 function createHandler(d) {
   return function handle(req, res) {
     const cors = liveCors(req);
@@ -197,6 +203,10 @@ function createHandler(d) {
       if (refused) return;
       const text = Buffer.concat(body).toString('utf8').trim();
       if (route === '/live') { live(req, res, cors, url, text, size); return; }
+      if (route === '/sessions' || route === '/open' || route === '/reading-options') {
+        chats(req, res, cors, route, text);
+        return;
+      }
       if (route === '/status') {
         res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
         res.end(JSON.stringify(d.status()));
@@ -226,6 +236,41 @@ function createHandler(d) {
       res.end();
     });
   };
+
+  function reply(res, cors, code, body) {
+    if (body === undefined) { res.writeHead(code, cors); res.end(); return; }
+    res.writeHead(code, { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(body));
+  }
+
+  // The routes that take or give JSON about chats and reading. A POST must say
+  // it is JSON, as for /live.
+  async function chats(req, res, cors, route, text) {
+    try {
+      if (req.method === 'GET') {
+        if (route === '/sessions') { reply(res, cors, 200, { sessions: d.sessions() }); return; }
+        if (route === '/reading-options') {
+          const r = await d.readingOptions();
+          reply(res, cors, r.code, r.body);
+          return;
+        }
+      }
+      if (req.method !== 'POST' || route === '/sessions') { reply(res, cors, 405); return; }
+      if (!livePostAllowed(req)) { reply(res, cors, 403); return; }
+      let p;
+      try { p = JSON.parse(text); } catch { p = null; }
+      if (!p || typeof p !== 'object' || Array.isArray(p)) { reply(res, cors, 400); return; }
+      if (route === '/open') {
+        if (typeof p.session !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(p.session)) { reply(res, cors, 400); return; }
+        reply(res, cors, await d.openSession(p.session));
+        return;
+      }
+      const r = await d.setReadingOptions(p);
+      reply(res, cors, r.code, r.body);
+    } catch {
+      try { reply(res, cors, 500); } catch { /* already answered */ }
+    }
+  }
 
   function live(req, res, cors, url, text, size) {
     // A bad post changes nothing and never throws out of here: the mod and

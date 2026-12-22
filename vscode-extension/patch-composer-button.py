@@ -6,7 +6,8 @@ This EDITS TWO FILES of the installed Claude Code VS Code extension. Originals
 are backed up beside each file (*.cra-orig) and `--revert` restores them
 exactly. Every Claude Code update replaces both files and removes the button;
 the companion extension re-applies this automatically when its
-`claudeReadAloud.composerButton` setting is on.
+`claudeReadAloud.composerButton` setting is on. A third, independent insertion
+gives the plan tab (the page inside extension.js) a speaker and word highlight.
 
     patch-composer-button.py            apply
     patch-composer-button.py --status   check (lists every copy found)
@@ -47,8 +48,13 @@ The mic is found at runtime by aria-label ("Voice dictation"), messages by
 data-testid="assistant-message" — never by CSS-module class names, which are
 hashes that change every rebuild.
 
+  3. extension.js, the plan tab's page (a template literal): the same one
+     connect-src in its own policy, and buttons.js again in one nonce'd script.
+     The result must pass `node --check` before anything is written. No plan
+     page to be found (or no node to check with): this part alone is skipped.
+
 The marker at the top of the injection carries a short hash of the two inject
-files: `/* claude-read-aloud composer v6 <12 hex> */`. A file holding another
+files: `/* claude-read-aloud composer v7 <12 hex> */`. A file holding another
 hash (or none) is an older patch: it is restored from its backup and patched
 again, so new buttons or sky code reach the panel, and there is only ever one
 injection in the file.
@@ -71,8 +77,8 @@ SERVER = f"http://127.0.0.1:{PORT}"
 SERVER_B = SERVER.encode("ascii")
 # Everything matched in Claude Code's files is bytes: the files are never
 # decoded, so nothing in them can be changed by a round trip through text.
-# The marker is MARKER_V6 + the inject files' hash + " */" (see marker()).
-MARKER_V6 = b"/* claude-read-aloud composer v6"
+# The marker is MARKER_V7 + the inject files' hash + " */" (see marker()).
+MARKER_V7 = b"/* claude-read-aloud composer v7"
 # Any version of our own injection. The version and hash in the marker are what
 # tell an upgrade that the button in the file is the OLD one and has to go:
 # appending a second would leave two buttons, each with its own idea of what
@@ -87,6 +93,23 @@ CSP_ADD = b"; connect-src " + SERVER_B
 CSP_REPLACE = CSP_FIND[:-1] + CSP_ADD + b"`"
 # Any worker-src template, if the variable was renamed.
 CSP_FALLBACK = re.compile(rb"`worker-src \$\{[A-Za-z_$][\w$]*\.cspSource\}`")
+# The chat panel's policy already widened. The plan page's policy holds the
+# same words, so "is SERVER in the file" would not tell the two apart.
+CHAT_ADDED = re.compile(rb"(\.cspSource\})" + re.escape(CSP_ADD) + rb"(?=`)")
+
+# The plan tab: its page is a template literal inside extension.js.
+PLAN_CSP = b"script-src 'nonce-{{NONCE}}'; img-src data:;"
+PLAN_CSP_NEW = (b"script-src 'nonce-{{NONCE}}'; connect-src " + SERVER_B
+                + b"; img-src data:;")
+PLAN_END = re.compile(rb"</body>\r?\n</html>\r?\n?`")
+PLAN_MARKER = b"/* claude-read-aloud plan"
+PLAN_MARKER_VERSION = PLAN_MARKER + b" v7"
+PLAN_BLOCK = re.compile(rb'<script nonce="\{\{NONCE\}\}">\n' + re.escape(PLAN_MARKER)
+                        + rb" v\d+ [0-9a-f]{12} \*/\n.*?</script>\n", re.S)
+# Text the host looks for when it rewrites the page, or that would end our
+# script early: none of it may be inside what we add.
+PLAN_FORBIDDEN = ("<script", "</script", "<!--", "<body>", "</body>", "</head>",
+                  "{{NONCE}}", 'role="search">', ">Add Comment<")
 
 INJECT_DIR = pathlib.Path(__file__).resolve().parent / "inject"
 # The scripts appended to the panel, in this order. Each lives in its own file
@@ -129,7 +152,7 @@ def inject_hash(inject_dir: pathlib.Path = INJECT_DIR) -> str:
 
 
 def marker(h: str) -> str:
-    return MARKER_V6.decode("ascii") + f" {h} */"
+    return MARKER_V7.decode("ascii") + f" {h} */"
 
 
 def build_injection(inject_dir: pathlib.Path = INJECT_DIR) -> str:
@@ -149,27 +172,31 @@ def build_injection(inject_dir: pathlib.Path = INJECT_DIR) -> str:
     return injection
 
 
-def _syntax_check(code: str) -> None:
+def _node() -> str | None:
+    return os.environ.get("CRA_NODE") or shutil.which("node")
+
+
+def _syntax_check(code: str | bytes, what: str = "inject scripts") -> None:
     # A syntax error in appended code would break ALL of the panel's script,
     # not just ours. try/catch cannot catch that, so check before writing.
     # Uses node when it is on PATH; without node the check is skipped.
-    node = os.environ.get("CRA_NODE") or shutil.which("node")
+    node = _node()
     if not node:
         return
     import subprocess
     import tempfile
     fd, tmp = tempfile.mkstemp(suffix=".js", prefix="cra-inject-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(code)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(code.encode("utf-8") if isinstance(code, str) else code)
         try:
             r = subprocess.run([node, "--check", tmp], capture_output=True,
-                               text=True, timeout=30)
+                               text=True, errors="replace", timeout=60)
         except (OSError, subprocess.SubprocessError):
             return
         if r.returncode != 0 and "SyntaxError" in (r.stderr or ""):
             first = [ln for ln in r.stderr.splitlines() if "SyntaxError" in ln][:1]
-            raise InjectError("inject scripts do not parse ("
+            raise InjectError(what + " do not parse ("
                               + (first[0].strip() if first else "SyntaxError")
                               + "). Nothing was changed.")
     finally:
@@ -177,6 +204,51 @@ def _syntax_check(code: str) -> None:
             os.unlink(tmp)
         except OSError:
             pass
+
+
+def plan_marker(h: str) -> bytes:
+    return PLAN_MARKER_VERSION + f" {h} */".encode("ascii")
+
+
+def plan_script(inject_dir: pathlib.Path = INJECT_DIR) -> bytes:
+    """The <script> added to the plan page: buttons.js, escaped so that the
+    template literal it sits in gives back exactly that code."""
+    raw = dict(_inject_bytes(inject_dir))["buttons.js"]
+    code = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    code = _wrap("buttons.js", code.replace("__SERVER__", SERVER))
+    bad = [t for t in PLAN_FORBIDDEN if t.lower() in code.lower()]
+    if bad:
+        raise InjectError(f"buttons.js holds {bad[0]!r}, which the plan page cannot carry")
+    code = code.replace("\\", "\\\\").replace("`", "\\`").replace("${", "\\${")
+    return (b'<script nonce="{{NONCE}}">\n' + plan_marker(inject_hash(inject_dir))
+            + b"\n" + code.encode("utf-8") + b"</script>\n")
+
+
+def add_plan(ej: bytes) -> tuple:
+    """(extension.js with the plan page patched, "") or (ej as it was, why not)."""
+    if ej.count(PLAN_CSP) != 1:
+        return ej, "the plan page's policy line was not found"
+    at = ej.find(PLAN_CSP)
+    end = PLAN_END.search(ej, at)
+    if not end or re.search(rb"(?<!\\)`", ej[at:end.start()]):
+        return ej, "the end of the plan page was not found"
+    if not _node():
+        return ej, "node was not found, so the result cannot be checked"
+    script = plan_script()
+    new = (ej[:at] + PLAN_CSP_NEW + ej[at + len(PLAN_CSP):end.start()]
+           + script + ej[end.start():])
+    _syntax_check(new, "extension.js with the plan page added would")
+    return new, ""
+
+
+def chat_widened(ej: bytes) -> bool:
+    return CHAT_ADDED.search(ej) is not None
+
+
+def strip_ours(ej: bytes) -> bytes:
+    """extension.js without any of our insertions: what the original must be."""
+    ej = PLAN_BLOCK.sub(b"", ej).replace(PLAN_CSP_NEW, PLAN_CSP)
+    return CHAT_ADDED.sub(rb"\1", ej)
 
 
 # (folder under home, the editor's name). Desktop editors come first: a
@@ -296,7 +368,7 @@ def _injected(wv: bytes) -> tuple:
         return marker(inject_hash()).encode("ascii") in wv, True
     except InjectError:
         # Without the inject files there is no hash to compare: any v6 counts.
-        return MARKER_V6 + b" " in wv, False
+        return MARKER_V7 + b" " in wv, False
 
 
 def _short_state(ext: pathlib.Path) -> str:
@@ -308,7 +380,7 @@ def _short_state(ext: pathlib.Path) -> str:
     if FOREIGN in wv or FOREIGN in ej:
         return "another patch (claude-tts-button)"
     current, _ = _injected(wv)
-    if current and SERVER_B in ej:
+    if current and chat_widened(ej):
         return "patched"
     return "older patch" if MARKER_ANY in wv else "not patched"
 
@@ -330,12 +402,25 @@ def status(ext: pathlib.Path) -> int:
                 else "yes (version not checked: inject files missing)" if current
                 else "an older version — re-apply" if MARKER_ANY in wv else "NO")
     print(f"  button injected : {injected}")
-    print(f"  csp widened     : {'yes' if SERVER_B in ej else 'NO'}")
+    print(f"  csp widened     : {'yes' if chat_widened(ej) else 'NO'}")
+    print(f"  plan tab        : {_plan_state(ej)}")
     if FOREIGN in wv or FOREIGN in ej:
         print("  WARNING: a different patch of these files is present "
               "(claude-tts-button). Revert it with its own tool before applying this one.")
         return 2
-    return 0 if (current and SERVER_B in ej) else 1
+    return 0 if (current and chat_widened(ej)) else 1
+
+
+def _plan_state(ej: bytes) -> str:
+    if PLAN_MARKER in ej:
+        try:
+            current = plan_marker(inject_hash()) in ej
+        except InjectError:
+            current = True
+        return "speaker added" if current else "an older version — re-apply"
+    if ej.count(PLAN_CSP) != 1:
+        return "NO (no plan page this tool knows; the chat buttons are not affected)"
+    return "NO — re-apply"
 
 
 def _must(cond: bool, what: str) -> None:
@@ -409,33 +494,48 @@ def apply(ext: pathlib.Path) -> None:
               and len(new_wv) == len(head) + 1 + len(injection),
               "the webview change would not be an append")
 
-    new_ej, how = (None, None)
-    if SERVER_B not in ej:
-        new_ej, how = widen_csp(ej)
+    # extension.js is worked out from the original every time, so there is only
+    # ever one of each insertion. Original = this file when it has none of ours,
+    # else the backup, and only if backup plus our insertions is all that differs.
+    lf = lambda data: data.replace(b"\r\n", b"\n")
+    base_ej = ej
+    if chat_widened(ej) or PLAN_MARKER in ej:
+        ej_b = ej_path.with_suffix(ej_path.suffix + BACKUP_SUFFIX)
+        base_ej = ej_b.read_bytes() if ej_b.exists() else None
+        if base_ej is not None and (
+                chat_widened(base_ej) or PLAN_MARKER in base_ej or MARKER_ANY in base_ej
+                or FOREIGN in base_ej or lf(strip_ours(ej)) != lf(base_ej)):
+            base_ej = None
+
+    new_ej, how, plan = ej, None, ""
+    if base_ej is None:
+        if not chat_widened(ej):
+            sys.exit("  csp     : no clean backup to rebuild from — reinstall Claude "
+                     "Code, then run this again. Nothing was changed.")
+        if PLAN_MARKER not in ej:
+            plan = "no clean backup of extension.js, so it was left as it is"
+    else:
+        new_ej, how = widen_csp(base_ej)
         if new_ej is None:
             sys.exit("  csp     : anchor not found — Claude Code's CSP layout changed. "
                      "Not applying half a patch; please file an issue.")
-    else:
-        # Already widened. An older patcher wrote this file as text, which on
-        # Windows turned every line ending into CRLF. With a clean backup, the
-        # file must be exactly the original plus the one CSP insertion: put it
-        # back that way, but only when line endings are the one difference
-        # (never anything else: then the file is left as it is).
-        ej_b = ej_path.with_suffix(ej_path.suffix + BACKUP_SUFFIX)
-        if ej_b.exists():
-            base_ej = ej_b.read_bytes()
-            if SERVER_B not in base_ej and MARKER_ANY not in base_ej and FOREIGN not in base_ej:
-                rebuilt, _ = widen_csp(base_ej)
-                lf = lambda b: b.replace(b"\r\n", b"\n")
-                if rebuilt is not None and rebuilt != ej and lf(rebuilt) == lf(ej):
-                    new_ej, how = rebuilt, "rebuilt from the original: only the CSP insertion"
+        try:
+            new_ej, plan = add_plan(new_ej)
+        except InjectError as e:
+            sys.exit(f"  plan tab: {e}")
+        if chat_widened(ej) and lf(new_ej) != lf(ej):
+            how = None                          # the chat line was there already
+        elif chat_widened(ej) and new_ej != ej:
+            how = "rebuilt from the original: only the CSP insertion"
 
-    if new_ej is None:
-        print("  csp     : already widened")
-    else:
+    if new_ej != ej:
         backup(ej_path, ej)
         write_whole(ej_path, new_ej)
-        print(f"  csp     : widened ({how})")
+    print(f"  csp     : widened ({how})" if how and new_ej != ej
+          else "  csp     : already widened")
+    print(f"  plan tab: skipped, {plan}" if plan
+          else "  plan tab: speaker added" if PLAN_MARKER in new_ej and new_ej != ej
+          else "  plan tab: already added")
 
     if new_wv is None:
         print("  webview : already injected")

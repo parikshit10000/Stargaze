@@ -21,7 +21,8 @@
   var NAMES = {
     composer: 'Read aloud',
     msg: 'Read this reply aloud',
-    draft: 'Read my draft aloud'
+    draft: 'Read my draft aloud',
+    plan: 'Read this plan aloud'
   };
   var CSS_TEXT =
     '.cra-btn{cursor:pointer}' +
@@ -31,6 +32,11 @@
     '.cra-plain:hover{color:var(--app-primary-foreground,var(--vscode-foreground));' +
       'background:var(--app-secondary-background,var(--vscode-toolbar-hoverBackground,rgba(128,128,128,.2)))}' +
     '.cra-plain.cra-draft{width:auto;padding:0 8px;gap:5px;font:inherit;font-size:13px;white-space:nowrap}' +
+    // The plan tab has no composer: the speaker sits in a small bar of its own.
+    '.cra-planbar{position:fixed;right:16px;bottom:16px;z-index:101;display:flex;gap:2px;padding:4px;' +
+      'border-radius:8px;background:var(--vscode-editorWidget-background,#252526);' +
+      'border:1px solid var(--vscode-widget-border,rgba(128,128,128,.4))}' +
+    '.cra-planbar .cra-plain{margin:0}' +
     '.cra-btn:focus-visible{outline:2px solid var(--vscode-focusBorder,#4c9aff);outline-offset:-2px}' +
     '.cra-btn[data-state="loading"],.cra-btn[data-state="playing"],.cra-btn[data-state="paused"],' +
       '.cra-ctl{opacity:1 !important;color:var(--app-primary-foreground,var(--vscode-foreground))}' +
@@ -41,7 +47,35 @@
     '@media (prefers-reduced-motion:reduce){.cra-spin{animation:none}}' +
     // Follow-along: the word being spoken, and more faintly its sentence.
     '::highlight(cra-sentence){background-color:rgba(255,213,74,.22)}' +
-    '::highlight(cra-word){background-color:#ffd54a;color:#141414}';
+    '::highlight(cra-word){background-color:#ffd54a;color:#141414}' +
+    // Read from here: one button that follows the mouse from paragraph to paragraph.
+    '.cra-here{position:fixed;z-index:60;width:28px;height:28px;margin:0;' +
+      'background:var(--vscode-editorWidget-background,#252526);' +
+      'border:1px solid var(--vscode-widget-border,rgba(128,128,128,.4))}' +
+    // Reading options: a small sheet above the "Aa" button.
+    '.cra-aa{width:auto;min-width:32px;padding:0 6px;font:inherit;font-size:14px;font-weight:600}' +
+    '.cra-sheet{position:fixed;z-index:102;padding:12px 14px;border-radius:10px;display:grid;gap:10px;' +
+      'font-size:14px;color:var(--app-primary-foreground,var(--vscode-foreground));' +
+      'background:var(--vscode-editorWidget-background,#252526);' +
+      'border:1px solid var(--vscode-widget-border,rgba(128,128,128,.4));box-shadow:0 6px 24px rgba(0,0,0,.4)}' +
+    '.cra-row{display:flex;align-items:center;gap:6px}' +
+    '.cra-row>span{width:76px}' +
+    '.cra-opt{cursor:pointer;min-width:44px;height:30px;padding:0 10px;border-radius:6px;font:inherit;color:inherit;' +
+      'background:transparent;border:1px solid var(--vscode-widget-border,rgba(128,128,128,.4))}' +
+    '.cra-opt:disabled{opacity:.45;cursor:default}' +
+    '.cra-opt[aria-pressed="true"]{border-color:#ffd54a;box-shadow:inset 0 0 0 1px #ffd54a;font-weight:700}' +
+    // Focus: the paragraph being read stays bright, the rest of that reply steps back.
+    '[data-cra-focus] :is(p,li,h1,h2,h3,h4,h5,h6,pre,table,blockquote)' +
+      '{transition:opacity .3s}' +
+    '[data-cra-focus="on"] :is(p,li,h1,h2,h3,h4,h5,h6,pre,table,blockquote)' +
+      ':not([data-cra-now]):not(:has([data-cra-now])):not([data-cra-now] *):not(:is(li,blockquote) *){opacity:.5}' +
+    // Easy read: bigger words, more room between lines, letters and words, shorter lines.
+    'body[data-cra-easy] [data-testid="assistant-message"] :is(p,li,h1,h2,h3,h4,h5,h6),' +
+    'body[data-cra-easy] #content :is(p,li,h1,h2,h3,h4,h5,h6)' +
+      '{line-height:1.8;letter-spacing:.02em;word-spacing:.08em;max-width:66ch}' +
+    'body[data-cra-easy] [data-testid="assistant-message"] :is(p,li):not(li *),' +
+    'body[data-cra-easy] #content :is(p,li):not(li *){font-size:1.15em}' +
+    '@media (prefers-reduced-motion:reduce){[data-cra-focus] *{transition:none!important}}';
 
   function addStyles() {
     // A constructed sheet is script-made CSS, which a webview's style policy
@@ -80,6 +114,12 @@
   }
 
   var FURNITURE = '[data-reply-stamp],[data-answer-actions],[class*="assistantActions"]';
+
+  // The plan tab's rendered plan. Its page is told apart from the chat panel by
+  // the Add Comment box it carries.
+  function planRoot() {
+    return document.getElementById('comment-btn') && document.getElementById('content');
+  }
 
   // The words of one reply, without its furniture: the time stamp and the row
   // of action buttons live inside the same element and are not part of it.
@@ -130,9 +170,10 @@
     return box ? (box.innerText || '').trim() : '';
   }
 
-  function ask(route, body) {
+  function ask(route, body, type) {
     var opts = { mode: 'cors' };
     if (body !== undefined) { opts.method = 'POST'; opts.body = body; }
+    if (type) opts.headers = { 'Content-Type': type };
     return fetch(SERVER + route, opts);
   }
 
@@ -232,7 +273,8 @@
 
   function replyFor(head) {
     if (!head) return null;
-    var nodes = document.querySelectorAll('[data-testid="assistant-message"]');
+    var nodes = Array.prototype.slice.call(document.querySelectorAll('[data-testid="assistant-message"]'));
+    if (planRoot()) nodes.push(planRoot());
     // A queued reply from another chat is announced first: "From <chat>. ".
     var tries = [head, head.replace(/^From [^.]{1,40}\. /, '')];
     for (var t = 0; t < tries.length; t++) {
@@ -360,6 +402,7 @@
       CSS.highlights.set('cra-sentence', sentence);
       CSS.highlights.set('cra-word', word);
       keepInView(tok);
+      focusOn(tok);
     } catch (e) {}
   }
 
@@ -379,7 +422,40 @@
     }
   }
 
+  // --- focus: dim what is not being read, inside the reply being read only
+  var BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,pre,table,blockquote';
+  var focus = { root: null, now: null };
+
+  function clearFocus() {
+    if (focus.root) focus.root.removeAttribute('data-cra-focus');
+    if (focus.now) focus.now.removeAttribute('data-cra-now');
+    focus.root = focus.now = null;
+  }
+
+  // Lifts while paused, and for a few seconds after a scroll: then the page is the reader's.
+  function syncFocus() {
+    if (!focus.root) return;
+    var on = options.focus && hl && hl.state === 'playing' && Date.now() - userScrolledAt > 5000;
+    if (focus.root.getAttribute('data-cra-focus') !== (on ? 'on' : 'off')) {
+      focus.root.setAttribute('data-cra-focus', on ? 'on' : 'off');
+    }
+  }
+
+  function focusOn(tok) {
+    var block = tok.node.parentElement && tok.node.parentElement.closest(BLOCKS);
+    var root = hl && hl.root;
+    if (!block || !root || !root.contains(block) || block === root) { clearFocus(); return; }
+    if (focus.root !== root || focus.now !== block) {
+      if (focus.root && focus.root !== root) focus.root.removeAttribute('data-cra-focus');
+      if (focus.now) focus.now.removeAttribute('data-cra-now');
+      focus.root = root; focus.now = block;
+      block.setAttribute('data-cra-now', '');
+    }
+    syncFocus();
+  }
+
   function tickMarks() {
+    syncFocus();
     if (!hl || !hl.words || hl.state === 'loading') return;
     var t = hl.state === 'paused' ? hl.pos : Date.now() / 1000 - hl.t0;
     var words = hl.words, k = -1;
@@ -462,7 +538,7 @@
     if (!ctl.stop || !ctl.stop.isConnected || active.nextElementSibling !== ctl.back) {
       if (ctl.back) ctl.back.remove();
       if (ctl.stop) ctl.stop.remove();
-      var base = active.className.replace(/\bcra-(composer|msg|draft)\b/g, '').trim() + ' cra-ctl';
+      var base = active.className.replace(/\bcra-(composer|msg|draft|plan)\b/g, '').trim() + ' cra-ctl';
       ctl.back = plain(base, ICONS.back, 'Go back 10 seconds', function () {
         ask('/back').catch(function () {});
       });
@@ -480,6 +556,7 @@
     if (markTimer) { clearInterval(markTimer); markTimer = null; }
     hl = null;
     clearMarks();
+    clearFocus();
     syncControls();
   }
 
@@ -489,7 +566,8 @@
     if (old.craKind === 'msg' && old.craMsg && old.craMsg.isConnected) {
       return old.craMsg.querySelector('.cra-msg');
     }
-    return document.querySelector(old.craKind === 'draft' ? '.cra-draft' : '.cra-composer');
+    return document.querySelector(old.craKind === 'draft' ? '.cra-draft'
+      : old.craKind === 'plan' ? '.cra-plan' : '.cra-composer');
   }
 
   // While a reading runs the buttons follow the reader, not a timer of their
@@ -567,7 +645,7 @@
       return;
     }
 
-    if (b.craKind === 'msg') {
+    if (b.craKind === 'msg' || b.craKind === 'plan') {
       // A reply's own button reads that reply, whatever else is playing. A
       // highlight inside the reply narrows it to the highlighted part.
       var part = selectedText();
@@ -625,6 +703,167 @@
   }, true);
   document.addEventListener('wheel', function () { userScrolledAt = Date.now(); }, { capture: true, passive: true });
   document.addEventListener('touchmove', function () { userScrolledAt = Date.now(); }, { capture: true, passive: true });
+
+  // --------------------------------------------------- reading options (Aa)
+
+  // `auto`: reads each reply by itself. Read: All / Short shapes only that, so it is off without it.
+  var options = { speed: 1, length: 'full', easyRead: false, focus: true, auto: true };
+  var sheet = null;
+
+  function applyOptions(j) {
+    if (!j) return;
+    ['speed', 'length', 'easyRead', 'focus', 'auto'].forEach(function (k) {
+      if (typeof j[k] === typeof options[k]) options[k] = j[k];
+    });
+    if (options.easyRead) document.body.setAttribute('data-cra-easy', '');
+    else document.body.removeAttribute('data-cra-easy');
+    if (!options.focus) clearFocus();
+    paintSheet();
+  }
+
+  function loadOptions() {
+    return ask('/reading-options').then(function (r) { return r.ok ? r.json() : null; })
+      .then(applyOptions).catch(function () {});
+  }
+
+  function setOption(key, value) {
+    var was = options[key], change = {};
+    change[key] = value;
+    applyOptions(change);                    // show it at once
+    ask('/reading-options', JSON.stringify(change), 'application/json').then(function (r) {
+      if (!r.ok) throw new Error('refused');
+      return r.json();
+    }).then(function (j) {
+      applyOptions(j);
+      // A new speed is heard from the paragraph being read, not next time.
+      if (key === 'speed' && value !== was && active && active.dataset.state === 'playing' && focusBlock()) {
+        readFrom(hl.root, focusBlock(), active);
+      }
+    }).catch(function () { change[key] = was; applyOptions(change); });
+  }
+
+  // Where the voice is now, whether or not dimming is on.
+  function focusBlock() {
+    var tok = hl && hl.root && hl.tokens && hl.tokens[hl.shown];
+    var block = tok && tok.node.parentElement && tok.node.parentElement.closest(BLOCKS);
+    return block && hl.root.contains(block) ? block : null;
+  }
+
+  var ROWS = [
+    ['Speed', 'speed', [[0.75, '0.75\u00d7'], [1, '1\u00d7'], [1.25, '1.25\u00d7'], [1.5, '1.5\u00d7']]],
+    ['Read', 'length', [['full', 'All of it'], ['short', 'Short']]],
+    ['Text', 'easyRead', [[false, 'Normal'], [true, 'Easy read']]],
+    ['Focus', 'focus', [[true, 'On'], [false, 'Off']]]
+  ];
+
+  function paintSheet() {
+    if (!sheet) return;
+    var opts = sheet.querySelectorAll('.cra-opt');
+    for (var i = 0; i < opts.length; i++) {
+      var off = opts[i].craKey === 'length' && !options.auto;
+      opts[i].disabled = off;
+      opts[i].title = off ? 'Turn auto-read on first' : opts[i].getAttribute('aria-label');
+      opts[i].setAttribute('aria-pressed', String(!off && options[opts[i].craKey] === opts[i].craValue));
+    }
+  }
+
+  function closeSheet() {
+    if (sheet) sheet.remove();
+    sheet = null;
+  }
+
+  function toggleSheet(b) {
+    if (sheet) { closeSheet(); return; }
+    sheet = document.createElement('div');
+    sheet.className = 'cra-sheet';
+    sheet.setAttribute('role', 'dialog');
+    sheet.setAttribute('aria-label', 'Reading options');
+    ROWS.forEach(function (row) {
+      var line = document.createElement('div'), name = document.createElement('span');
+      line.className = 'cra-row';
+      name.textContent = row[0];
+      line.appendChild(name);
+      row[2].forEach(function (o) {
+        var opt = plain('cra-opt', '', row[0] + ': ' + o[1], function () { setOption(row[1], o[0]); });
+        opt.textContent = o[1];
+        opt.craKey = row[1]; opt.craValue = o[0];
+        line.appendChild(opt);
+      });
+      sheet.appendChild(line);
+    });
+    document.body.appendChild(sheet);
+    var at = b.getBoundingClientRect();
+    sheet.style.right = Math.max(8, window.innerWidth - at.right) + 'px';
+    sheet.style.bottom = Math.max(8, window.innerHeight - at.top + 6) + 'px';
+    paintSheet();
+    loadOptions();
+  }
+
+  document.addEventListener('mousedown', function (e) {
+    if (sheet && !sheet.contains(e.target) && !(e.target.closest && e.target.closest('.cra-aa'))) closeSheet();
+  }, true);
+  document.addEventListener('keydown', function (e) { if (sheet && e.key === 'Escape') closeSheet(); }, true);
+
+  // --------------------------------------------------------- read from here
+
+  // The reply's words from `block` to its end. The block is found by its own
+  // words; the same words said earlier in the reply are skipped by counting.
+  function textFrom(root, block) {
+    var whole = textOf(root), own = (block.innerText || '').trim();
+    if (!own) return '';
+    var nth = 0, all = root.querySelectorAll(BLOCKS);
+    for (var i = 0; i < all.length && all[i] !== block; i++) {
+      if (!all[i].contains(block) && (all[i].innerText || '').trim() === own) nth++;
+    }
+    for (var at = whole.indexOf(own); at >= 0 && nth > 0; nth--) at = whole.indexOf(own, at + own.length);
+    return at < 0 ? '' : whole.slice(at);
+  }
+
+  function readFrom(root, block, b) {
+    var text = textFrom(root, block);
+    if (!text || !b) return;
+    var range = document.createRange();
+    range.setStartBefore(block);
+    range.setEnd(root, root.childNodes.length);
+    speak(b, text, root, range);
+  }
+
+  var here = null, hereBlock = null, hereRoot = null;
+
+  function hideHere() {
+    if (here) here.style.display = 'none';
+    hereBlock = hereRoot = null;
+  }
+
+  function ownButton(root) {
+    return root === planRoot() ? document.querySelector('.cra-plan') : root.querySelector('.cra-msg');
+  }
+
+  function showHere(e) {
+    var t = e.target;
+    if (!t || !t.closest || (here && here.contains(t))) return;
+    var root = t.closest('[data-testid="assistant-message"]');
+    if (!root && planRoot() && planRoot().contains(t)) root = planRoot();
+    var block = root && !t.closest(FURNITURE) && t.closest('p,li,h1,h2,h3,h4,h5,h6,blockquote');
+    // The gutter between the paragraph and the button belongs to neither: leave the button up.
+    if (!block) { if (!root) hideHere(); return; }
+    if (block === hereBlock || !root.contains(block) || !ownButton(root)) return;
+    if (!here || !here.isConnected) {
+      here = plain('cra-plain cra-btn cra-here', ICONS.idle, 'Read from here', function () {
+        if (hereBlock && hereBlock.isConnected) readFrom(hereRoot, hereBlock, ownButton(hereRoot));
+        hideHere();
+      });
+      here.addEventListener('mouseup', function (ev) { ev.stopPropagation(); });
+      document.body.appendChild(here);
+    }
+    hereBlock = block; hereRoot = root;
+    var box = block.getBoundingClientRect();
+    here.style.left = Math.max(2, box.left - 36) + 'px';
+    here.style.top = Math.max(2, box.top - 3) + 'px';
+    here.style.display = '';
+  }
+  document.addEventListener('mouseover', showHere, { capture: true, passive: true });
+  document.addEventListener('scroll', hideHere, { capture: true, passive: true });
 
   // ---------------------------------------------------------------- buttons
 
@@ -686,6 +925,10 @@
       wrap.insertBefore(d, b);
     }
     if (d) d.style.display = (has || d === active) ? '' : 'none';
+    if (!wrap.querySelector('.cra-aa')) {
+      var aa = plain('cra-plain cra-btn cra-aa', 'Aa', 'Reading options', function () { toggleSheet(aa); });
+      wrap.insertBefore(aa, d && d.parentElement === wrap ? d : b);
+    }
   }
 
   // One speaker per reply, in the reply's own row of actions beside Copy, so
@@ -707,7 +950,25 @@
     }
   }
 
+  // One speaker in the plan tab, outside #content: a new version of the plan
+  // replaces everything inside it.
+  function ensurePlan() {
+    var root = planRoot();
+    if (!root || document.querySelector('.cra-planbar')) return;
+    var bar = document.createElement('div');
+    bar.className = 'cra-planbar';
+    // The page opens its comment box on mouseup: ours is not a selection.
+    bar.addEventListener('mouseup', function (e) { e.stopPropagation(); });
+    var b = make('plan', 'cra-plain cra-btn cra-plan');
+    b.craMsg = root;
+    var aa = plain('cra-plain cra-btn cra-aa', 'Aa', 'Reading options', function () { toggleSheet(aa); });
+    bar.appendChild(aa);
+    bar.appendChild(b);
+    document.body.appendChild(bar);
+  }
+
   function ensure() {
+    ensurePlan();
     var mics = findMics();
     if (mics.length) {
       mics.forEach(function (m) { ensureComposer(m, false); });
@@ -735,12 +996,16 @@
     try { new MutationObserver(soon).observe(document.body, { childList: true, subtree: true, characterData: true }); } catch (e) {}
     document.addEventListener('input', soon, true);
     ensure();
+    loadOptions();
     setInterval(function () {
       ensure();
       // Notice a reading that began somewhere else.
       if (!active && !document.hidden) {
         status().then(function (j) {
-          if (j.state !== 'idle') adopt(document.querySelector('.cra-composer'), j);
+          if (j.state === 'idle') return;
+          // The plan tab shows only a reading of the plan it holds.
+          if (!planRoot()) adopt(document.querySelector('.cra-composer'), j);
+          else if (replyFor(j.head)) adopt(document.querySelector('.cra-plan'), j);
         }).catch(function () {});
       }
     }, 2000);
