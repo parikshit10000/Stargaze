@@ -7,7 +7,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { createLive, createHandler, STALE_MS } = require('./live-server');
 const { findReader, NOT_FOUND } = require('./find-plugin');
-const { pickOne } = require('./find-claude-code');
+const { pickOne, newestBeside } = require('./find-claude-code');
 
 // The composer button injected into Claude Code's webview (an opt-in patch —
 // see patch-composer-button.py) can only reach us over HTTP: a webview cannot
@@ -29,6 +29,8 @@ const STATEFILE = path.join(os.tmpdir(), 'claude-read-aloud.state');
 // How to talk to a reading in progress: one word (pause, resume, toggle,
 // back, forward) that speak.py picks up within a few hundredths of a second.
 const CMDFILE = path.join(os.tmpdir(), 'claude-read-aloud.cmd');
+// Auto-reads waiting their turn (speak.py owns it).
+const QUEUEFILE = path.join(os.tmpdir(), 'claude-read-aloud-queue.json');
 
 let phaseTimer = null;
 let status;
@@ -69,19 +71,23 @@ function followReader() {
 }
 
 function paintStatus(state) {
-  if (state === painted) return;
-  painted = state;
+  const waiting = state === 'idle' ? 0 : Number((readState() || {}).queue_waiting) || 0;
+  const key = `${state}|${waiting}`;
+  if (key === painted) return;
+  painted = key;
   status.text = state === 'loading' ? '$(loading~spin) Getting voice\u2026'
     : state === 'playing' ? '$(debug-pause) Pause reading'
     : state === 'paused' ? '$(play) Resume reading' : '$(unmute) Read aloud';
+  if (waiting > 0) status.text += ` \u00b7 Next: ${waiting} waiting`;
   status.tooltip = state === 'loading' ? 'Getting the voice ready. Click to cancel.'
     : state === 'playing' ? 'Reading aloud. Click to pause.'
     : state === 'paused' ? 'Reading is paused. Click to carry on.'
     : "Read Claude's last reply aloud";
   status.command = state === 'idle' ? 'claudeReadAloud.speak'
     : state === 'loading' ? 'claudeReadAloud.stop' : 'claudeReadAloud.togglePause';
-  status.backgroundColor = new vscode.ThemeColor(
-    state === 'idle' ? 'statusBarItem.prominentBackground' : 'statusBarItem.warningBackground');
+  // Never amber here: in this bar amber means "Claude needs you".
+  status.backgroundColor = state === 'idle' ? undefined
+    : new vscode.ThemeColor('statusBarItem.prominentBackground');
   // Back and Stop only exist while there is something to go back in or stop.
   const live = state === 'playing' || state === 'paused';
   if (live) backItem.show(); else backItem.hide();
@@ -256,7 +262,10 @@ function speakText(text) {
   speakWith(['--stdin'], text);
 }
 
+// The user's own Stop: silence now, and nothing waiting comes after. stopNow()
+// alone is a click cutting in, which keeps the queue.
 function stop() {
+  try { fs.unlinkSync(QUEUEFILE); } catch { /* none */ }
   stopNow();
   paintStatus('idle');
 }
@@ -368,6 +377,7 @@ function ensureServer() {
         playing: isPlaying(), phase: phase(), pid: st.pid, seq: st.seq,
         chunk: st.chunk, chunks: st.chunks, pos: st.pos, t0: st.t0,
         now: Date.now() / 1000,
+        head: st.head,          // opening words: how a panel finds the message
       };
     },
     words: n => {
@@ -749,8 +759,10 @@ function claudeCodeExtDir() {
   // The editor we are running in knows exactly where its own Claude Code lives
   // (Cursor keeps it in ~/.cursor, not ~/.vscode).
   const own = vscode.extensions.getExtension('anthropic.claude-code');
+  // After an update mid-session the editor keeps naming the old copy until it
+  // reloads; the new one, the one that loads next, sits beside it.
   if (own && fs.existsSync(path.join(own.extensionPath, 'webview', 'index.js'))) {
-    return own.extensionPath;
+    return newestBeside(own.extensionPath);
   }
   // Otherwise the shared rule (find-claude-code.js): the first editor folder
   // with a copy, its highest version as numbers; a server copy only if no
@@ -816,10 +828,15 @@ function patchedFilesStamp(dir = claudeCodeExtDir()) {
 
 let patcherRunner = (args, done) => runPatcher(args, done);   // tests swap this
 
+let patching = null;         // the run under way: never two patchers at once
+let failedDir = null;        // a copy that would not patch: not retried on every event
+
 function ensurePatched() {
+  if (patching) return patching;
   if (patchIsApplied()) return Promise.resolve('already');
+  const dir = claudeCodeExtDir();
   const before = patchedFilesStamp();
-  return new Promise(resolve => patcherRunner([], async (code, out, quiet) => {
+  patching = new Promise(resolve => patcherRunner([], async (code, out, quiet) => {
     if (quiet) { resolve('quiet'); return; }
     if (code !== 0) {
       vscode.window.showWarningMessage(`Composer button patch failed: ${out.split('\n').pop()}`);
@@ -829,12 +846,65 @@ function ensurePatched() {
     // Nothing on disk changed: the panel already runs this patch. Stay quiet.
     if (before !== null && patchedFilesStamp() === before) { resolve('unchanged'); return; }
     resolve('changed');
+    showReloadItem();
     // A Claude Code update replaced the patched files, or this extension
     // brought newer buttons or sky: either way they were just put back.
     const pick = await vscode.window.showInformationMessage(
       'Read-aloud panel extras updated. Reload to see them.', 'Reload Window');
     if (pick) vscode.commands.executeCommand('workbench.action.reloadWindow');
-  }));
+  })).then(result => {
+    patching = null;
+    failedDir = result === 'failed' ? dir : null;
+    return result;
+  });
+  return patching;
+}
+
+// The toast goes away on its own and is easy to miss. This stays in the status
+// bar until the window reloads: one click, nothing to type.
+let reloadItem = null;
+function showReloadItem() {
+  if (!reloadItem) {
+    reloadItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100002);
+    reloadItem.text = '$(sync) Stargaze: reload to finish';
+    reloadItem.tooltip = 'Read-aloud was put back into Claude Code. Click to reload the window.';
+    reloadItem.command = 'workbench.action.reloadWindow';
+  }
+  reloadItem.show();
+}
+
+// Claude Code can update while this window is open. Patch the new copy then,
+// not at the next start. Two signals, because editors differ: the extension
+// list changing, and a new folder appearing beside Claude Code's own.
+let updateDelay = 3000;      // an update writes several files; tests shorten it
+function watchClaudeCode(context) {
+  let timer = null;
+  let watcher = null;
+  const soon = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      if (!setting('composerButton', false)) return;
+      const dir = claudeCodeExtDir();
+      if (dir && dir !== failedDir) ensurePatched();
+    }, updateDelay);
+  };
+  const listening = vscode.extensions.onDidChange && vscode.extensions.onDidChange(soon);
+  if (listening) context.subscriptions.push(listening);
+  const own = vscode.extensions.getExtension('anthropic.claude-code');
+  if (own) {
+    try {
+      watcher = fs.watch(path.dirname(own.extensionPath), { persistent: false }, soon);
+      watcher.on('error', () => {});
+    } catch { /* no folder to watch: the event above still works */ }
+  }
+  context.subscriptions.push({ dispose: () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    if (watcher) watcher.close();
+    if (reloadItem) reloadItem.dispose();
+    reloadItem = null;
+  } });
 }
 
 async function installComposerButton(alreadyConsented) {
@@ -855,6 +925,7 @@ async function installComposerButton(alreadyConsented) {
       vscode.window.showErrorMessage(`Patch failed: ${out.split('\n').pop()}`);
       return;
     }
+    showReloadItem();
     const r = await vscode.window.showInformationMessage(
       'Composer button installed. Reload to see it.', 'Reload Window');
     if (r) vscode.commands.executeCommand('workbench.action.reloadWindow');
@@ -905,7 +976,6 @@ class ReadAloudViewProvider {
   constructor() { this.views = new Set(); }
 
   resolveWebviewView(view) {
-    this.view = view;
     this.views.add(view);
     view.onDidDispose?.(() => this.views.delete(view));
     view.webview.options = { enableScripts: true };
@@ -920,14 +990,19 @@ class ReadAloudViewProvider {
     for (const v of this.views) v.webview.postMessage({ type: 'sky', sky });
   }
 
+  // Every open copy of the panel: there can be two (main and sessions sidebar).
+  post(message) {
+    for (const v of this.views) v.webview.postMessage(message);
+  }
+
   async sendConfig() {
     try {
       const cfg = JSON.parse(await runCapture(['--get-config']));
       cfg.composer = !!vscode.workspace.getConfiguration('claudeReadAloud')
         .get('composerButton');
-      this.view?.webview.postMessage({ type: 'config', cfg });
+      this.post({ type: 'config', cfg });
     } catch (e) {
-      this.view?.webview.postMessage({ type: 'error', text: e.message });
+      this.post({ type: 'error', text: e.message });
     }
   }
 
@@ -962,7 +1037,8 @@ class ReadAloudViewProvider {
         await runCapture(['--set-dictation', m.value ? 'pause' : 'ignore']).catch(err);
         break;
       case 'composer':
-        if (m.value) installComposerButton(); else removeComposerButton();
+        await (m.value ? installComposerButton() : removeComposerButton());
+        this.sendConfig();                 // cancelled: the tick goes back
         break;
       case 'kokoro':
         vscode.window.withProgress(
@@ -1139,6 +1215,7 @@ paintSky(sky);
 window.addEventListener('message', ev => {
   const m = ev.data;
   if (m.type === 'sky') { sky = m.sky; paintSky(sky); return; }
+  if (m.type === 'error') { $('provHint').textContent = m.text || 'Settings could not be read.'; return; }
   if (m.type !== 'config') return;
   const c = m.cfg;
   $('voice').textContent = c.voice || '(provider default)';
@@ -1209,8 +1286,7 @@ function activate(context) {
   );
 
   const panelProvider = new ReadAloudViewProvider();
-  for (const id of ['claudeReadAloud.panel', 'claudeReadAloud.panelSecondary',
-                    'claudeReadAloud.panelSessions']) {
+  for (const id of ['claudeReadAloud.panel', 'claudeReadAloud.panelSessions']) {
     context.subscriptions.push(
       vscode.window.registerWebviewViewProvider(id, panelProvider));
   }
@@ -1221,6 +1297,8 @@ function activate(context) {
         setting('notify.statusBar', true) === false) hideLive();
     if (e.affectsConfiguration('claudeReadAloud.notify') && wantsServer()) ensureServer();
   }));
+
+  watchClaudeCode(context);
 
   if (vscode.workspace.getConfiguration('claudeReadAloud').get('composerButton')) {
     ensureServer();
@@ -1253,6 +1331,7 @@ module.exports = {
     live, onLive, liveConfig, fmtClock, flashTaskbar, panelHtml,
     setFlasher: f => { flasher = f; },
     setRetryDelay: ms => { retryDelay = ms; },
+    setUpdateDelay: ms => { updateDelay = ms; },
     retryTimer: () => retryTimer,
     serverUp: () => !!server,
     liveSessions: () => liveSessions,

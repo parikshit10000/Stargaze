@@ -2,6 +2,17 @@
 
 Newest first. One section per part.
 
+## Night sky, comet strip, and chats that take turns (2026-12-22)
+
+- Auto-read replies from several chats now wait for each other instead of cutting in. A reply from another chat starts with "From <chat title>." Pressing play still cuts in; Stop, or turning auto-read off, also clears what waits (up to 5).
+- File names and paths are no longer read aloud. Dates, prices and names like Node.js still are.
+- The yellow word highlight marks only the message really being read. If it is in another chat, nothing is marked.
+- The sky is a real night sky: navy depth, faint nebula, three star sizes, and a finer Milky Way as the chat fills.
+- The strip is drawn at the panel's true width, so text stays sharp and one size. The bar tip is a small comet, a light goes round the edge while Claude is busy, and Done gets one sweep and a starburst, then holds still. Helper cards match.
+- A reopened chat shows the Ready strip at once.
+- When Claude Code updates while the editor is open, the panel changes are put back at once and the status bar offers a one-click reload.
+- Fixed: half-written patches, helpers' to-do lists moving Claude's bar, the terminal row going dead after /clear or /resume, and two test suites that skipped themselves or failed on newer jsdom.
+
 ## Live screen fixes (2026-12-12)
 
 - Terminal Helpers pane: a stopped helper is grey, not red, as on its card. Red is only for a real failure (seen live: 8 finished workflow helpers all showed red "stopped").

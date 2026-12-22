@@ -92,10 +92,30 @@ function listAll({ homeDir = home() } = {}) {
   return out;
 }
 
+// The newest copy in the same extensions folder as `dir` (itself when none is
+// newer). An update lands beside the copy the editor still has loaded.
+function newestBeside(dir) {
+  let best = dir;
+  let version = versionOf(path.basename(dir));
+  if (!version) return dir;
+  const root = path.dirname(dir);
+  let names;
+  try { names = fs.readdirSync(root); } catch { return dir; }
+  const gone = obsolete(root);
+  for (const n of names) {
+    const v = versionOf(n);
+    if (v && !gone.has(n) && compare(v, version) > 0 && isCopy(path.join(root, n))) {
+      best = path.join(root, n);
+      version = v;
+    }
+  }
+  return best;
+}
+
 // The one copy to patch when the editor cannot say which is its own, or null.
 function pickOne(opts) {
   const all = listAll(opts);
   return (all.find(c => !c.server) || all[0] || { dir: null }).dir;
 }
 
-module.exports = { listAll, pickOne, versionOf, compare, BASES };
+module.exports = { listAll, pickOne, newestBeside, versionOf, compare, BASES };

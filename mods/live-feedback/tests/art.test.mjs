@@ -83,7 +83,7 @@ const STATUSES = ['running', 'done', 'failed', 'stopped']
 
 function allOutputs() {
   const out = []
-  for (const [k, m] of Object.entries(MODELS)) for (const w of [280, 320, 480, 800, 900]) out.push([`strip ${k} @${w}`, stripSvg(m, { width: w })])
+  for (const [k, m] of Object.entries(MODELS)) for (const w of [280, 320, 480, 800, 900, 1600]) out.push([`strip ${k} @${w}`, stripSvg(m, { width: w })])
   for (const r of ROLES) for (const s of STATUSES) for (const w of [280, 480, 900]) out.push([`card ${r}/${s} @${w}`, helperCardSvg(helper({ role: r, status: s, endedAt: NOW - 1000 }), { width: w, now: NOW })])
   for (const s of STATUSES) for (const w of [280, 480, 900]) out.push([`card found ${s} @${w}`, helperCardSvg(helper({ status: s, endedAt: NOW - 1000, found: s === 'done' ? '3 bugs in the parser' : 'Stopped early' }), { width: w, now: NOW })])
   for (const w of [280, 480, 900]) out.push([`card moving @${w}`, helperCardSvg(helper(), { width: w, now: NOW, moving: true })])
@@ -190,7 +190,7 @@ check('bar segments and flags', () => {
   const s = stripSvg(MODELS.working7, { width: 480 }).svg
   assert.equal((s.match(/fill="url\(#gfill\)"/g) || []).length, 3, '3 finished segments')
   assert.equal((s.match(/l4\.4 1\.8l-4\.4 1\.8z/g) || []).length, 3, '3 flags')
-  assert.ok(s.includes('fill="url(#gact)"') && s.includes('filter="url(#tipglow)"'), 'the current task is the brightest part, with a glowing tip')
+  assert.ok(s.includes('fill="url(#gact)"') && s.includes('fill="url(#tipglow)"'), 'the current task is the brightest part, with a glowing tip')
   assert.ok(s.includes('class="shim"'), 'shimmer on the active one')
   const t = stripSvg(MODELS.thinking, { width: 480 }).svg
   assert.ok(!t.includes('class="shim"'), 'no shimmer while thinking')
@@ -216,9 +216,9 @@ check('timer columns', () => {
   assert.ok(s.includes('.tmt{animation:tb 3600s steps(6) -134.05s infinite}'), 'minutes tens')
   assert.ok(s.includes('clip-path="url(#tclip)"') && s.includes('<clipPath id="tclip">'), 'clipped')
   // still position = 2:14 (minutes ones at 2, tens of seconds at 1, seconds at 4)
-  assert.match(s, /class="tmo" transform="translate\(0,-37\.5\)"/)
-  assert.match(s, /class="tst" transform="translate\(0,-18\.75\)"/)
-  assert.match(s, /class="tso" transform="translate\(0,-75\)"/)
+  assert.match(s, /class="tmo" transform="translate\(0,-38\.76\)"/)
+  assert.match(s, /class="tst" transform="translate\(0,-19\.38\)"/)
+  assert.match(s, /class="tso" transform="translate\(0,-77\.52\)"/)
   const d = stripSvg(MODELS.done, { width: 480 }).svg
   assert.ok(!d.includes('tclip'), 'done shows a still time')
   assert.ok(!stripSvg(MODELS.idle, { width: 480 }).svg.includes('tclip'), 'no timer when idle')
@@ -250,15 +250,15 @@ check('long titles truncate', () => {
 })
 
 // ---- widths
-check('widths 280..900', () => {
-  for (let w = 280; w <= 900; w += 20) {
+check('widths 280..1600', () => {
+  for (let w = 280; w <= 1600; w += 20) {
     for (const m of Object.values(MODELS)) {
       const r = stripSvg(m, { width: w })
       assert.ok(r.svg.includes(`viewBox="0 0 ${w} ${r.height}"`), `strip viewBox at ${w}`)
-      assert.ok(r.height >= 44 && r.height <= 84, 'strip height')
+      assert.ok(r.height >= 44 && r.height <= 94, 'strip height')
     }
     const c = helperCardSvg(helper(), { width: w, now: NOW })
-    assert.ok(c.svg.includes(`viewBox="0 0 ${w} ${c.height}"`) && c.height >= 80 && c.height <= 92, `card at ${w}`)
+    assert.ok(c.svg.includes(`viewBox="0 0 ${w} ${c.height}"`) && c.height === 100, `card at ${w}`)
     const h = helpersHeaderSvg([helper()], { width: w })
     assert.ok(h.svg.includes(`viewBox="0 0 ${w} ${h.height}"`) && h.height >= 24 && h.height <= 34, `header at ${w}`)
   }
@@ -276,7 +276,7 @@ check('helper cards', () => {
   assert.match(r.alt, /^Helper: Explore the codebase\. Explorer, Haiku 4\.5\. Working 0:42/)
   const d = helperCardSvg(helper({ status: 'done', endedAt: NOW - 1000 }), { width: 480, now: NOW })
   assert.ok(d.svg.includes('Done · 0:41') && d.svg.includes('stroke-linejoin="round" fill="none"'), 'done card text and tick')
-  assert.ok(/<rect x="18" y="75" width="[\d.]+" height="5" rx="2.5" fill="url\(#hbar\)"\/>/.test(d.svg), 'full green bar when done')
+  assert.ok(/<rect x="18" y="84" width="[\d.]+" height="5" rx="2.5" fill="url\(#hbar\)"\/>/.test(d.svg), 'full green bar when done')
   assert.ok(d.svg.includes(STATE_COLOURS.done), 'green')
   const f = helperCardSvg(helper({ status: 'failed', endedAt: NOW }), { width: 480, now: NOW })
   assert.ok(f.svg.includes('Failed · 0:42'))
@@ -368,14 +368,14 @@ check('breathing glow: one breath every 3-4 s, slow at both ends like a sine, ne
 
 check('helper bars differ by shape', () => {
   const run = helperCardSvg(helper(), { width: 480, now: NOW }).svg
-  assert.ok(!run.includes('class="hsh"') && run.includes('stroke-dasharray="0 5"') && /<rect x="18" y="75" width="\d+" height="5" rx="2.5" fill="url\(#hbar\)"\/>/.test(run), 'running: a short solid pill and a dotted rest')
+  assert.ok(!run.includes('class="hsh"') && run.includes('stroke-dasharray="0 5"') && /<rect x="18" y="84" width="\d+" height="5" rx="2.5" fill="url\(#hbar\)"\/>/.test(run), 'running: a short solid pill and a dotted rest')
   const moving = helperCardSvg(helper(), { width: 480, now: NOW, moving: true }).svg
   assert.ok(moving.includes('class="hsh"') && !moving.includes('fill-opacity=".45"'), 'moving card: a short gliding pill, not a full bar')
   const failed = helperCardSvg(helper({ status: 'failed', endedAt: NOW }), { width: 480, now: NOW }).svg
   assert.ok(failed.includes('stroke-dasharray="6 2"'), 'failed: dashed')
   const stopped = helperCardSvg(helper({ status: 'stopped', endedAt: NOW }), { width: 480, now: NOW }).svg
   assert.ok(stopped.includes('stroke-dasharray="0 6"'), 'stopped: dotted')
-  assert.ok(failed.includes('cx="60" cy="53" r="7"'), 'badge on the halo edge, off the crab')
+  assert.ok(failed.includes('cx="60" cy="58" r="7"'), 'badge on the halo edge, off the crab')
 })
 
 check('a failed step shows while Claude works on, calmly', () => {
@@ -385,7 +385,7 @@ check('a failed step shows while Claude works on, calmly', () => {
       assert.ok(r.svg.includes('>A step failed: Bash<'), 'line 2: the words')
       assert.ok(!r.svg.includes('#E5484D'), 'no failed red anywhere')
       assert.ok(r.svg.includes('class="snag"') && r.svg.includes('fill="#E8A945"'), 'the amber snag mark')
-      assert.match(r.svg, /<text x="[\d.]+" y="68" font-size="[\d.]+" fill="#C9CDD5">A step failed: Bash<\/text>/, 'grey words, not pink')
+      assert.match(r.svg, /<text x="[\d.]+" y="(?:70|80)" font-size="[\d.]+" fill="#C9CDD5">A step failed: Bash<\/text>/, 'grey words, not pink')
       assert.ok(/A step failed: Bash/.test(r.alt), 'alt says it too')
     }
   }
@@ -462,7 +462,7 @@ check('stopped: calm grey, pause sign, no motion', () => {
     for (const m of [MODELS.stopped, MODELS.stoppedBad]) {
       const r = stripSvg(m, { width: w })
       assert.equal(r.alt, 'Claude status: Stopped, as you asked. Nothing is lost. Say what to do next.')
-      assert.equal(r.height, 50, 'one line, 50 px')
+      assert.equal(r.height, w >= 560 ? 56 : 50, 'one line, 50 px (56 when wide)')
       assert.ok(!r.svg.includes('#E5484D'), 'never red')
       assert.ok(!r.svg.includes(STATE_COLOURS.bad), 'grey even when the mood is bad')
       assert.ok(r.svg.includes(`stroke="${STATE_COLOURS.idle}" stroke-opacity=".6"`), 'grey border')
@@ -481,7 +481,7 @@ check('stopped: calm grey, pause sign, no motion', () => {
 
 // ---- round 1: say what Claude is doing
 const line2Text = (svg) => {
-  const m = svg.match(/<text x="19" y="68" font-size="[\d.]+" fill="#C9CDD5">([^<]*)<\/text>/)
+  const m = svg.match(/<text x="19" y="(?:70|80)" font-size="[\d.]+" fill="#C9CDD5">([^<]*)<\/text>/)
   return m ? m[1] : null
 }
 check('narration line', () => {
@@ -539,7 +539,7 @@ check('needs you: what to approve, where to answer', () => {
 
 // ---- round 1: the receipt
 const receiptText = (svg) => {
-  const m = svg.match(/<text x="19" y="68" font-size="[\d.]+"[^>]*>(.*?)<\/text>/)
+  const m = svg.match(/<text x="19" y="(?:70|80)" font-size="[\d.]+"[^>]*>(.*?)<\/text>/)
   return m ? m[1].replace(/<[^>]+>/g, '') : null
 }
 check('done receipt: which files changed', () => {
@@ -569,7 +569,7 @@ check('done receipt: which files changed', () => {
 check('idle receipt: stays until you come back', () => {
   for (const w of [280, 320, 480, 800]) {
     const r = stripSvg(MODELS.receipt, { width: w })
-    assert.equal(r.height, 50, 'one line')
+    assert.equal(r.height, w >= 560 ? 56 : 50, 'one line')
     assert.equal(r.alt, 'Claude status: Ready · your turn. Last reply took 2:14 and changed extension.js, speak.py, notes.md.')
     assert.ok(!PANEL_MOVING.test(r.svg) && !r.svg.includes('>z</text>') && r.svg.includes('fill="#FFF6EC"'), 'crab awake, still')
     assert.ok(r.svg.includes('>Ready<') && r.svg.includes('>your turn<'), 'today\'s words first')
@@ -589,13 +589,13 @@ check('idle receipt: stays until you come back', () => {
 // (round 2 on purpose: idle is awake, the clock gained an hours column, a done trail is one bar)
 check('today\'s look unchanged where nothing new was given', () => {
   const GOLDEN = {
-    'idle@320': 'a417869bfdebad72', 'idle@480': 'ff21efcb2b299dda', 'idle@800': '8348adabd578b9bb',
-    'badIdle@320': '63169487306a779e', 'badIdle@480': '3437fca306a111a6', 'badIdle@800': '7ab90bf595b5096e',
-    'permission@320': '54c171a8f43ae304', 'permission@480': 'ba36162c6f9627cb', 'permission@800': '30b572102fed872f',
-    'question@320': '3d74251dc620ec1b', 'question@480': 'c480b8e029915d21', 'question@800': '60f1718f772c3404',
-    'other@320': '9b1396ecfb458a84', 'other@480': '15642ab0b285811e', 'other@800': 'b84a85d5f4662e08',
-    'trail@320': '70a7daa529e07a8a', 'trail@480': 'e4bb30778a48c1d3', 'trail@800': '93db3b8aaaa9bb8b',
-    'doneTrail@320': 'fb7b04b20e35e557', 'doneTrail@480': 'bf1aac59de37e3c5', 'doneTrail@800': 'c449cfe6c0341a35',
+    'idle@320': 'f88640a7d6313e5b', 'idle@480': '12a667a6a2f6fb71', 'idle@800': '6bfb543954e58309',
+    'badIdle@320': '7f01b92ca13c4195', 'badIdle@480': '2d8ca978a2c47ffd', 'badIdle@800': '141b40541a80a57a',
+    'permission@320': 'f7761eca6ba5bcf2', 'permission@480': '09a5768d52db761a', 'permission@800': 'be8f5d54d543fea8',
+    'question@320': '8bb03e6c1671fd0a', 'question@480': '2aed9a899d8a92b8', 'question@800': '4daacb7f72856c0a',
+    'other@320': '86750b22cdcef121', 'other@480': '5b75ff8c91fd2cda', 'other@800': '058c029c242a22c3',
+    'trail@320': '286100e519768712', 'trail@480': 'b69581431b8ed55f', 'trail@800': '62196745df835574',
+    'doneTrail@320': 'b6cc7c44192925ca', 'doneTrail@480': '56f056e0bec326c1', 'doneTrail@800': 'fd5cd93458ff81d4',
   }
   for (const [k, want] of Object.entries(GOLDEN)) {
     const [name, w] = k.split('@')
@@ -626,7 +626,7 @@ check('session id on the strip', () => {
 })
 
 // ---- round 2: needs you, the question whole, and a wait clock that goes still
-const line2Bold = (svg) => (svg.match(/<text x="19" y="68" font-size="[\d.]+" class="b" fill="#F3F4F6">([^<]*)<\/text>/) || [])[1]
+const line2Bold = (svg) => (svg.match(/<text x="19" y="(?:70|80)" font-size="[\d.]+" class="b" fill="#F3F4F6">([^<]*)<\/text>/) || [])[1]
 check('needs you on a narrow strip: how to answer, then the question whole', () => {
   for (const w of [280, 320, 400, 439]) {
     const r = stripSvg(MODELS.waitFresh, { width: w })
@@ -651,7 +651,7 @@ check('needs you on a narrow strip: how to answer, then the question whole', () 
   for (let w = 280; w < 560; w += 20) {
     const r = stripSvg({ ...MODELS.waitQuestion, waitingText: 'Claude asks: Which of these three colours should the status strip use for waiting?' }, { width: w })
     const t = line2Bold(r.svg) || ''
-    assert.ok(t && art.textWidth(t, w >= 560 ? 14.5 : 13.5, true) <= w - 38 + 0.01, `fits @${w}: ${t}`)
+    assert.ok(t && art.textWidth(t, w >= 560 ? 16 : 14, true) <= w - 38 + 0.01, `fits @${w}: ${t}`)
   }
 })
 check('needs you: the clock counts the wait, then goes still', () => {
@@ -679,20 +679,21 @@ check('needs you: the clock counts the wait, then goes still', () => {
 })
 
 // ---- round 2: helper cards say what each helper found
-const cardLine2 = (svg) => (svg.match(/<text x="72" y="48" font-size="13.5"[^>]*>(.*?)<\/text>/) || [])[1]
+const cardLine2 = (svg) => (svg.match(/<text x="72" y="52" font-size="14.5"[^>]*>(.*?)<\/text>/) || [])[1]
 check('helper cards: what was found', () => {
   const nasty = `a <b> & "c" 'd'`
   const d = helperCardSvg(helper({ status: 'done', endedAt: NOW - 1000, found: nasty }), { width: 480, now: NOW })
   assert.ok(d.svg.includes('>Found:</tspan><tspan fill="#F3F4F6"> a &lt;b&gt; &amp; &quot;c&quot; &apos;d&apos;</tspan>'), 'line 2: "Found: ...", escaped')
   assert.ok(d.alt.includes(`Done 0:41. Found: ${nasty}. 12k tokens`), 'the alt has it whole')
-  assert.ok(d.svg.includes('Done · 0:41 · 12k tokens · ~$0.03'), 'line 3: status, time, tokens and cost when they fit')
+  const roomy = helperCardSvg(helper({ status: 'done', endedAt: NOW - 1000, found: nasty }), { width: 600, now: NOW })
+  assert.ok(roomy.svg.includes('Done · 0:41 · 12k tokens · ~$0.03'), 'line 3: status, time, tokens and cost when they fit')
   assert.ok(d.svg.includes('>Haiku 4.5<'), 'the model badge moves to line 3')
   const long = 'three bugs in the settings parser, one in the reader, and a slow loop in the sky that redraws every frame'
   for (const w of [280, 320, 480]) {
     const c = helperCardSvg(helper({ status: 'done', endedAt: NOW - 1000, found: long }), { width: w, now: NOW })
     const shown = (c.svg.match(/<tspan fill="#F3F4F6"> ([^<]*)<\/tspan>/) || [])[1] || ''
-    assert.ok(shown.endsWith('…') && long.startsWith(shown.slice(0, -1) + ' '), `cut at a word @${w}: ${shown}`)
-    assert.ok(72 + art.textWidth('Found: ', 13.5, true) + art.textWidth(shown, 13.5) <= w - 18 + 0.01, `stays on the card @${w}`)
+    assert.ok(shown.endsWith('…') && /^,? /.test(long.slice(shown.length - 1)) && long.startsWith(shown.slice(0, -1)), `cut at a word @${w}: ${shown}`)
+    assert.ok(72 + art.textWidth('Found: ', 14.5, true) + art.textWidth(shown, 14.5) <= w - 18 + 0.01, `stays on the card @${w}`)
     assert.ok(c.alt.includes(long), 'the alt has the whole text')
   }
   const f = helperCardSvg(helper({ status: 'failed', endedAt: NOW, found: 'Could not reach the server' }), { width: 480, now: NOW })
@@ -705,7 +706,7 @@ check('helper cards: what was found', () => {
   const run = helperCardSvg(helper({ found: 'x' }), { width: 480, now: NOW })
   assert.equal(run.svg, helperCardSvg(helper(), { width: 480, now: NOW }).svg, 'running cards keep today\'s lines')
   // finished cards without found are byte-for-byte as before round 2
-  const GOLD = { 'done@320': 'dcad0a0f39fc3194', 'done@480': 'dae4ac48fd6fc5b7', 'failed@320': '429329a120a5336d', 'failed@480': 'dec16bd52b764162', 'stopped@320': '71f55cf9bc3a9da3', 'stopped@480': '85aee6e8cdeb126a' }
+  const GOLD = { 'done@320': '97f82fa14d96d1bc', 'done@480': '6adb3fdb2c3f7006', 'failed@320': '0bf0eae8628d16f8', 'failed@480': '329d9a19bec205ae', 'stopped@320': '796312c06f10e8cc', 'stopped@480': '27382b1815a62aef' }
   for (const [k, want] of Object.entries(GOLD)) {
     const [st, w] = k.split('@')
     const r = helperCardSvg(helper({ status: st, endedAt: NOW - 1000 }), { width: Number(w), now: NOW })
@@ -771,9 +772,9 @@ check('clock past one hour', () => {
   assert.ok(r3590.includes('class="tmt thr"'), 'the hours column is spared by the reduced-motion rule (it is a .tmt)')
   // widths: under 10 minutes as before; past an hour the real width
   const wait = (sec) => stripSvg({ ...MODELS.permission, turnStartedAt: NOW - sec * 1000 }, { width: 480 }).svg
-  assert.ok(wait(134).includes('<g transform="translate(436.24,68)"'), 'under 600 s: the width is unchanged')
-  assert.ok(wait(754).includes('<g transform="translate(428.96,68)"'), '10 minutes: one more digit')
-  assert.ok(wait(3700).includes('<g transform="translate(418.76,68)"'), 'past an hour: hours and a colon more')
+  assert.ok(wait(134).includes('<g transform="translate(435.32,70)"'), 'under 600 s: the width is unchanged')
+  assert.ok(wait(754).includes('<g transform="translate(427.78,70)"'), '10 minutes: one more digit')
+  assert.ok(wait(3700).includes('<g transform="translate(417.19,70)"'), 'past an hour: hours and a colon more')
   const long = stripSvg(MODELS.hour, { width: 480 })
   assert.match(long.alt, /1:01:40 so far/)
   for (const w of [280, 320, 480, 800]) assert.equal(readClock(stripSvg(MODELS.hour, { width: w }).svg), '1:01:40', `@${w}`)
@@ -805,8 +806,8 @@ check('chat chip with a pixel weather icon', () => {
   assert.ok(n46.includes('>2 helpers<') && !n46.includes('>Chat '), '320, helpers running: only the helpers chip')
   assert.ok(!stripSvg({ ...MODELS.chat46, contextPct: 93 }, { width: 320 }).svg.includes('>Chat '), 'even when nearly full')
   // (working: at 320 the thinking crab's dots need the room, so a thinking strip keeps the clear gap and drops the chip)
-  const solo = stripSvg({ ...MODELS.chat82, phase: 'working', step: 'read', helpers: { running: 0, total: 2 } }, { width: 320 }).svg
-  assert.ok(solo.includes('>Chat 82% full<') && !solo.includes('helpers done'), '320, none running, 70% or more: the chat chip')
+  const solo = stripSvg({ ...MODELS.chat82, phase: 'working', step: 'read', helpers: { running: 0, total: 2 } }, { width: 340 }).svg
+  assert.ok(solo.includes('>Chat 82% full<') && !solo.includes('helpers done'), '340, none running, 70% or more: the chat chip')
   assert.ok(!stripSvg({ ...MODELS.chat82, contextPct: 69 }, { width: 320 }).svg.includes('>Chat '), 'under 70% on a narrow strip: no chat chip')
   // still: no motion added
   for (const m of [MODELS.chat93, MODELS.chat93idle, { ...MODELS.receipt, contextPct: 46 }]) {
@@ -858,12 +859,58 @@ check('no task list: furthest step, and a solid bar when done', () => {
   for (const m of [MODELS.doneTrail, MODELS.doneFiles, S({ phase: 'done', lastTurnMs: 5000, stepsSeen: ['think', 'read', 'edit', 'reply'], changedFiles: ['a.js'], filesChanged: 1 })]) {
     for (const w of [320, 480, 800]) {
       const s = stripSvg(m, { width: w }).svg
-      assert.ok(!s.includes('fill="#ffffff" fill-opacity=".09"'), `no empty segment @${w}`)
-      assert.ok(s.includes(`<rect x="19" y="42" width="${w - 38}" height="${w >= 560 ? 12 : 10}" rx="${w >= 560 ? 6 : 5}" fill="url(#gfill)"/>`), `one solid bar @${w}`)
+      assert.ok(!s.includes('fill="#ffffff" fill-opacity=".14"'), `no empty segment @${w}`)
+      assert.ok(s.includes(`<rect x="19" y="${w >= 560 ? 50 : 43}" width="${w - 38}" height="${w >= 560 ? 12 : 10}" rx="${w >= 560 ? 6 : 5}" fill="url(#gfill)"/>`), `one solid bar @${w}`)
     }
   }
   const tasks = stripSvg({ ...MODELS.done, now: NOW + 30000 }, { width: 480 }).svg
   assert.equal((tasks.match(/fill="url\(#gfill\)"/g) || []).length, 7, 'a to-do list keeps its segments')
+})
+
+// ---- the visual upgrade (22 Dec): light, comet, sweep, tick
+check('error: the reason always has line 2, line 1 is only the title', () => {
+  for (const w of [280, 480, 800, 1600]) {
+    const s = stripSvg(MODELS.error, { width: w }).svg
+    assert.match(s, />Something went wrong<\/tspan><\/text>/, `line 1 @${w}`)
+    assert.match(s, /<text x="19" y="(?:70|80)" font-size="[\d.]+" fill="#[\da-f]{6}">A step failed: Bash<\/text>/, `line 2 @${w}`)
+  }
+})
+check('done: a quiet recap of only the steps it took', () => {
+  const s = stripSvg(S({ phase: 'done', lastTurnMs: 5000, stepsSeen: ['think', 'run', 'reply'] }), { width: 1184 }).svg
+  assert.ok(s.includes('>Think → Run → Reply<') && !s.includes('Read') && !s.includes('Edit'))
+})
+check('thinking and waiting with no task list: one track with a soft tip', () => {
+  for (const m of [MODELS.thinking, MODELS.permissionText]) for (const w of [280, 480, 1184]) {
+    const s = stripSvg(m, { width: w }).svg
+    assert.equal((s.match(/fill="#ffffff" fill-opacity="\.14"/g) || []).length, 1, `one piece @${w}`)
+    assert.ok(s.includes('fill="url(#gsoft)"'), 'soft tip')
+  }
+})
+check('border light only while thinking or working; comet sparks only while working', () => {
+  for (const [name, m] of Object.entries(MODELS)) {
+    const s = stripSvg(m, { width: 600 }).svg
+    assert.equal(s.includes('class="beam"'), m.phase === 'thinking' || m.phase === 'working', `${name}: border light`)
+    if (m.phase !== 'working') assert.ok(!s.includes('class="sp0"'), `${name}: no sparks`)
+  }
+  assert.ok(stripSvg(MODELS.working7, { width: 600 }).svg.includes('class="sp0"'), 'sparks while working')
+})
+check('one-shot and travelling parts are hidden when motion is off', () => {
+  for (const m of [MODELS.working7, MODELS.thinking, MODELS.done]) {
+    for (const [tag] of stripSvg(m, { width: 600 }).svg.matchAll(/<\w+ [^>]*class="(?:beam|sp\d|sweep|burst)"[^>]*>/g)) assert.ok(tag.includes('opacity="0"'), tag)
+  }
+})
+check('Done: the sweep and the star burst play once, then a still picture', () => {
+  const s = stripSvg(MODELS.done, { width: 600 }).svg
+  assert.match(s, /\.sweep\{animation:sweep \.6s [^}]* 1 both\}/)
+  assert.match(s, /\.burst\{animation:burst \.9s [^}]* 1 both\}/)
+  const later = stripSvg(doneAt(1700), { width: 600 }).svg
+  assert.ok(!later.includes('class="sweep"') && !later.includes('class="burst"') && !PANEL_MOVING.test(later))
+})
+check('done card: the tick draws itself once, right as the helper ends', () => {
+  const card = (ago) => helperCardSvg(helper({ status: 'done', endedAt: NOW - ago }), { width: 480, now: NOW }).svg
+  assert.match(card(0), /\.tick\{animation:tick \.4s [^}]* 1 both\}/)
+  assert.ok(!PANEL_MOVING.test(card(700)), 'drawn later: a still picture')
+  assert.ok(!PANEL_MOVING.test(helperCardSvg(helper({ status: 'failed', endedAt: NOW }), { width: 480, now: NOW }).svg), 'only a tick draws itself')
 })
 
 check('gallery shows the round 2 states', () => {
@@ -882,7 +929,7 @@ check('waiting helper card: Needs you, amber, still', () => {
   assert.ok(r.svg.includes('>1:56 · 12k tokens · ~$0.03<'), 'the clock as plain text on line 3')
   assert.ok(!r.svg.includes('Searching files'), 'no busy activity line')
   assert.ok(!PANEL_MOVING.test(r.svg), 'a still picture')
-  assert.ok(r.svg.includes('<rect x="18" y="75" width="') && r.svg.includes('fill="#E8A945"/>') && r.svg.includes('stroke="#E8A945" stroke-opacity=".45"'), 'amber pill and dotted rest')
+  assert.ok(r.svg.includes('<rect x="18" y="84" width="') && r.svg.includes('fill="#E8A945"/>') && r.svg.includes('stroke="#E8A945" stroke-opacity=".45"'), 'amber pill and dotted rest')
   assert.ok(r.svg.includes('shape-rendering="crispEdges" fill="#3A2606"'), 'pixel "!" badge')
   assert.ok(r.alt.includes('Needs you: OK to search files? 1:56 so far.') && !r.alt.includes('Working') && !r.alt.includes('Now:'), r.alt)
   // still even when the moving card is asked for
@@ -902,9 +949,9 @@ check('waiting helper card: Needs you, amber, still', () => {
 
 check('waiting: absent or false is today\'s look, byte for byte', () => {
   const GOLD = {
-    'run@280': '93951ff11647768e', 'run@320': 'c0302d6e373ba405', 'run@480': 'b686b07fa9a5ed6c', 'run@900': '9d01403b4447d0ec',
-    'moving@280': '6cf8976a1f8984ba', 'moving@480': '15ed520e91dff625',
-    'header@280': '222cd891be75d832', 'header@320': '201e84081a8ef7d7', 'header@480': 'bc7b2264b5cddd50', 'header@900': '59a7b3936f7a676e',
+    'run@280': '1cbdffca6f79d961', 'run@320': '6e19f26a5a34247b', 'run@480': 'a388776193768e9e', 'run@900': '135eda5bafd14c5b',
+    'moving@280': 'f1a8f4bf223954a5', 'moving@480': 'e14b15751242834b',
+    'header@280': 'a3d068eb121eb730', 'header@320': '016199692779c922', 'header@480': '32349c1584df4442', 'header@900': '4680247c4e9d85f0',
   }
   const hash = (r) => createHash('sha256').update(r.svg + '\n' + r.alt).digest('hex').slice(0, 16)
   for (const extra of [{}, { waiting: false, waitingText: 'ignored' }]) {
@@ -948,7 +995,7 @@ check('no overlaps: crab on the bar, 12 px clear of words and chips (also while 
   const models = [...Object.values(MODELS), ...extra]
   let seen = 0
   for (const m of models) {
-    for (const w of [280, 320, 480, 800, 1000]) {
+    for (const w of [280, 320, 480, 800, 1000, 1600]) {
       const boxes = []
       const { svg } = stripSvg(m, { width: w, boxes })
       const crab = boxes.find((b) => b.kind === 'crab')

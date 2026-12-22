@@ -420,6 +420,28 @@ def main() -> int:
         r = subprocess.run([sys.executable, str(HERE / "tools" / "build_vsix.py"), "--src", str(no_sky),
                             "--out", str(tmp / "out2.vsix")], capture_output=True, text=True, timeout=120)
         ok(r.returncode != 0 and "sky.js" in (r.stdout + r.stderr), "build_vsix.py refuses without inject/sky.js")
+        # A write that dies half way (disk full, the editor killed, or a second
+        # window patching at the same moment) must never leave half a file.
+        torn = fake_extension(tmp / "torn")
+        real_write = pathlib.Path.write_bytes
+
+        def half(self, data):
+            if self.name.startswith("index.js") and "cra-orig" not in self.name:
+                real_write(self, data[:len(data) // 2])
+                raise OSError("disk full")
+            return real_write(self, data)
+
+        pathlib.Path.write_bytes = half
+        try:
+            load(PATCHER).apply(torn)
+            died = False
+        except OSError:
+            died = True
+        finally:
+            pathlib.Path.write_bytes = real_write
+        ok(died and (torn / "webview" / "index.js").read_bytes() == ORIG_WV,
+           "a write that dies half way leaves Claude Code's webview file whole")
+        ok(not list((torn / "webview").glob("*.cra-tmp")), "and no temp file behind")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

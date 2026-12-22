@@ -175,3 +175,25 @@ test('Windows: TEMP, as before', async ($, on) => {
   await startAndPoll($, w.clock)
   expect(w.raw).toContain('C:\\Users\\a\\AppData\\Local\\Temp\\claude-read-aloud.state')
 })
+
+test('a second press while the reader is still being looked for does not say "not installed"', async ($, on) => {
+  const runs: string[][] = []
+  const toasts: string[] = []
+  on('process.run', (_, e) => {
+    runs.push([...e.argv])
+    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+  })
+  on('ui.toast', (_, e) => {
+    toasts.push(String((e as { text?: string; message?: string }).text ?? (e as { message?: string }).message))
+    return { value: undefined } as never
+  })
+  on('session.info', () => ({ value: { transcriptPath: 'T.jsonl' } }) as never)
+  on('session.machine', () => ({ value: { sysname: 'Linux' } }) as never)
+  on('env.get', () => ({ value: undefined }))
+  on('fs.exists', (_, e) => ({ value: /scripts[\\/]speak\.py$/.test(e.path) }))
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal', props: PROPS })
+  await Promise.all([ui.press({ key: 'reply' }), ui.press({ key: 'reply' })])
+  expect(toasts).toEqual([])
+  expect(runs.length).toBe(2)
+  await ui.unmount()
+})

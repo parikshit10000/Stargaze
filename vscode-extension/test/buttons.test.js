@@ -35,7 +35,7 @@ w.fetch = (url, opts = {}) => {
   if (route === '/back') { srv.t0 = Date.now() / 1000; }       // jump to the start
   if (route.startsWith('/words')) { const n = +route.split('chunk=')[1];
     return srv.words[n] ? Promise.resolve({ json: () => Promise.resolve({ chunk: n, words: srv.words[n] }) }) : Promise.reject(new Error('404')); }
-  const snap = { playing: srv.playing, phase: srv.playing ? srv.phase : 'idle', chunk: srv.chunk, chunks: 1, pos: srv.pos, t0: srv.t0, seq: ++srv.seq };
+  const snap = { playing: srv.playing, phase: srv.playing ? srv.phase : 'idle', chunk: srv.chunk, chunks: 1, pos: srv.pos, t0: srv.t0, seq: ++srv.seq, head: srv.head };
   return Promise.resolve({ json: () => Promise.resolve(snap) });
 };
 w.eval(src);
@@ -56,11 +56,18 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); 
     const rules = [...(w.document.adoptedStyleSheets || []), ...$$('style').map(s => s.sheet)].filter(Boolean).flatMap(s => [...s.cssRules]);
     const spin = r => r.selectorText != null && r.selectorText.split(',').some(s => s.trim() === '.cra-spin');
     const secs = v => { const m = /^([\d.]+)(m?s)$/.exec(String(v).trim()); return m ? +m[1] / (m[2] === 'ms' ? 1000 : 1) : NaN; };
+    // Some jsdom versions keep only the `animation` shorthand: read it from there.
+    const part = (st, prop) => {
+      const own = st.getPropertyValue(prop);
+      if (own) return own;
+      const words = st.getPropertyValue('animation').trim().split(/\s+/);
+      return (prop === 'animation-duration' ? words.find(x => /^[\d.]+m?s$/.test(x)) : words[0]) || '';
+    };
     const base = rules.find(spin);
     const calm = rules.filter(r => r.media && /prefers-reduced-motion:\s*reduce/.test(r.media.mediaText)).flatMap(r => [...r.cssRules]).filter(spin);
-    const normal = base ? secs(base.style.getPropertyValue('animation-duration')) : NaN;
-    const stops = calm.some(r => r.style.getPropertyValue('animation-name') === 'none');
-    const slow = calm.map(r => secs(r.style.getPropertyValue('animation-duration'))).filter(n => n > 0).pop();
+    const normal = base ? secs(part(base.style, 'animation-duration')) : NaN;
+    const stops = calm.some(r => part(r.style, 'animation-name') === 'none');
+    const slow = calm.map(r => secs(part(r.style, 'animation-duration'))).filter(n => n > 0).pop();
     ok(normal > 0 && stops,
       'reduced motion: the loading spinner stops (' + normal + ' s -> ' + (stops ? 'still' : slow + ' s') + ')');
   }
@@ -154,11 +161,70 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); 
   // --- a reading started elsewhere (hotkey / auto-read) is adopted and followed
   srv.words[0] = spoken.map((t, i) => [t, i * 0.3, i * 0.3 + 0.25]);
   srv.words[0] = 'Second reply text'.split(' ').map((t, i) => [t, i * 0.4, i * 0.4 + 0.3]);
+  srv.head = 'Second reply text.';
   srv.playing = true; srv.phase = 'playing'; srv.chunk = 0; srv.t0 = Date.now() / 1000;
   await sleep(2700);
   ok(comp.dataset.state === 'playing' && $$('.cra-ctl').length === 2, 'a reading started elsewhere shows on the composer button');
   ok(['Second', 'reply', 'text.'].includes(word()), 'and is followed in the newest reply: "' + word() + '"');
   srv.playing = false; await sleep(700);
   ok(comp.dataset.state === 'idle' && word() === null && $$('.cra-ctl').length === 0, 'everything resets when it ends by itself');
+  // --- an adopted reading is highlighted in ITS message, found by its opening words
+  {
+    const marked = () => { const h = w.CSS.highlights.get('cra-word'); return h ? h.range.startContainer.parentElement.closest('[data-testid="assistant-message"]').id : null; };
+    const timed = t => t.split(' ').map((x, i) => [x, i * 0.2, i * 0.2 + 0.15]);
+    const start = (head, said) => { srv.head = head; srv.words[0] = timed(said); srv.playing = true; srv.phase = 'playing'; srv.chunk = 0; srv.t0 = Date.now() / 1000 - 0.5; };
+    const end = async () => { srv.playing = false; srv.head = undefined; await sleep(700); };
+    const older = 'Hello brave new world. This is ok? First item Second item';
+
+    start(older, older);                       // two replies; the OLDER one is read
+    await sleep(2700);
+    ok(marked() === 'm1' && comp.dataset.state === 'playing', 'the words match the older reply: that one is marked, not the newest (' + marked() + ')');
+    start('Second reply text.', 'Second reply text');   // the queue moves on, no idle gap
+    await sleep(900);
+    ok(marked() === 'm2', 'the next reading in line: the mark moves to its message (' + marked() + ')');
+    start('From other project. The migration finished and all tables are fine.', 'From other project The migration finished');
+    await sleep(900);
+    ok(marked() === null && sent() === null && comp.dataset.state === 'playing',
+      'a reply from another chat: Pause shows, nothing is marked (' + marked() + ')');
+    await end();
+
+    start('From stargaze. Second reply text.', 'From stargaze Second reply text');
+    await sleep(2700);
+    ok(marked() === 'm2', 'the spoken "From <chat>." lead-in does not stop the match (' + marked() + ')');
+    await end();
+
+    // File names are taken out of speech and underscores read as spaces.
+    const m3 = w.document.createElement('div');
+    m3.setAttribute('data-testid', 'assistant-message'); m3.id = 'm3';
+    m3.innerHTML = '<p>The fix is in <code>src/app/queue.py</code> and the auto_read flag now works.</p><pre>lots of code words here</pre><p>See https://example.com for more.</p>' + row;
+    $('#m1').before(m3);
+    await sleep(350);
+    start('The fix is and the auto read flag now works. (code omitted) See link for more.', 'The fix is and the auto read flag now works');
+    await sleep(2700);
+    ok(marked() === 'm3', 'paths, code, links and underscores differ on the page: still the right message (' + marked() + ')');
+    await end();
+    m3.remove();
+
+    start(undefined, 'Second reply text');       // a reader that does not say what it reads
+    await sleep(2700);
+    ok(marked() === null && comp.dataset.state === 'playing', 'no opening words: nothing is guessed (' + marked() + ')');
+    await end();
+
+    // A reading this tab started, then another one cuts in: the mark must not stay on the old reply.
+    srv.words[0] = timed(older);
+    b1.click(); await sleep(100); srv.head = older; await sleep(1100);
+    ok(marked() === 'm1', 'clicked: marked as before (' + marked() + ')');
+    start('Something said in a different tab entirely, not here.', 'Something said in a different tab');
+    await sleep(900);
+    ok(marked() === null, 'another tab cuts in: the old mark goes (' + marked() + ')');
+    await end();
+  }
+
+  // --- the Draft button's words are the size of the chat box's own labels
+  {
+    const rules = [...(w.document.adoptedStyleSheets || []), ...$$('style').map(s => s.sheet)].filter(Boolean).flatMap(s => [...s.cssRules]);
+    const draft = rules.find(r => r.selectorText === '.cra-plain.cra-draft');
+    ok(draft && draft.style.getPropertyValue('font-size') === '13px', 'Draft label is 13px: ' + (draft && draft.style.getPropertyValue('font-size')));
+  }
   console.log(fails ? `\n${fails} FAILED` : '\nall passed'); process.exit(fails ? 1 : 0);
 })();

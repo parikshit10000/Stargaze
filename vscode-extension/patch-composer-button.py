@@ -63,6 +63,7 @@ import pathlib
 import re
 import shutil
 import sys
+import time
 from typing import NamedTuple
 
 PORT = 48777
@@ -254,10 +255,35 @@ def find_extension() -> pathlib.Path:
     return choose(copies).path
 
 
-def backup(p: pathlib.Path) -> None:
+def write_whole(p: pathlib.Path, data: bytes) -> None:
+    """Put `data` in `p` in one step: a temp file beside it, then a rename.
+
+    Every open window patches after an update, and a process can die half way:
+    a reader must see the old file or the new one, never part of one."""
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.cra-tmp")
+    try:
+        tmp.write_bytes(data)
+        try:
+            shutil.copymode(p, tmp)
+        except OSError:
+            pass
+        for _ in range(20):                    # Windows: the target may be open this instant
+            try:
+                os.replace(tmp, p)
+                return
+            except PermissionError:
+                time.sleep(0.05)
+        os.replace(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def backup(p: pathlib.Path, original: bytes) -> None:
     b = p.with_suffix(p.suffix + BACKUP_SUFFIX)
     if not b.exists():
-        b.write_bytes(p.read_bytes())          # the exact original bytes
+        # The bytes apply() already read: reading again could catch another
+        # window's patch and save that as the "original".
+        write_whole(b, original)
         try:
             shutil.copystat(p, b)
         except OSError:
@@ -407,8 +433,8 @@ def apply(ext: pathlib.Path) -> None:
     if new_ej is None:
         print("  csp     : already widened")
     else:
-        backup(ej_path)
-        ej_path.write_bytes(new_ej)
+        backup(ej_path, ej)
+        write_whole(ej_path, new_ej)
         print(f"  csp     : widened ({how})")
 
     if new_wv is None:
@@ -416,8 +442,8 @@ def apply(ext: pathlib.Path) -> None:
     else:
         if older:
             print("  webview : older button removed")
-        backup(wv_path)
-        wv_path.write_bytes(new_wv)
+        backup(wv_path, wv)
+        write_whole(wv_path, new_wv)
         print("  webview : buttons and sky injected")
 
 
@@ -426,7 +452,7 @@ def revert(ext: pathlib.Path) -> None:
         p = ext / rel
         b = p.with_suffix(p.suffix + BACKUP_SUFFIX)
         if b.exists():
-            p.write_bytes(b.read_bytes())       # the exact original bytes
+            write_whole(p, b.read_bytes())      # the exact original bytes
             print(f"  restored {rel}")
         else:
             print(f"  no backup for {rel} (nothing to revert)")

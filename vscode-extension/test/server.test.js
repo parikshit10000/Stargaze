@@ -859,6 +859,157 @@ async function partWindows() {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
+// -------------------------------------------- Claude Code updates mid-session, Stop and the queue, the panel
+async function partUpdate() {
+  console.log('--- a Claude Code update mid-session, Stop and the queue, the side panel');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cra-upd-'));
+  const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR,
+    CLAUDE_CODE_EXT_DIR: process.env.CLAUDE_CODE_EXT_DIR };
+  process.env.TEMP = process.env.TMP = process.env.TMPDIR = tmp;    // never the real reading or queue
+  delete process.env.CLAUDE_CODE_EXT_DIR;
+  const extensions = path.join(tmp, 'extensions');
+  const claude = v => {
+    const d = path.join(extensions, `anthropic.claude-code-${v}-win32-x64`);
+    fs.mkdirSync(path.join(d, 'webview'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'webview', 'index.js'), 'stock;');
+    fs.writeFileSync(path.join(d, 'extension.js'), '');
+    return d;
+  };
+  const own = claude('1.0.0');
+  // A stand-in speak.py (node is the "python"): --get-config answers, anything else reads stdin.
+  const reader = path.join(tmp, 'reader.js');
+  fs.writeFileSync(reader, "if(process.argv.includes('--get-config'))process.stdout.write(JSON.stringify({voice:'v',provider:'system',speed:1,keys:{}}));" +
+    "else process.stdin.resume();");
+  const settings = { composerButton: true, 'notify.statusBar': true, 'notify.flashTaskbar': false, python: process.execPath, script: reader };
+  const E = loadExt(settings, await freePort());
+  const { vscode, T } = E;
+  let changed = null, provider = null;
+  // The editor keeps naming the OLD copy until it reloads, as VS Code and Cursor do.
+  vscode.extensions.getExtension = () => ({ extensionPath: own });
+  vscode.extensions.onDidChange = fn => { changed = fn; return { dispose() {} }; };
+  vscode.window.registerWebviewViewProvider = (id, p) => { provider = p; return { dispose() {} }; };
+  const runs = [];
+  let exit = 0;
+  T.setPatcherRunner((args, done) => {
+    const dir = T.claudeCodeExtDir();
+    runs.push(dir);
+    if (!exit) fs.writeFileSync(path.join(dir, 'webview', 'index.js'), `stock;\n/* claude-read-aloud composer v6 ${T.injectHash()} */`);
+    setTimeout(() => done(exit, exit ? 'csp : anchor not found' : 'injected'), 10);
+  });
+  T.setUpdateDelay?.(80);
+  fs.writeFileSync(path.join(own, 'webview', 'index.js'), `stock;\n/* claude-read-aloud composer v6 ${T.computeInjectHash()} */`);
+  E.activate();
+  await sleep(150);
+  const reloadItem = () => vscode.__items.find(i => /reload to finish/.test(i.text));
+  ok(runs.length === 0 && !reloadItem() && typeof changed === 'function',
+    'start-up with the patch in: nothing runs, no reload item, the extension list is watched');
+
+  const v2 = claude('2.0.0');
+  if (changed) changed();
+  await sleep(400);
+  ok(runs.length === 1 && runs[0] === v2, 'Claude Code updates mid-session: the NEW copy is patched: ' + runs.map(d => path.basename(d)));
+  const item = reloadItem();
+  ok(item && item.visible && item.text === '$(sync) Stargaze: reload to finish' && item.command === 'workbench.action.reloadWindow',
+    'a status bar item stays: "$(sync) Stargaze: reload to finish", one click reloads');
+  ok(vscode.__infos.filter(t => /Reload to see them/.test(t)).length === 1, 'and the one toast');
+  if (changed) { changed(); changed(); changed(); }
+  await sleep(300);
+  ok(runs.length === 1 && vscode.__items.filter(i => /reload to finish/.test(i.text)).length === 1,
+    'more change events: nothing more runs (idempotent)');
+
+  const v3 = claude('3.0.0');                      // no event at all: only the folder changed
+  await sleep(500);
+  ok(runs.length === 2 && runs[1] === v3, 'no event from the editor: the extensions folder watch still patches it');
+
+  exit = 1;
+  claude('4.0.0');
+  if (changed) changed();
+  await sleep(300);
+  const warned = vscode.__warnings.length;
+  if (changed) changed();
+  await sleep(300);
+  ok(runs.length === 3 && warned === 1 && vscode.__warnings.length === 1, 'a patch that fails is tried and said once, not on every event');
+  exit = 0;
+  settings.composerButton = false;
+  claude('5.0.0');
+  if (changed) changed();
+  await sleep(300);
+  ok(runs.length === 3, 'in-chat button off: an update patches nothing');
+  settings.composerButton = true;
+  const both = await Promise.all([T.ensurePatched(), T.ensurePatched()]);
+  ok(runs.length === 4 && both.join() === 'changed,changed', 'two calls at once share one patcher run: ' + both.join());
+
+  // Stop empties the queue of waiting auto-reads; a click cutting in does not.
+  const queue = path.join(tmp, 'claude-read-aloud-queue.json');
+  const waiting = () => fs.writeFileSync(queue, '[{"text":"next","ts":1}]');
+  waiting();
+  T.speakText('cut in');
+  ok(fs.existsSync(queue), 'a click that reads something else keeps the queue');
+  vscode.__commands['claudeReadAloud.stop']();
+  ok(!fs.existsSync(queue), 'Stop empties the queue: nothing starts after it');
+
+  const bar = vscode.__items[0];
+  fs.writeFileSync(path.join(tmp, 'claude-read-aloud.pid'), String(process.pid));
+  const state = path.join(tmp, 'claude-read-aloud.state');
+  fs.writeFileSync(state, JSON.stringify({ state: 'playing', queue_waiting: 2 }));
+  await sleep(550);
+  ok(bar.text === '$(debug-pause) Pause reading \u00b7 Next: 2 waiting', 'status bar counts what waits: ' + bar.text);
+  ok(bar.backgroundColor && bar.backgroundColor.id === 'statusBarItem.prominentBackground',
+    'reading is not amber: amber means Claude needs you');
+  fs.writeFileSync(state, JSON.stringify({ state: 'playing', queue_waiting: 0, head: 'The words being read' }));
+  const st = await request(E.T.port(), 'GET', '/status');
+  ok(st.json && st.json.head === 'The words being read', '/status says what is being read: ' + JSON.stringify(st.json && st.json.head));
+  await sleep(550);
+  ok(bar.text === '$(debug-pause) Pause reading', 'nothing waiting: the plain words');
+  fs.unlinkSync(path.join(tmp, 'claude-read-aloud.pid'));
+  fs.unlinkSync(state);
+
+  // The side panel. Two places can show it; both must hear the answer.
+  const view = () => {
+    const v = { got: [], send: null };
+    v.webview = { postMessage: m => v.got.push(m), onDidReceiveMessage: fn => { v.send = fn; } };
+    v.onDidDispose = () => {};
+    return v;
+  };
+  const a = view(), b = view();
+  provider.resolveWebviewView(a);
+  provider.resolveWebviewView(b);
+  const configs = v => v.got.filter(m => m.type === 'config');
+  await provider.sendConfig();
+  ok(configs(a).length === 1 && configs(b).length === 1, 'the settings reach every open panel: ' + configs(a).length + '/' + configs(b).length);
+  settings.composerButton = false;
+  a.got.length = 0;
+  await a.send({ type: 'composer', value: true });         // the confirm box is cancelled (stub returns nothing)
+  await sleep(400);
+  ok(configs(a).length === 1 && configs(a)[0].cfg.composer === false, 'cancel the confirm box: the tick goes back off');
+  settings.script = path.join(tmp, 'nothing.js');
+  settings.python = path.join(tmp, 'no-such-python');
+  a.got.length = 0; b.got.length = 0;
+  await provider.sendConfig();
+  ok([a, b].every(v => v.got.some(m => m.type === 'error' && m.text)), 'settings cannot be read: every panel is told why');
+  let JSDOM = null;
+  try { ({ JSDOM } = require('jsdom')); } catch { console.log('(jsdom not installed: panel page check skipped)'); }
+  if (JSDOM) {
+    const dom = new JSDOM(T.panelHtml(), { runScripts: 'dangerously', beforeParse: w => { w.acquireVsCodeApi = () => ({ postMessage() {} }); } });
+    dom.window.dispatchEvent(new dom.window.MessageEvent('message', { data: { type: 'error', text: 'Python <was> not found' } }));
+    const hint = dom.window.document.getElementById('provHint');
+    ok(hint.textContent === 'Python <was> not found', 'the panel shows that reason as plain text, not a bare "\u2026": ' + JSON.stringify(hint.textContent));
+    dom.window.close();
+  }
+
+  E.close();
+  await sleep(100);
+  Object.assign(process.env, saved);
+  for (const k of Object.keys(saved)) if (saved[k] === undefined) delete process.env[k];
+  fs.rmSync(tmp, { recursive: true, force: true });
+
+  // package.json: Cursor refuses "secondarySidebar" containers, so a view that
+  // names Claude Code's one lands in Explorer.
+  const views = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).contributes.views;
+  ok(!views['claude-sidebar-secondary'] && views['claude-sessions-sidebar'] && views['claude-sidebar'],
+    'views sit only in Claude Code activity bar containers: ' + Object.keys(views).join(', '));
+}
+
 // ------------------------------------------------------------ finding Claude Code, and the uninstall
 function partUninstall() {
   console.log('--- find-claude-code.js and uninstall.js');
@@ -994,6 +1145,7 @@ function partUninstall() {
     await partTwo();
     partThree();
     await partWindows();
+    await partUpdate();
     partUninstall();
   } catch (e) {
     fails++;

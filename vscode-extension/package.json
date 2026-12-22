@@ -106,14 +106,6 @@
           "when": "claude-code:doesNotSupportSecondarySidebar"
         }
       ],
-      "claude-sidebar-secondary": [
-        {
-          "type": "webview",
-          "id": "claudeReadAloud.panelSecondary",
-          "name": "Read Aloud",
-          "when": "!claude-code:doesNotSupportSecondarySidebar"
-        }
-      ],
       "claude-sessions-sidebar": [
         {
           "type": "webview",

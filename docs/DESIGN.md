@@ -91,7 +91,7 @@ Known traps:
   backdrops, theme styles or sounds.
 - An `Svg` with a `viewBox` and no width/height fills the row's width.
   Size the viewBox to the real width so text keeps its size:
-  `width = clamp(round(columns * 7.2), 280, 900)` px, where
+  `width = clamp(round(columns * 7.2), 280, 1600)` px, where
   `columns = cols(e.props.bodyColumns) ?? cols(e.viewport?.columns) ?? 60`
   and `cols(n)` is `n` when it is a number above 0, else undefined: a 0
   means "not measured yet", not "280 px".
@@ -295,7 +295,7 @@ export const STATE_COLOURS: Record<Phase | 'bad', string>
   planted at each finished segment's end.
 - Strip text: line 1 `Working · 2:14` (or `Thinking`, `Needs you · approve
   a step`, `Needs you · answer a question`, `Done · took 2:14 · 3 files
-  changed`, `Something went wrong · <errorText>`), right side chip
+  changed`, `Something went wrong` with `<errorText>` on line 2), right side chip
   `2 helpers` (only when > 0). Line 2 under the bar: `Task 4 of 7 ·
   Writing tests` or the step trail. Truncate long text with `…` by
   character budget (no text measurement available), at a whole word.
@@ -358,7 +358,17 @@ export const STATE_COLOURS: Record<Phase | 'bad', string>
   (`rgba(20,22,30,.72)`), 1 px border in the state colour at 60%, an outer
   glow (`filter: drop-shadow`) that breathes only while thinking/waiting
   (with `waitingSince`, only through the first minute of a wait).
-- Heights: strip ≈ 82 px (idle 50 px; more air between line 1, the bar and line 2 for reading); helper card ≈ 88 px; header ≈ 30 px.
+- Heights: strip 84 px, 94 px from 560 px wide (idle 50 px, 56 px wide); helper card 100 px; header 30 px.
+- Strip text: line 1 is 19 px and line 2 is 16 px from 560 px wide; 15.5 and 14 px when narrower. Quiet greys keep 4.5:1 on the brightest part of the glass.
+- Error: line 1 is only `Something went wrong`; line 2 is always the reason, in light red.
+- Done, waiting or error with no task list and nothing better to say: line 2 is a quiet recap of only the steps reached, `Think → Run → Reply`.
+- Thinking or waiting with no task list (and an error before the first step): **one** track with a soft tip at the furthest step, not five pieces.
+- Glass depth: a 1 px lit rim inside the top edge, a faint night-blue corner bottom right, a gloss on the finished bar parts with very faint constellations inside (none on error). All still.
+- Border light (`beam`): thinking and working only. A soft ellipse goes round the card once in 8 s (12 s from 560 px wide), masked to the border line, moved by `transform` only.
+- Comet (`gact`, `sp0..2`): the current task's piece has a soft tail and a bright head; while working, three small star sparks drift off the head over the empty track, on the shimmer's 1.8 s beat.
+- Done (inside the same 1.6 s as the hop): `sweep`, one light across the bar in 0.6 s; `burst`, gold rays behind the crown, 0.9 s, 8% past, then gone. A soft gold glow stays, still.
+- Done helper card: the tick draws itself once (`tick`, 0.4 s) when the card is drawn within 0.7 s of the helper's end. Drawn later, it is a still picture. A running card's bar ends in a still comet head in the crab's colour.
+- With reduced motion the light, sparks, sweep and burst are not drawn at all (their own opacity is 0).
 - Every loop (crab legs, sway, shimmer, thought dots, breathing glow) takes
   `animation-delay: -(elapsed % period)s`, so a redraw continues the cycle.
   The Done hop and confetti play only within 1.6 s of the turn's end; the
@@ -368,7 +378,7 @@ export const STATE_COLOURS: Record<Phase | 'bad', string>
   contains `animation:` at 30 frames a second, even when nothing moves. So
   art emits only the animation rules a picture uses: a still picture
   (idle, done after the hop, error, stopped, a wait past one minute, every
-  helper card) has no `animation:` at all.
+  helper card except a done one in its first 0.7 s) has no `animation:` at all.
   Text that reads like a CSS declaration ("animation: x" in an error
   message) gets an invisible word joiner (U+2060), so words alone never
   make a still picture count as moving. The panel's test, for reference:

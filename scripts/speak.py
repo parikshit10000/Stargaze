@@ -6,7 +6,7 @@
   speak.py --transcript FILE    …from one specific session transcript
   speak.py --text "…"           speak the given text
   speak.py --stdin              speak the text arriving on stdin
-  speak.py --stop               stop playback
+  speak.py --stop               stop playback and forget what is waiting
   speak.py --detach             re-launch detached, return immediately
   speak.py --hook               Stop-hook mode: exit fast unless auto_read is on
   speak.py --status             show current configuration
@@ -27,6 +27,11 @@ Design notes, learned the hard way before this was a plugin:
 * SPEECHIFY'S WAV NEEDS ITS HEADER FIXED. It arrives with the RIFF/data sizes
   set to 0xFFFFFFFF (a streaming placeholder); some players then play the
   header bytes as audio — it sounds like a burst of static.
+* AUTO-READS WAIT THEIR TURN. Two chats can finish while one is being read.
+  The hook captures each reply's text at once into a queue file, and one
+  "drain" worker plays them in order, each in a child process: a click may
+  kill the reading without killing the queue. A click cuts in; only a
+  deliberate --stop empties the queue.
 * HOOK MODE MUST BE HARMLESS. It reads the exact transcript path from stdin
   (never guesses), spawns itself detached, and exits 0 no matter what —
   a TTS failure must never break Claude's own flow.
@@ -34,6 +39,7 @@ Design notes, learned the hard way before this was a plugin:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import pathlib
@@ -68,6 +74,18 @@ PART_GLOB = "claude-read-aloud-*-*.*"      # audio and word timings, any reading
 # How buttons talk to a reading that is already running: one word in a file
 # (pause, resume, toggle, back, forward). Signals cannot do this on Windows.
 CMDFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.cmd"
+# Auto-reads waiting their turn: a JSON list of
+# {"text", "session_id", "label", "ts"}, oldest first. Names here must not match
+# PART_GLOB, or the scratch-audio sweep would delete them.
+QUEUEFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud-queue.json"
+QUEUELOCK = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.queue.lock"
+DRAINFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.drain.pid"
+LASTCHATFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.lastchat"
+QUEUE_MAX = 5
+QUEUE_MAX_AGE = 15 * 60
+DRAIN_POLL = 0.5
+DRAIN_SETTLE = 1.5          # free this long before the next item: a click stops, then starts
+EXIT_BUSY = 4               # a queued child found another reading in the way
 
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
@@ -176,17 +194,95 @@ def last_reply(path: pathlib.Path) -> str:
     return text
 
 
+# A file or folder named in a reply: worth seeing, never worth hearing.
+# "scripts/speak.py:1211", "C:\Users\x\a.json", "~/.claude/x", "register.tsx",
+# "docs/WHY.md". A dotted word needs a known file ending, so "e.g." and
+# "2.1.354" stay; a path needs a slash between two names.
+_EXT = (r"(?:py|pyw|js|mjs|cjs|jsx|ts|tsx|json|jsonl|md|mdx|txt|log|ya?ml|toml|ini|cfg|"
+        r"html?|css|scss|sh|ps1|bat|cmd|exe|dll|vsix|png|jpe?g|gif|svg|webp|pdf|csv|"
+        r"lock|env|sql|go|rs|java|kt|rb|php|c|h|cpp|hpp|cs|swift|wav|mp3|zip|d\.ts|"
+        r"docx?|xlsx?|pptx?|mp4|mov|webm|mkv|m4a|ogg|ico|avif|ttf|woff2?|ipynb|xml|"
+        r"gz|tar|7z|vue|svelte|bak|tmp)")
+_PATHLIKE = re.compile(
+    r"(?<![\w@])(?:"
+    # C:\… or C:/…, through folder names with spaces ("My Documents\")
+    r"[A-Za-z]:[\\/](?:[^\s\\/,;()]+(?: [^\s\\/,;()]+){0,3}[\\/])*[^\s,;)\]]*"
+    r"|~[\\/][\w.@+-]{1,120}(?:[\\/][\w.@+-]{1,120})*[\\/]?"            # ~/x, ~/x/y
+    r"|[\\/][\w.@+-]{1,120}(?:[\\/][\w.@+-]{1,120})+[\\/]?"             # /c/x (not /speak)
+    r"|[\w.@+-]{1,120}(?:[\\/][\w.@+-]{1,120}){2,}[\\/]?"               # a/b/c (not and/or)
+    r"|[\w.@+-]{1,120}[\\/][\w.@+-]{0,120}\." + _EXT + r"\b"            # docs/WHY.md
+    r"|[\w.@+-]{1,120}[\\/](?![\w.@+-])"                         # vscode-extension/
+    r"|[\w@+-][\w.@+-]{0,120}\." + _EXT + r"\b"                  # name.ext
+    r")(?::\d+(?:[-:]\d+)?)?(?:#L\d+(?:-L?\d+)?)?")         # :line, :line-line, #L12
+
+
+# Folders that make "src/components/Button" a path; "yes/no/maybe" is not one.
+_ROOTS = {"src", "docs", "test", "tests", "scripts", "lib", "app", "apps", "dist", "build",
+          "public", "node_modules", "packages", "hooks", "mods", "tools", "assets", "components"}
+
+
+def _is_file(s: str) -> bool:
+    """Does text shaped like a path really name one? Dates (22/12/2026), prices
+    ($5/month/user), word lists and product names (Node.js) do not."""
+    if re.fullmatch(r"(?:[A-Z]\w*|p5)\.js", s):
+        return False
+    if re.match(r"[A-Za-z]:[\\/]|~?[\\/]", s) or re.search(r"\." + _EXT + r"\b", s):
+        return True
+    if re.fullmatch(r"[\w.@+-]+[\\/]", s):
+        return True
+    parts = [x for x in re.split(r"[\\/]", s) if x]
+    return parts[0].lower() in _ROOTS or any(
+        re.search(r"[A-Za-z]", x) and re.search(r"[._-]", x.rstrip("."))
+        for x in parts)
+
+
+def _is_pathlike(s: str) -> bool:
+    s = s.strip()
+    if re.match(r"[A-Za-z]:[\\/]|~[\\/]", s) and not re.search(r"\s-", s):
+        return True                              # a whole span, spaces and all
+    return bool(_PATHLIKE.fullmatch(s)) and _is_file(s)
+
+
+def drop_paths(s: str) -> str:
+    """Take file names and paths out of prose, then tidy the hole they leave."""
+    s = _PATHLIKE.sub(lambda m: "\x00" if _is_file(m.group(0)) else m.group(0), s)
+    # "The notes are in X." would end on nothing: say "in a file" there.
+    s = re.sub(r"\b(is|are|was|were|lives?|sits?)\s+(in|at|inside|under)\s+\x00",
+               r"\1 \2 a file", s, flags=re.I)
+    # "evidence from X shows" / "is in X." / "the X folder": the little word
+    # pointing at the path goes with it.
+    s = re.sub(r"\b(?:in|at|from|to|see|under|inside|into|on|of|by|via|with)\s+\x00",
+               "\x00", s, flags=re.I)
+    s = re.sub(r"\(\s*(?:\x00[\s,;]*)+\)", " ", s)       # "(X, Y)"
+    s = re.sub(r"\x00(?:\s*(?:,|and|or)\s*\x00)+", "\x00", s)   # "X, Y and Z"
+    s = s.replace("\x00", " ")
+    s = re.sub(r"\[\s*\]", " ", s)
+    s = re.sub(r"(?:\s*,\s*){2,}", ", ", s)              # "a, , b"
+    for _ in range(3):                                    # "files: , ." -> "files."
+        s = re.sub(r"[ \t]+([.,;:!?)])(?=\s|$)", r"\1", s)
+        s = re.sub(r"[,;:][ \t]*([.,;:!?])", r"\1", s)
+        s = re.sub(r"\([ \t]*\)", "", s)
+    # "`speak.py`: reads text" -> "reads text"
+    return re.sub(r"^([ \t]*(?:\d+\.)?)[ \t]*[:\u2013\u2014-][ \t]+", r"\1 ", s, flags=re.M)
+
+
 def spoken_form(md: str, max_chars: int) -> str:
     """Markdown reads terribly aloud — strip everything that is not prose."""
     s = re.sub(r"```.*?```", " (code omitted) ", md, flags=re.S)
-    s = re.sub(r"`([^`]*)`", r"\1", s)
+    # Inline code: a file or path goes; anything else is read as words.
+    s = re.sub(r"`([^`]*)`", lambda m: "\x00" if _is_pathlike(m.group(1)) else m.group(1), s)
     s = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", s)
-    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)      # keep link text, drop URL
+    # A link: keep its words, drop the URL; a link whose words ARE a path goes.
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)",
+               lambda m: "\x00" if _is_pathlike(m.group(1)) else m.group(1), s)
+    s = re.sub(r"https?://\S+", " link ", s)
     s = re.sub(r"^\s*\|.*\|\s*$", " ", s, flags=re.M)   # tables
     s = re.sub(r"^[ \t]*[-*+]\s+", "", s, flags=re.M)   # bullets
     s = re.sub(r"^#{1,6}\s*", "", s, flags=re.M)        # headings
+    s = re.sub(r"[*#>]+", "", s)                         # marks, before the holes are tidied
+    s = drop_paths(s)
+    s = re.sub(r"(?<=[^\W_])_(?=[^\W_])", " ", s)    # auto_read -> auto read
     s = re.sub(r"[*_>#`]+", "", s)
-    s = re.sub(r"https?://\S+", " link ", s)
     s = re.sub(r"\s+", " ", s).strip()
     if len(s) > max_chars:
         cut = s[:max_chars]
@@ -503,7 +599,9 @@ def set_state(state: str | None, **extra) -> None:
             STATEFILE.unlink(missing_ok=True)
             return
         tmp = STATEFILE.with_suffix(".state.tmp")
-        tmp.write_text(json.dumps({"state": state, "pid": os.getpid(), **extra}))
+        tmp.write_text(json.dumps({"state": state, "pid": os.getpid(),
+                                   "queue_waiting": len(read_queue()),
+                                   "head": _HEAD, **extra}))
         for _ in range(5):                       # a reader may have it open this instant
             try:
                 os.replace(tmp, STATEFILE)
@@ -1194,6 +1292,259 @@ def _play_chunked_win(chunks: list, cfg: dict, synth) -> None:
     finally:
         mci.close()
 
+# ------------------------------------------------------- the queue for auto-reads
+
+
+@contextlib.contextmanager
+def queue_lock():
+    """One writer at a time: two chats' hooks can fire in the same instant."""
+    deadline = time.time() + 8
+    while True:
+        try:
+            os.close(os.open(QUEUELOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except OSError:                          # held (Windows may say "denied")
+            if time.time() > deadline:
+                raise
+            try:
+                if time.time() - QUEUELOCK.stat().st_mtime > 5:
+                    QUEUELOCK.unlink()           # its holder died
+            except OSError:
+                pass
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        QUEUELOCK.unlink(missing_ok=True)
+
+
+def read_queue(expire: bool = False) -> list:
+    """What is waiting, oldest first.
+
+    expire leaves out what was abandoned long ago (no worker came for it). Not
+    used while a worker plays: waiting behind long replies is not abandonment.
+    """
+    for _ in range(5):                           # may be mid-replace on Windows
+        try:
+            items = json.loads(QUEUEFILE.read_text(encoding="utf-8"))
+            cutoff = time.time() - QUEUE_MAX_AGE if expire else 0
+            return [i for i in items if i["ts"] >= cutoff and i["text"]]
+        except FileNotFoundError:
+            break
+        except OSError:
+            time.sleep(0.01)
+        except (ValueError, TypeError, KeyError):
+            break
+    return []
+
+
+def write_queue(items: list) -> None:
+    """Replace the queue file in one step. Call with queue_lock() held."""
+    tmp = QUEUEFILE.with_name(f"{QUEUEFILE.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(items), encoding="utf-8")
+    for _ in range(20):                          # a reader may have it open this instant
+        try:
+            os.replace(tmp, QUEUEFILE)
+            return
+        except OSError:
+            time.sleep(0.01)
+    os.replace(tmp, QUEUEFILE)
+
+
+def enqueue(text: str, session_id: str, label: str) -> bool:
+    """Add a reply to the queue; False when the queue is already full."""
+    with queue_lock():
+        items = read_queue(expire=not drain_alive())
+        if len(items) >= QUEUE_MAX:
+            return False
+        items.append({"text": text, "session_id": session_id, "label": label,
+                      "ts": time.time()})
+        write_queue(items)
+    return True
+
+
+TITLE_RE = re.compile(r'"(customTitle|aiTitle)"\s*:\s*"((?:[^"\\]|\\.){1,120})"')
+
+
+def chat_title(path: str) -> str:
+    """The chat's tab title (its name, else Claude's), from the transcript tail.
+
+    Transcripts run to tens of MB; the title line is rewritten as the chat
+    goes on, so the last 2 MB hold the current one. A name the user gave wins.
+    """
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 2_000_000))
+            tail = f.read().decode("utf-8", errors="replace")
+    except (OSError, TypeError):
+        return ""
+    found = {k: v for k, v in TITLE_RE.findall(tail)}   # last of each kind wins
+    raw = found.get("customTitle") or found.get("aiTitle") or ""
+    try:
+        raw = json.loads(f'"{raw}"')
+    except ValueError:
+        pass
+    # Spoken too, so no file names; no dots either: the panel finds where
+    # "From <chat>." ends by its first dot.
+    return re.sub(r"[-_.\s]+", " ", drop_paths(raw)).strip(" :,")[:40].strip()
+
+
+def chat_label(cwd: str, session_id: str, path: str = "") -> str:
+    """A few words that name a chat aloud: its tab title, else its folder,
+    else its session id. Two chats in one folder need the title to differ."""
+    title = chat_title(path) if path else ""
+    if title:
+        return title
+    folder = re.split(r"[/\\]", (cwd or "").rstrip("/\\"))[-1]
+    folder = re.sub(r"[-_.\s]+", " ", folder).strip(" :.")[:30].strip()
+    return folder or (f"chat {session_id[:4]}" if session_id else "another chat")
+
+
+def _pid_in(path: pathlib.Path) -> int:
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def _alive(pid: int) -> bool:
+    """Is this pid a running process of ours? Never os.kill(pid, 0) on Windows:
+    there, signal 0 is CTRL_C_EVENT."""
+    if pid <= 0:
+        return False
+    if not IS_WIN:
+        try:
+            os.kill(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32")
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k.OpenProcess(0x1000, False, pid)       # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD()
+        if not k.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
+            return False                             # 259: STILL_ACTIVE
+        name, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        if not k.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
+            return True
+        # A stale pid may since belong to a stranger (see _kill_tree_win).
+        return os.path.basename(name.value).lower().startswith("py")
+    finally:
+        k.CloseHandle(handle)
+
+
+def reader_busy() -> bool:
+    """Is some other process reading right now? A dead pid does not count."""
+    pid = _pid_in(PIDFILE)
+    return pid != os.getpid() and _alive(pid)
+
+
+def drain_alive() -> bool:
+    pid = _pid_in(DRAINFILE)
+    return pid != os.getpid() and _alive(pid)
+
+
+def play_queued(text: str) -> int:
+    """Read one queued item in a child process and wait for it to end."""
+    return subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "--queued"],
+        input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, **quiet_win()).returncode
+
+
+def drain() -> int:
+    """Play the queue, one item after whatever is being read, then exit."""
+    with queue_lock():
+        if drain_alive():
+            return 0
+        DRAINFILE.write_text(str(os.getpid()))
+        if QUEUEFILE.exists():
+            write_queue(read_queue(expire=True))
+    waited = False
+    while True:
+        free_since = None
+        while True:
+            if reader_busy():
+                waited, free_since = True, None
+            elif not waited:
+                break
+            else:
+                free_since = free_since or time.monotonic()
+                if time.monotonic() - free_since >= DRAIN_SETTLE:
+                    break
+            time.sleep(DRAIN_POLL)
+        with queue_lock():
+            items = read_queue()
+            if not items:
+                # Given up under the lock, so a hook adding right now either
+                # gets its item seen above or finds no drain and starts one.
+                DRAINFILE.unlink(missing_ok=True)
+                return 0
+            item = items.pop(0)
+            write_queue(items)
+        chat = item.get("session_id") or item.get("label", "")
+        try:
+            last = LASTCHATFILE.read_text(encoding="utf-8")
+        except OSError:
+            last = ""
+        text = item["text"]
+        if last and last != chat:
+            text = f"From {item.get('label') or 'another chat'}. {text}"
+        waited = True
+        if play_queued(text) == EXIT_BUSY:       # a click got there first
+            with queue_lock():
+                write_queue([item] + read_queue())
+        else:
+            LASTCHATFILE.write_text(chat, encoding="utf-8")
+
+
+def clear_queue() -> None:
+    try:
+        with queue_lock():
+            QUEUEFILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def user_stop() -> None:
+    """A deliberate stop: silence now, and nothing waiting comes after.
+
+    claim() uses stop() alone, so that a click cuts in and the queue survives.
+    """
+    clear_queue()
+    stop()
+    pid = _pid_in(DRAINFILE)
+    if pid != os.getpid() and _alive(pid):
+        # The tree, not just the worker: its child may not have claimed yet.
+        try:
+            if IS_WIN:
+                _kill_tree_win(pid)
+            else:
+                try:
+                    os.killpg(pid, signal.SIGTERM)   # detach() made it a group leader
+                except ProcessLookupError:
+                    os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    DRAINFILE.unlink(missing_ok=True)
+    # A chat that finished during the stop saw the old worker and started none.
+    if read_queue():
+        detach(["--drain"])
+
+
 # --------------------------------------------------------------------------- modes
 
 
@@ -1208,16 +1559,35 @@ def detach(argv: list[str]) -> None:
     subprocess.Popen([sys.executable, os.path.abspath(__file__), *argv], **kwargs)
 
 
+def _stdin_text() -> str:
+    """stdin as UTF-8, whatever code page Windows would have guessed."""
+    buf = getattr(sys.stdin, "buffer", None)
+    return buf.read().decode("utf-8", errors="replace") if buf else sys.stdin.read()
+
+
 def hook_mode() -> int:
     """Stop-hook entry: exit fast and NEVER fail — Claude's flow comes first."""
     try:
-        event = json.loads(sys.stdin.read() or "{}")
-        mode = load_config().get("auto_read")
+        event = json.loads(_stdin_text() or "{}")
+        cfg = load_config()
+        mode = cfg.get("auto_read")
         if not mode:
             return 0
+        # Captured now: a reading that waits its turn must not pick up whatever
+        # this chat has said by then.
+        raw = event.get("last_assistant_message") or ""
         path = event.get("transcript_path", "")
-        if path and pathlib.Path(path).exists():
-            detach(["--transcript", path] + (["--first-lines"] if mode == "short" else []))
+        if not raw and path and pathlib.Path(path).exists():
+            raw = last_reply(pathlib.Path(path))
+        text = spoken_form(raw, int(cfg["max_chars"]))
+        if mode == "short":
+            text = first_lines(text, int(cfg.get("auto_sentences", 3)))
+        if not text:
+            return 0
+        session = str(event.get("session_id") or path)
+        enqueue(text, session, chat_label(event.get("cwd", ""), session, path))
+        if not drain_alive():                    # a spare one bows out by itself
+            detach(["--drain"])
     except Exception as e:                        # noqa: BLE001 — deliberate
         print(f"read-aloud hook: {e}", file=sys.stderr)
     return 0
@@ -1361,6 +1731,7 @@ def show_status(cfg: dict) -> None:
                             else "on — every reply is spoken" if auto else "off"))
     print(f"dictation : {'pause the reading when a microphone comes on' if cfg.get('pause_on_dictation', True) else 'keep reading'}")
     print(f"api keys  : " + "  ".join(f"{p}:{s}" for p, s in keys.items()))
+    print(f"queue     : {len(read_queue())} waiting")
 
 
 def main() -> int:
@@ -1374,6 +1745,8 @@ def main() -> int:
     ap.add_argument("--detach", action="store_true")
     ap.add_argument("--hook", action="store_true")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--drain", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--queued", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--setup", choices=["kokoro"],
                     help="one-time install of the free local neural voice")
     ap.add_argument("--voice",
@@ -1403,8 +1776,10 @@ def main() -> int:
     if args.hook:
         return hook_mode()
     if args.stop:
-        stop()
+        user_stop()
         return 0
+    if args.drain:
+        return drain()
     for word in ("pause", "resume", "toggle", "back", "forward"):
         if getattr(args, word):
             if not send_command(word):
@@ -1416,6 +1791,8 @@ def main() -> int:
         return setup_kokoro()
 
     cfg = load_config()
+    if args.queued:                                  # one item, for drain()
+        return EXIT_BUSY if reader_busy() else read_out(_stdin_text(), cfg)
     if args.get_config:
         vp, model, vb, runner = kokoro_paths()
         print(json.dumps({
@@ -1460,6 +1837,8 @@ def main() -> int:
     if args.auto:
         cfg["auto_read"] = "short" if args.auto == "short" else args.auto == "on"
         save_config(cfg)
+        if not cfg["auto_read"]:
+            clear_queue()                        # off means off for what waits, too
         print("auto-read " + ("short — the first lines of every reply will be spoken"
                               if args.auto == "short"
                               else "on — every reply will be spoken" if cfg["auto_read"] else "off"))
@@ -1505,6 +1884,19 @@ def main() -> int:
         print(text)
         return 0
 
+    return read_out(text, cfg)
+
+
+# The opening words of what this process reads, published with its state so a
+# panel can find WHICH message is being read and highlight that one, not just
+# the newest reply in whatever chat happens to be on screen.
+_HEAD = ""
+
+
+def read_out(text: str, cfg: dict) -> int:
+    """Speak prepared text now, cutting off whatever else is being read."""
+    global _HEAD
+    _HEAD = text[:300]
     # Claimed before the engine is built, not after: loading a 300MB model or
     # waiting on a cloud voice is exactly the window a second click lands in.
     claim()

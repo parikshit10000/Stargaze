@@ -30,7 +30,7 @@
       'color:var(--app-secondary-foreground,var(--vscode-foreground))}' +
     '.cra-plain:hover{color:var(--app-primary-foreground,var(--vscode-foreground));' +
       'background:var(--app-secondary-background,var(--vscode-toolbar-hoverBackground,rgba(128,128,128,.2)))}' +
-    '.cra-plain.cra-draft{width:auto;padding:0 8px;gap:5px;font:inherit;font-size:12px;white-space:nowrap}' +
+    '.cra-plain.cra-draft{width:auto;padding:0 8px;gap:5px;font:inherit;font-size:13px;white-space:nowrap}' +
     '.cra-btn:focus-visible{outline:2px solid var(--vscode-focusBorder,#4c9aff);outline-offset:-2px}' +
     '.cra-btn[data-state="loading"],.cra-btn[data-state="playing"],.cra-btn[data-state="paused"],' +
       '.cra-ctl{opacity:1 !important;color:var(--app-primary-foreground,var(--vscode-foreground))}' +
@@ -183,6 +183,85 @@
       }
     }
     return out;
+  }
+
+  // --- which message is being read
+  //
+  // A reading this tab did not start (auto-read, the queue, another tab) may
+  // not be in this chat at all. The reader says its opening words (`head`);
+  // only a reply that holds them is marked. No match: mark nothing.
+
+  // The words speech adds that the page does not show.
+  function spokenWords(head) {
+    var text = String(head).replace(/\(code omitted\)/g, ' ').replace(/(^|\s)link(?=$|[\s.,;:!?)])/g, ' ');
+    var out = text.split(/[\s_]+/).map(norm).filter(Boolean);
+    if (String(head).length >= 300 && out.length < 12) out.pop();     // cut mid-word
+    return out.slice(0, 12);
+  }
+
+  // One reply's words as they would be heard: file names split at "_", code
+  // blocks and tables left out, as speech leaves them out.
+  function pageWords(node) {
+    var out = [];
+    tokensOf(node).forEach(function (t) {
+      if (t.node.parentElement.closest('pre,table')) return;
+      t.node.nodeValue.slice(t.s, t.e).split('_').forEach(function (part) {
+        var n = norm(part);
+        if (n) out.push(n);
+      });
+    });
+    return out;
+  }
+
+  // Are `want` in `have`, in order? Page words may be skipped (speech drops
+  // file names), but not a whole page of them. Very short openings ("Done.")
+  // turn up anywhere, so those must be exactly how the reply begins.
+  function holds(have, want) {
+    if (want.length < 4) return want.every(function (w, i) { return have[i] === w; });
+    for (var start = have.indexOf(want[0]); start >= 0; start = have.indexOf(want[0], start + 1)) {
+      var at = start, i = 1;
+      for (; i < want.length; i++) {
+        var next = have.indexOf(want[i], at + 1);
+        if (next < 0 || next - at > 40) break;
+        at = next;
+      }
+      if (i === want.length) return true;
+    }
+    return false;
+  }
+
+  function replyFor(head) {
+    if (!head) return null;
+    var nodes = document.querySelectorAll('[data-testid="assistant-message"]');
+    // A queued reply from another chat is announced first: "From <chat>. ".
+    var tries = [head, head.replace(/^From [^.]{1,40}\. /, '')];
+    for (var t = 0; t < tries.length; t++) {
+      var want = spokenWords(tries[t]);
+      if (!want.length) continue;
+      for (var i = nodes.length - 1; i >= 0; i--) {
+        if (holds(pageWords(nodes[i]), want)) return nodes[i];
+      }
+    }
+    return null;
+  }
+
+  function retarget(head) {
+    follow(replyFor(head), null, true);
+    hl.head = head;
+    hl.adopted = true;
+    hl.matchedAt = Date.now();
+  }
+
+  // Keep the mark on the message being read. A reading this tab started knows
+  // its own text; the first opening words seen are its own. If they change,
+  // another reading has taken over (the queue, another tab): match again.
+  function checkTarget(head) {
+    var said = typeof head === 'string' && head ? head : null;
+    if (!said) return;
+    if (hl.head === undefined) { hl.head = said; return; }
+    if (hl.head !== said) { retarget(said); return; }
+    // Not found yet, or the panel rebuilt it: look again, once a second.
+    if (hl.adopted && !(hl.root && hl.root.isConnected) && Date.now() - hl.matchedAt > 1000) retarget(said);
   }
 
   function follow(root, range, cold) {
@@ -437,6 +516,7 @@
         if (active && settled) paintAll(j.state);
         syncControls();
         if (hl && settled) {
+          checkTarget(j.head);
           hl.state = j.state;
           if (typeof j.t0 === 'number') hl.t0 = j.t0;
           if (typeof j.pos === 'number') hl.pos = j.pos;
@@ -527,13 +607,13 @@
   }
 
   // A reading this page did not start (a hotkey, the status bar, auto-read):
-  // show it on the composer button and follow along in the newest reply.
+  // show it on the composer button, and follow along only in the reply it reads.
   function adopt(b, j) {
     if (active || !b || !b.isConnected) return;
     active = b;
     startedAt = 0;
     paintAll(j.state);
-    follow(lastReplyNode(b), null, true);
+    retarget(typeof j.head === 'string' && j.head ? j.head : null);
     watch();
   }
 

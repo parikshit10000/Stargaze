@@ -26,6 +26,18 @@ const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) fails++
 const cssRules = sheet => [...sheet.cssRules].flatMap(r => (r.media && r.cssRules ? [...r.cssRules] : [r])).filter(r => r.selectorText != null);
 // The rules that reach this element (a selector jsdom cannot test counts as no match).
 const reaching = (el, sheet) => cssRules(sheet).filter(r => { try { return el.matches(r.selectorText); } catch (e) { return false; } });
+// Some jsdom versions keep only the `animation` shorthand: read the parts from it.
+const anim = (style, prop) => {
+  const own = style.getPropertyValue(prop);
+  if (own) return own;
+  const words = style.getPropertyValue('animation').trim().match(/[^\s(]+(?:\([^)]*\))?/g) || [];
+  if (!words.length) return '';
+  if (prop === 'animation-duration') return words.find(x => /^[\d.]+m?s$/.test(x)) || '';
+  if (prop === 'animation-iteration-count') return words.includes('infinite') ? 'infinite' : '1';
+  if (prop === 'animation-timing-function') return words.find(x => /^(ease|linear|cubic|steps)/.test(x)) || 'ease';
+  if (prop === 'animation-direction') return words.find(x => /alternate|reverse/.test(x)) || 'normal';
+  return words[0];
+};
 const secs = v => { const m = /^(-?[\d.]+)(m?s)$/.exec(String(v).trim()); return m ? +m[1] / (m[2] === 'ms' ? 1000 : 1) : NaN; };
 // A breath's curve: slow at both ends and the same up as down, like a sine.
 // CSS ease-in-out is cubic-bezier(.42,0,.58,1); a true sine is about (.37,0,.63,1).
@@ -37,12 +49,12 @@ const sineLike = c => {
 // One loop as a breath: the time for a full rise and fall, its curve, and
 // whether it ends where it starts (round-trip keyframes, or back and forth).
 const breath = (r, sheet) => {
-  const s = r.style, name = s.getPropertyValue('animation-name');
+  const s = r.style, name = anim(s, 'animation-name');
   const kf = [...sheet.cssRules].find(k => k.name === name && k.cssRules);
   const keys = f => f.keyText.split(',').map(x => x.trim());
   const there = !!kf && [...kf.cssRules].some(f => keys(f).includes('0%') && keys(f).includes('100%'));
-  const back = /alternate/.test(s.getPropertyValue('animation-direction'));
-  return { s: secs(s.getPropertyValue('animation-duration')) * (back && !there ? 2 : 1), curve: s.getPropertyValue('animation-timing-function'), smooth: there || back };
+  const back = /alternate/.test(anim(s, 'animation-direction'));
+  return { s: secs(anim(s, 'animation-duration')) * (back && !there ? 2 : 1), curve: anim(s, 'animation-timing-function'), smooth: there || back };
 };
 
 const PAGE = `<body class="__THEME__"><div id="root">
@@ -77,6 +89,8 @@ function boot(opts) {
   const key = (target, type, fn, o) => [target === w ? 'window' : target === w.document ? 'document' : 'other', type, !!(o === true || (o && o.capture))];
   const add = w.EventTarget.prototype.addEventListener, rem = w.EventTarget.prototype.removeEventListener;
   w.EventTarget.prototype.addEventListener = function (type, fn, o) {
+    // jsdom itself listens for these on the document; sky.js never does.
+    if (this === w.document && /^mouse(over|out)$/.test(type)) return add.call(this, type, fn, o);
     const k = key(this, type, fn, o).join('|'); if (!t.listeners.has(k)) t.listeners.set(k, new Set());
     t.listeners.get(k).add(fn); return add.call(this, type, fn, o);
   };
@@ -89,6 +103,11 @@ function boot(opts) {
     observe(el) { this.els.push(el); } disconnect() { this.on = false; this.els = []; } };
   const mq = new w.EventTarget(); mq.matches = !!opts.reduce;
   w.matchMedia = q => (/reduce/.test(q) ? mq : Object.assign(new w.EventTarget(), { matches: false }));
+  // Canvas: jsdom has none, so a fake one that counts paints and keeps the pixels.
+  t.paints = [];
+  w.HTMLCanvasElement.prototype.getContext = opts.noCanvas ? () => null : function () {
+    return { createImageData: (cw, ch) => ({ width: cw, height: ch, data: new Uint8ClampedArray(cw * ch * 4) }), putImageData: im => t.paints.push(im) };
+  };
   // Layout: jsdom has none, so give the composer and strip real-looking boxes.
   w.innerHeight = 820; w.innerWidth = 420;
   t.formTop = 700;
@@ -154,14 +173,49 @@ function boot(opts) {
     const op = s => +p.$('#cra-sky ' + s).style.opacity;
     ok(op('.cra-milky') === 0 && op('.cra-warm') === 0 && op('.cra-red') === 0, '40%: no Milky Way, no tints');
     p.t.state = payload({ contextPct: 70 }); await sleep(1100);
-    ok(op('.cra-milky') > 0 && op('.cra-milky') < 0.1 && op('.cra-warm') === 0, '70%: a faint Milky Way');
+    ok(op('.cra-milky') > 0.1 && op('.cra-milky') < 0.2 && op('.cra-warm') === 0, '70%: a faint Milky Way');
     p.t.state = payload({ contextPct: 90 }); await sleep(1100);
     ok(op('.cra-warm') > 0 && op('.cra-red') === 0, '90%: warm tint, not red');
     p.t.state = payload({ contextPct: 100 }); await sleep(1100);
     ok(op('.cra-red') === 1 && Math.abs(op('.cra-milky') - 0.28) < 0.001, '100%: red tint, Milky Way at .28');
     p.t.config = Object.assign({}, p.t.config, { dim: 50 }); await sleep(1100);
     ok(+p.$('#cra-sky').style.opacity === 0.5, 'dim 50 halves the layer');
+    ok(+p.$('#cra-deep').style.opacity === 0.5, 'and the deep navy under it');
     p.close();
+  }
+
+  // ---------------------------------------------------------------- the deep, the nebula, star sizes
+  {
+    const p = boot(); await sleep(80);
+    const svg = () => decodeURIComponent(p.$$('#cra-sky .cra-stars:not(.cra-out)').pop().style.backgroundImage);
+    const group = id => svg().split('<g id="' + id + '">')[1].split('</g>')[0];
+    const deep = p.$('#cra-deep'), css = p.$('#cra-sky style').textContent;
+    ok(deep && deep.getAttribute('aria-hidden') === 'true' && deep.style.bottom === '120px' && /#cra-deep\{[^}]*pointer-events:none[^}]*mix-blend-mode:difference/.test(css),
+      'the deep: click-through, aria-hidden, ends at the composer top (the context wheel is not under it)');
+    ok(p.t.paints.length === 2, 'nebula and Milky Way are painted once: ' + p.t.paints.length);
+    const [neb, mil] = p.t.paints;
+    const max = im => im.data.reduce((m, v, i) => (i % 4 === 3 ? m : Math.max(m, v)), 0);
+    ok(max(neb) > 20 && max(neb) <= 80, 'nebula: there, and low contrast (brightest channel ' + max(neb) + ' of 255)');
+    ok(max(mil) * 0.28 <= 70, 'Milky Way at its fullest adds at most 70 of 255 (' + Math.round(max(mil) * 0.28) + ')');
+    const last = neb.data.slice((neb.height - 1) * neb.width * 4);
+    ok(last.every((v, i) => i % 4 === 3 || v <= 2), 'the nebula fades out above the composer: no hard edge');
+    const s10 = group('s'), f10 = group('f');
+    p.t.state = payload({ contextPct: 60 }); await sleep(1100);
+    ok(p.t.paints.length === 2, 'a fuller chat does not repaint the clouds');
+    ok(group('s').startsWith(s10), 'fuller chat: every old star stays exactly where it was');
+    const dots = f => (f.match(/M/g) || []).length;
+    ok(dots(group('f')) > dots(f10) && dots(f10) > 0, 'far stars grow with the fill too (' + dots(f10) + ' -> ' + dots(group('f')) + ')');
+    const rs = [...group('s').matchAll(/ r="([\d.]+)"/g)].map(m => +m[1]);
+    const big = rs.filter(r => r >= 1.2).length, small = rs.filter(r => r <= 0.7).length;
+    ok(big > 0 && small > big * 5 && rs.length > big + small, 'three sizes, most of them small (' + small + ' small, ' + (rs.length - big - small) + ' medium, ' + big + ' bright)');
+    ok((group('h').match(/<circle/g) || []).length === big, 'only the bright ones have a halo');
+    ok(!/filter:blur/.test(css.replace(/#cra-sky \.cra-aurora\{[^}]*\}/, '')), 'no filter on anything that stays (only the 4 s aurora)');
+    p.w.document.body.className = 'vscode-light'; await sleep(80);
+    ok(!p.$('#cra-deep') && !p.$('#cra-sky'), 'light theme: the deep goes with the sky');
+    p.close();
+    const q = boot({ noCanvas: true }); await sleep(80);
+    ok(!!q.$('#cra-sky') && q.stars() === 40, 'no canvas: the stars still show');
+    q.close();
   }
 
   // ---------------------------------------------------------------- warm tint and Milky Way hold still
@@ -173,8 +227,8 @@ function boot(opts) {
     for (const [cls, what] of [['.cra-warm', 'warm tint'], ['.cra-milky', 'Milky Way']]) {
       const el = p.$('#cra-sky ' + cls);
       const hit = reaching(el, sheet);
-      const moves = hit.map(r => r.style.getPropertyValue('animation-name')).filter(n => n && n !== 'none');
-      const fades = hit.map(r => r.style.getPropertyValue('transition-property')).filter(x => x && x !== 'none');
+      const moves = hit.map(r => anim(r.style, 'animation-name')).filter(n => n && n !== 'none');
+      const fades = hit.map(r => r.style.getPropertyValue('transition-property') || r.style.getPropertyValue('transition').split(' ')[0]).filter(x => x && x !== 'none');
       ok(+el.style.opacity > 0 && moves.length === 0 && !el.style.animationName && fades.length > 0 && fades.every(x => x === 'opacity'),
         what + ': no loop, only a one-time fade (animation ' + (moves.join() || 'none') + ', fade ' + fades.join() + ')');
     }
@@ -491,15 +545,15 @@ function boot(opts) {
     ok(cons().length === 3 && cons().every(c => c.classList.contains('cra-run')), '3 running helpers: 3 pulsing constellations');
     // The pulse is a breath: 3-4 s on a sine-like curve (DESIGN.md motion rules).
     const sheet = p.$('#cra-sky style').sheet;
-    const loops = reaching(cons()[0], sheet).filter(r => r.style.getPropertyValue('animation-iteration-count') === 'infinite');
+    const loops = reaching(cons()[0], sheet).filter(r => anim(r.style, 'animation-iteration-count') === 'infinite');
     const pb = loops.length === 1 ? breath(loops[0], sheet) : { s: NaN, curve: '', smooth: false };
     ok(pb.s >= 3 && pb.s <= 4 && sineLike(pb.curve) && pb.smooth,
       'helper pulse: one slow breath every 3-4 s, slow at both ends (' + pb.s + ' s, ' + pb.curve + ')');
-    const forever = cssRules(sheet).filter(r => r.style.getPropertyValue('animation-iteration-count') === 'infinite')
-      .map(r => r.style.getPropertyValue('animation-name'));
+    const forever = cssRules(sheet).filter(r => anim(r.style, 'animation-iteration-count') === 'infinite')
+      .map(r => anim(r.style, 'animation-name'));
     ok(forever.join() === 'cra-pulse', 'the helper pulse is the only endless loop in the sky: ' + forever.join());
     // One cue at a time: while the strip moves (working here) the stars hold a steady glow.
-    const holds = () => reaching(cons()[0], sheet).some(r => r.style.getPropertyValue('animation-name') === 'none' && /data-phase=/.test(r.selectorText));
+    const holds = () => reaching(cons()[0], sheet).some(r => anim(r.style, 'animation-name') === 'none' && /data-phase=/.test(r.selectorText));
     ok(holds(), 'helper stars hold still while the strip itself moves (working)');
     p.t.state = payload({ phase: 'idle', helpers: [H('a', 'running'), H('b', 'running'), H('c', 'running')] }); await sleep(1100);
     ok(cons()[0].classList.contains('cra-run') && !holds(), 'strip still, helper still running: its stars breathe (the one thing moving)');
@@ -623,7 +677,7 @@ function boot(opts) {
     const input = p.$('#input'); input.dispatchEvent(new p.w.Event('input', { bubbles: true }));
     ok(p.t.timers.size > 0 && p.t.liveListeners() > 0, 'running: it has timers and listeners (' + p.t.timers.size + ', ' + p.t.liveListeners() + ')');
     p.t.poison = true; await sleep(1100);
-    ok(!p.$('#cra-sky'), 'a thrown error removes the layer');
+    ok(!p.$('#cra-sky') && !p.$('#cra-deep'), 'a thrown error removes the layer');
     const n = p.t.fetches.length; await sleep(2200);
     ok(p.t.fetches.length === n, 'and polling stops');
     ok(p.t.timers.size === 0, 'no timers left: ' + p.t.timers.size);

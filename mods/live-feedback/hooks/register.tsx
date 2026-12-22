@@ -424,7 +424,7 @@ const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.m
 /** The drawing's width in px: `bodyColumns`, else the viewport's columns, else 60; a 0 is "not measured yet". */
 function artWidth(bodyColumns: number | undefined, viewportColumns: number | undefined): number {
   const columns = cols(bodyColumns) ?? cols(viewportColumns) ?? 60
-  return clamp(Math.round(columns * 7.2), 280, 900)
+  return clamp(Math.round(columns * 7.2), 280, 1600)
 }
 
 function helperStatusOf(taskStatus: string, status: string): HelperStatus {
@@ -772,6 +772,28 @@ function makeRoom($: E$): void {
       })
   } catch {
     isMakingRoom = false
+  }
+}
+
+// ---- what the session already holds
+
+/** How full the chat is (percent), or null before the first reading. */
+async function readContextPct($: E$): Promise<number | null> {
+  try {
+    const c = (await $.session.usage()).context
+    if (typeof c.percent === 'number') return c.percent
+    return typeof c.tokens === 'number' && c.window > 0 ? Math.round((c.tokens / c.window) * 100) : null
+  } catch {
+    return null
+  }
+}
+
+/** True when the chat already has prompts (a resumed one). Unknown counts as no: the strip stays hidden. */
+async function hasHistory($: E$): Promise<boolean> {
+  try {
+    return (await $.session.turns()) > 0
+  } catch {
+    return false
   }
 }
 
@@ -1127,19 +1149,9 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     cwd = e.cwd
     sessionId = await $.session.id().catch(() => '')
-    let contextPct: number | null = null
-    try {
-      const usage = await $.session.usage()
-      const c = usage.context
-      contextPct =
-        typeof c.percent === 'number'
-          ? c.percent
-          : typeof c.tokens === 'number' && c.window > 0
-            ? Math.round((c.tokens / c.window) * 100)
-            : null
-    } catch {
-      // no reading yet
-    }
+    const contextPct = await readContextPct($)
+    // A resumed chat shows the Ready strip at once; a brand-new one stays hidden.
+    const resumed = await hasHistory($)
     cancelTimers()
     misses.clear()
     listTokens.clear()
@@ -1155,9 +1167,10 @@ export const register: Register = on => {
     compactAsk = undefined
     if (contextPct !== null && contextPct >= ROOM_PCT) await checkCompact($).catch(() => {})
     dropHelperAsk()
-    await update($, live, (): LiveState => ({ ...INITIAL, contextPct }))
+    await update($, live, (): LiveState => ({ ...INITIAL, contextPct, touched: resumed }))
     await update($, helpers, () => [])
     await update($, counts, () => ({ running: 0, total: 0 }))
+    if (resumed) dozeLater($, 0)
     try {
       await $.command.register({ name: 'helpers', description: 'Show the Helpers pane: the subagents Claude has sent out' })
     } catch {
@@ -1198,6 +1211,35 @@ export const register: Register = on => {
         // a reset is a nicety
       }
       sessionId = ''
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // /resume and /branch swap the chat inside this process: no session.start
+  // comes, and Claude Code has reset $.state. Take up the new chat here.
+  on('classic.SessionStart', { source: ['resume', 'fork'] }, async ($, e, next) => {
+    try {
+      sessionId = '' // the next post reads the new chat's id
+      owedLeft = OWED_MAX // session.end stopped the catch-ups
+      misses.clear()
+      named.clear()
+      listTokens.clear()
+      autoClosed.clear()
+      freshNext = false
+      helperDoneAt = 0
+      dropHelperAsk()
+      const contextPct = await readContextPct($)
+      if (contextPct !== null && contextPct >= ROOM_PCT) await checkCompact($).catch(() => {})
+      let turn: number | undefined
+      await update($, live, (s): LiveState => {
+        if (isActive(s.phase)) return s
+        turn = s.turn
+        return { ...s, contextPct: contextPct ?? s.contextPct, touched: true }
+      })
+      if (turn !== undefined) dozeLater($, turn)
+      await post($)
+    } catch {
+      // observe only
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -1428,7 +1470,7 @@ export const register: Register = on => {
           if (doneCount(tasks) > doneCount(s.tasks) && s.tasks !== null) taskEvent = 'task-done'
           out = { ...out, tasks: tasks.length > 0 ? tasks : null }
         }
-        if (tool === 'TaskUpdate' && typeof input.taskId === 'string' && s.tasks) {
+        if (isMain && tool === 'TaskUpdate' && typeof input.taskId === 'string' && s.tasks) {
           const id = input.taskId
           const status = input.status as string | undefined
           if (status === 'deleted') {
@@ -1471,7 +1513,7 @@ export const register: Register = on => {
         await update($, live, (s): LiveState => ({ ...s, errorText: text }))
         showError($, text)
         await post($)
-      } else if (ran.deny === undefined && TASK_TOOLS.has(tool)) {
+      } else if (isMain && ran.deny === undefined && TASK_TOOLS.has(tool)) {
         const result = ran.result as Record<string, unknown> | undefined
         if (tool === 'TaskCreate' && result && typeof result.task === 'object' && result.task !== null) {
           const task = result.task as { id?: string; subject?: string }

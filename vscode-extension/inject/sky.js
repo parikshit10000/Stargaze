@@ -9,8 +9,9 @@
  * cue at a time. See docs/DESIGN.md, "Part 4: the sky".
  *
  * Rules it keeps:
- * - Add, never replace. One layer of our own, `pointer-events: none` and
- *   `mix-blend-mode: screen` (screen only lightens, so text stays readable).
+ * - Add, never replace. Two layers of our own, both `pointer-events: none`:
+ *   the sky (`mix-blend-mode: screen`, it only lightens) and under it the deep
+ *   (`difference` with a near-black colour: grey turns navy, text stays).
  *   It only READS the panel: positions, theme classes, the textbox's input
  *   events (passive listeners).
  * - Fail quiet and stock: any error removes the layer and stops everything.
@@ -81,7 +82,8 @@
     watchers = [];
     try { var el = document.getElementById(LAYER_ID); if (el) el.remove(); } catch (e) {}
     try { dropFades(); } catch (e) {}
-    root = null;
+    try { if (deep) deep.remove(); } catch (e) {}
+    root = deep = null;
     parts = {};
     try { if (window.console && console.debug) console.debug('[claude-read-aloud] sky switched itself off:', err && err.message); } catch (e) {}
   }
@@ -111,16 +113,19 @@
 
   // ------------------------------------------------------------- the stars
 
-  // 320 stars, made once from a fixed seed: the same sky every time.
+  // 320 stars, made once from a fixed seed: the same sky every time. Three
+  // sizes, like real magnitudes: many small, some medium, a few bright ones
+  // with a soft halo. Colour temperature is subtle: white, blue-white, amber.
   var STARS = (function () {
     var r = mulberry32(SEED), out = [];
     for (var i = 0; i < STAR_TOTAL; i++) {
-      var x = r(), y = r(), k = r(), b = 0.35 + r() * 0.55, c = r();
+      var x = r(), y = r(), k = r(), b = r(), c = r();
+      var size = k < 0.70 ? 0 : k < 0.94 ? 1 : 2;
       out.push({
-        x: x, y: y,
-        d: k < 0.70 ? 1 : k < 0.94 ? 1.5 : 2.2,
-        b: b,
-        c: c < 0.76 ? '#EEF2FF' : c < 0.91 ? '#C8D5FF' : '#FFE7C9'
+        x: x, y: y, size: size,
+        d: size === 0 ? 1.1 + b * 0.3 : size === 1 ? 1.7 + b * 0.4 : 2.4 + b * 0.7,
+        b: size === 0 ? 0.42 + b * 0.33 : size === 1 ? 0.68 + b * 0.22 : 0.96,
+        c: c < 0.52 ? '#F1F4FF' : c < 0.82 ? '#BFD2FF' : c < 0.94 ? '#FFE9CF' : '#FFD0A6'
       });
     }
     return out;
@@ -128,43 +133,153 @@
 
   function starCount(pct) { return 14 + Math.round(pct * 2.6); }
 
-  // The Milky Way: a soft band rising to the right. Its dust stars are drawn in
-  // pixels along the same line the CSS band is rotated to.
-  var BAND = { cx: 0.5, cy: 0.36, deg: -24 };
+  // Faint far stars between the counted ones. Their number follows the fill
+  // and the panel's area, so a wide panel is not empty. Fixed order: a fuller
+  // chat only adds.
+  var FAR_TOTAL = 900;
+  var FAR = (function () {
+    var r = mulberry32(SEED + 2), out = [];
+    for (var i = 0; i < FAR_TOTAL; i++) out.push({ x: r(), y: r(), k: Math.floor(r() * r() * 4) });
+    return out;
+  })();
+  function farCount(n, w, h) {
+    var fill = clamp((n - 14) / 260, 0, 1);
+    return Math.min(FAR_TOTAL, Math.round(w * h / 2100 * (0.28 + 0.72 * fill)));
+  }
+
+  // The Milky Way: a soft band rising to the right, steeper in a tall panel.
+  // Its dust stars lie along the same line.
+  var BAND = { cx: 0.52, cy: 0.40 };
+  function bandAngle(w, h) { return -clamp(Math.atan2(h, w) * 0.85, 0.36, 1.0); }
+  function bandWidth(w, h) { return 0.10 * Math.sqrt(w * h); }
   var DUST = (function () {
     var r = mulberry32(SEED + 1), out = [];
-    for (var i = 0; i < 170; i++) {
+    for (var i = 0; i < 620; i++) {
       // Box-Muller: most dust near the middle of the band, a little outside it.
       var u = Math.max(1e-6, r()), v = r();
       var g = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
-      out.push({ t: r() * 2 - 1, p: g, b: 0.18 + r() * 0.34, d: r() < 0.85 ? 0.8 : 1.2 });
+      out.push({ t: r() * 2 - 1, p: g, k: Math.floor(r() * r() * 4) });
     }
     return out;
   })();
 
-  function dustCount(pct) { return pct < 65 ? 0 : Math.round(170 * clamp((pct - 65) / 35, 0, 1)); }
+  function dustCount(pct) { return pct < 65 ? 0 : Math.round(DUST.length * (0.25 + 0.75 * clamp((pct - 65) / 35, 0, 1))); }
+
+  // Many tiny dots as four paths, one per brightness: small and cheap to draw.
+  var TINY = [[0.8, 0.26], [0.9, 0.38], [1, 0.52], [1.1, 0.68]];
+  function tinyPaths(buckets, color) {
+    return buckets.map(function (b, k) {
+      return b.length ? '<path d="' + b.join('') + '" fill="none" stroke="' + color + '" stroke-linecap="round" stroke-width="' +
+        TINY[k][0] + '" stroke-opacity="' + TINY[k][1] + '"/>' : '';
+    }).join('');
+  }
 
   function starSvg(n, dust, w, h) {
+    var far = [[], [], [], []], fine = [[], [], [], []], halos = [], i;
     var out = ['<svg xmlns="http://www.w3.org/2000/svg" width="', w, '" height="', h,
-      '" viewBox="0 0 ', w, ' ', h, '"><g id="s">'];
-    for (var i = 0; i < n && i < STAR_TOTAL; i++) {
-      var s = STARS[i];
-      out.push('<circle cx="', (s.x * w).toFixed(1), '" cy="', (s.y * h).toFixed(1), '" r="', s.d / 2,
-        '" fill="', s.c, '" fill-opacity="', s.b.toFixed(2), '"',
-        s.d > 2 ? ' stroke="' + s.c + '" stroke-opacity=".10" stroke-width="2.6"' : '', '/>');
+      '" viewBox="0 0 ', w, ' ', h, '"><defs>',
+      '<radialGradient id="hb"><stop offset="0" stop-color="#A9C4FF" stop-opacity=".42"/><stop offset=".3" stop-color="#8FB0FF" stop-opacity=".13"/><stop offset="1" stop-color="#7C9CFF" stop-opacity="0"/></radialGradient>',
+      '<radialGradient id="hw"><stop offset="0" stop-color="#FFDDB8" stop-opacity=".40"/><stop offset=".3" stop-color="#FFC998" stop-opacity=".12"/><stop offset="1" stop-color="#FFB87C" stop-opacity="0"/></radialGradient>',
+      '</defs><g id="f">'];
+    for (i = 0; i < farCount(n, w, h); i++) {
+      var f = FAR[i];
+      far[f.k].push('M' + (f.x * w).toFixed(1) + ' ' + (f.y * h).toFixed(1) + 'h0');
     }
-    out.push('</g><g id="d">');
-    var a = BAND.deg * Math.PI / 180, ca = Math.cos(a), sa = Math.sin(a);
-    var cx = BAND.cx * w, cy = BAND.cy * h, half = 0.95 * Math.max(w, h), sig = 0.065 * h;
-    for (var j = 0; j < dust; j++) {
+    out.push(tinyPaths(far, '#CBD8FF'), '</g><g id="d">');
+    var a = bandAngle(w, h), ca = Math.cos(a), sa = Math.sin(a);
+    var cx = BAND.cx * w, cy = BAND.cy * h, half = 0.62 * Math.sqrt(w * w + h * h), sig = bandWidth(w, h) * 0.8;
+    for (var j = 0; j < dust && j < DUST.length; j++) {
       var d = DUST[j], t = d.t * half, p = d.p * sig;
       var x = cx + t * ca - p * sa, y = cy + t * sa + p * ca;
       if (x < 0 || y < 0 || x > w || y > h) continue;
-      out.push('<circle cx="', x.toFixed(1), '" cy="', y.toFixed(1), '" r="', d.d / 2,
-        '" fill="#DCE3FF" fill-opacity="', d.b.toFixed(2), '"/>');
+      fine[d.k].push('M' + x.toFixed(1) + ' ' + y.toFixed(1) + 'h0');
     }
-    out.push('</g></svg>');
-    return 'url("data:image/svg+xml,' + encodeURIComponent(out.join('')) + '")';
+    out.push(tinyPaths(fine, '#E3E4FF'), '</g><g id="s">');
+    for (i = 0; i < n && i < STAR_TOTAL; i++) {
+      var s = STARS[i], sx = (s.x * w).toFixed(1), sy = (s.y * h).toFixed(1);
+      out.push('<circle cx="', sx, '" cy="', sy, '" r="', (s.d / 2).toFixed(2),
+        '" fill="', s.c, '" fill-opacity="', s.b.toFixed(2), '"/>');
+      if (s.size === 2) {
+        halos.push('<circle cx="', sx, '" cy="', sy, '" r="', (s.d * 4.2).toFixed(1), '" fill="url(#',
+          s.c.slice(0, 3) === '#FF' ? 'hw' : 'hb', ')"/>');
+      }
+    }
+    out.push('</g><g id="h">', halos.join(''), '</g></svg>');
+    // Brackets too: encodeURIComponent leaves them, and the halos use url(#...).
+    return 'url("data:image/svg+xml,' + encodeURIComponent(out.join('')).replace(/\(/g, '%28').replace(/\)/g, '%29') + '")';
+  }
+
+  // ------------------------------------------------------------- the clouds
+
+  // Smooth seeded noise, 0..1, five octaves: the shape of the nebula.
+  var GRID = (function () {
+    var r = mulberry32(SEED + 3), g = [];
+    for (var i = 0; i < 4096; i++) g.push(r());
+    return g;
+  })();
+  function noise(x, y) {
+    var xi = Math.floor(x), yi = Math.floor(y), u = x - xi, v = y - yi;
+    u = u * u * (3 - 2 * u); v = v * v * (3 - 2 * v);
+    var a = (yi & 63) * 64, b = (yi + 1 & 63) * 64, c = xi & 63, d = xi + 1 & 63;
+    var top = GRID[a + c] + (GRID[a + d] - GRID[a + c]) * u;
+    var bot = GRID[b + c] + (GRID[b + d] - GRID[b + c]) * u;
+    return top + (bot - top) * v;
+  }
+  function clouds(x, y) {
+    var sum = 0, amp = 0.5;
+    for (var o = 0; o < 5; o++) {
+      sum += noise(x, y) * amp;
+      var nx = x * 1.6 - y * 1.2 + 17.3;   // turn and double: no square edges from the grid
+      y = x * 1.2 + y * 1.6 + 9.1; x = nx; amp *= 0.5;
+    }
+    return sum / 0.96875;
+  }
+  function ramp(v, lo, hi) { v = clamp((v - lo) / (hi - lo), 0, 1); return v * v * (3 - 2 * v); }
+
+  // Paint the depth, the nebula and the Milky Way once per panel size, on two
+  // tiny canvases (one dot per CELL px); the browser stretches them smooth.
+  // No filter and no repaint: after this they are plain still pictures.
+  var CELL = 5;
+  function paintClouds(w, h) {
+    var cw = Math.max(2, Math.ceil(w / CELL)), ch = Math.max(2, Math.ceil(h / CELL));
+    var neb = parts.nebula, mil = parts.band;
+    neb.width = mil.width = cw; neb.height = mil.height = ch;
+    var nc = null, mc = null;
+    try { nc = neb.getContext('2d'); mc = mil.getContext('2d'); } catch (e) {}
+    if (!nc || !mc) return;                // no canvas: the CSS depth and the stars still show
+    var ni = nc.createImageData(cw, ch), mi = mc.createImageData(cw, ch), A = ni.data, B = mi.data;
+    var ang = bandAngle(w, h), ca = Math.cos(ang), sa = Math.sin(ang), bw = bandWidth(w, h);
+    var dither = mulberry32(SEED + 4), k = 0;
+    for (var j = 0; j < ch; j++) {
+      for (var i = 0; i < cw; i++, k += 4) {
+        var x = (i + 0.5) * CELL, y = (j + 0.5) * CELL, v = y / h;
+        var low = clamp((h - y) / FADE_PX, 0, 1);      // fades out above the composer: no edge there
+        low = low * low * (3 - 2 * low);
+        var wx = clouds(x / 260 + 3, y / 260), wy = clouds(x / 260, y / 260 + 40);
+        var a = clouds(x / 330 + wx * 1.6, y / 330 + wy * 1.6);
+        var b = clouds(x / 420 + wy * 1.4 + 21, y / 420 + wx * 1.4 + 33);
+        var violet = ramp(a, 0.46, 0.80), blue = ramp(b, 0.42, 0.80), teal = ramp(1 - a, 0.52, 0.80) * blue;
+        var q = dither() - 0.5;
+        A[k] = low * (1 + 5 * v + 22 * violet + 2 * blue) + q;
+        A[k + 1] = low * (3 + 7 * v + 7 * violet + 12 * blue + 10 * teal) + q;
+        A[k + 2] = low * (13 + 20 * v + 29 * violet + 26 * blue + 6 * teal) + q;
+        A[k + 3] = 255;
+        // The band: a wide glow, a bright core, and dark dust lanes cut in it.
+        var dx = x - BAND.cx * w, dy = y - BAND.cy * h;
+        var t = dx * ca + dy * sa, p = (-dx * sa + dy * ca) / bw + (wx - 0.5) * 1.3;
+        var knots = clouds(t / 150 + 7, p * 1.5 + 5), lane = clouds(t / 190 + 50, p * 2.1 + 11);
+        var core = Math.exp(-p * p * 1.1), wide = Math.exp(-p * p * 0.28);
+        var cut = 1 - 0.80 * ramp(lane, 0.47, 0.66) * Math.exp(-(p - 0.15) * (p - 0.15) * 2.2);
+        var m = low * cut * (wide * 0.22 + core * (0.14 + 0.58 * ramp(knots, 0.30, 0.78)));
+        var heat = core * ramp(knots, 0.45, 0.75);
+        B[k] = m * (172 + 70 * heat) + q;
+        B[k + 1] = m * (176 + 32 * heat) + q;
+        B[k + 2] = m * (250 - 12 * heat) + q;
+        B[k + 3] = 255;
+      }
+    }
+    nc.putImageData(ni, 0, 0);
+    mc.putImageData(mi, 0, 0);
   }
 
   // ------------------------------------------------------------- the look
@@ -184,31 +299,38 @@
       '#cra-sky[data-glow="' + name + '"] .cra-g-' + name + '{opacity:1}';
   }
 
+  // How far above the composer the night fades back into the panel's own grey.
+  var FADE_PX = 110;
+
   var CSS_TEXT =
+    // The deep: a plain gradient taken AWAY from what is under it (blend mode
+    // "difference" with a very dark colour). The grey panel turns near-black
+    // navy; light text loses about 6% and stays the same words. Screen alone
+    // cannot do this: it only lightens.
+    '#cra-deep{position:fixed;left:0;right:0;top:0;bottom:0;pointer-events:none;z-index:2147482999;' +
+      'mix-blend-mode:difference;contain:strict;transition:opacity .4s ease;' +
+      'background:linear-gradient(0deg,#000 0,#080601 ' + FADE_PX * 0.5 + 'px,#0f0c02 ' + FADE_PX + 'px,#130f03 100%)}' +
     '#cra-sky{position:fixed;left:0;right:0;top:0;bottom:0;pointer-events:none;z-index:2147483000;' +
       'mix-blend-mode:screen;contain:strict;overflow:hidden;transition:opacity .4s ease}' +
+    '#cra-sky canvas{position:absolute;left:0;top:0;width:100%;height:100%}' +
     '#cra-sky *{pointer-events:none;box-sizing:border-box}' +
     '#cra-sky .cra-l{position:absolute;left:0;top:0;right:0;bottom:0}' +
     '#cra-sky .cra-mood{transition:opacity .4s ease}' +
-    // Stars over the text column are dimmed to 40% so none reads as a dot or
+    // Stars over the text column are dimmed to 55% so none reads as a dot or
     // an accent inside a word; the side gutters keep their full brightness.
     '#cra-sky .cra-stars{background-repeat:no-repeat;background-size:100% 100%;' +
-      '-webkit-mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.4) 9%,rgba(0,0,0,.4) 91%,#000 95%,#000 100%);' +
-      'mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.4) 9%,rgba(0,0,0,.4) 91%,#000 95%,#000 100%)}' +
+      '-webkit-mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.55) 9%,rgba(0,0,0,.55) 91%,#000 95%,#000 100%);' +
+      'mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.55) 9%,rgba(0,0,0,.55) 91%,#000 95%,#000 100%)}' +
+    // In a narrow panel the words fill the whole width: dim to 40% there.
+    '@media (max-width:700px){#cra-sky .cra-stars{' +
+      '-webkit-mask-image:linear-gradient(90deg,#000 0,rgba(0,0,0,.4) 6%,rgba(0,0,0,.4) 94%,#000 100%);' +
+      'mask-image:linear-gradient(90deg,#000 0,rgba(0,0,0,.4) 6%,rgba(0,0,0,.4) 94%,#000 100%)}}' +
     '#cra-sky .cra-stars.cra-in{animation:cra-in 1.2s ease-out 1 both}' +
     '#cra-sky .cra-stars.cra-out{animation:cra-out 1.2s ease-in 1 both}' +
     '@keyframes cra-in{from{opacity:0}to{opacity:1}}' +
     '@keyframes cra-out{from{opacity:1}to{opacity:0}}' +
-    // The Milky Way: a soft, uneven band. Screen blending cannot darken, so
-    // there is no dust lane: the unevenness comes from a few soft clouds.
-    '#cra-sky .cra-milky{position:absolute;left:50%;top:' + (BAND.cy * 100) + '%;width:190%;height:42%;' +
-      'transform:translate(-50%,-50%) rotate(' + BAND.deg + 'deg);opacity:0;transition:opacity 1.2s ease;' +
-      'background:' +
-        'radial-gradient(ellipse 16% 34% at 36% 47%,rgba(236,222,255,.42),rgba(236,222,255,0) 70%),' +
-        'radial-gradient(ellipse 12% 26% at 58% 55%,rgba(214,230,255,.38),rgba(214,230,255,0) 70%),' +
-        'radial-gradient(ellipse 10% 22% at 47% 42%,rgba(255,240,226,.30),rgba(255,240,226,0) 70%),' +
-        'radial-gradient(ellipse 50% 46% at 50% 50%,rgba(196,206,255,.50),rgba(170,182,240,.18) 46%,rgba(170,182,240,0) 72%);' +
-      'filter:blur(6px)}' +
+    // The Milky Way's picture is painted by paintClouds; this only fades it.
+    '#cra-sky .cra-milky{opacity:0;transition:opacity 1.2s ease}' +
     '#cra-sky .cra-warm{opacity:0;transition:opacity 1.2s ease;background:' +
       'radial-gradient(ellipse 120% 62% at 50% 104%,rgba(232,150,64,.20),rgba(232,150,64,.07) 52%,rgba(232,150,64,0) 78%)}' +
     '#cra-sky .cra-red{opacity:0;transition:opacity 1.2s ease;background:' +
@@ -395,7 +517,7 @@
 
   // ------------------------------------------------------------- state
 
-  var root = null, parts = {};
+  var root = null, deep = null, parts = {};
   var cfg = { enabled: true, animations: true, dim: 0 };
   var live = null;                       // the last LivePayload (or null)
   var lastId = 0, fails = 0;
@@ -435,8 +557,12 @@
     parts.mood = div('cra-l cra-mood', root);
     parts.breath = div('cra-l cra-breath', parts.mood);
     parts.flash = div('cra-l cra-flash', parts.breath);
+    parts.nebula = document.createElement('canvas');
+    parts.flash.appendChild(parts.nebula);
+    parts.milky = div('cra-l cra-milky', parts.flash);
+    parts.band = document.createElement('canvas');
+    parts.milky.appendChild(parts.band);
     parts.starBox = div('cra-l cra-starbox', parts.flash);
-    parts.milky = div('cra-milky', parts.flash);
     parts.warm = div('cra-l cra-warm', parts.flash);
     parts.red = div('cra-l cra-red', parts.flash);
     parts.cool = div('cra-l cra-cool', parts.flash);
@@ -450,6 +576,10 @@
     div('cra-g cra-g-wait', parts.floor);
     root.setAttribute('data-glow', 'warm');
     root.setAttribute('data-floor', 'his');
+    deep = div('');
+    deep.id = 'cra-deep';
+    deep.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(deep);       // under the sky, over the panel
     document.body.appendChild(root);
     starN = -1; starDust = -1; starW = 0; starH = 0;
     layout();
@@ -468,7 +598,8 @@
     if (resizeObs) { try { resizeObs.disconnect(); } catch (e) {} watchers = watchers.filter(function (w) { return w !== resizeObs; }); }
     resizeObs = null; composer = null;
     if (root) root.remove();
-    root = null;
+    if (deep) deep.remove();
+    root = deep = null;
     parts = {};
   }
 
@@ -503,6 +634,7 @@
     }
     bottomPx = b;
     setStyle(root, 'bottom', b + 'px');
+    setStyle(deep, 'bottom', b + 'px');
     placeFloor();
     var size = layerSize();
     if (starN >= 0 && (Math.abs(size.w - starW) > 24 || Math.abs(size.h - starH) > 24) && !resizeTimer) {
@@ -514,6 +646,7 @@
 
   function drawStars(n, dust, fade) {
     var size = layerSize();
+    if (size.w !== starW || size.h !== starH) paintClouds(size.w, size.h);
     starW = size.w; starH = size.h;
     var grow = n > starN && starN >= 0;
     var shrink = n < starN;
@@ -562,7 +695,7 @@
   }
 
   function tints(pct) {
-    setStyle(parts.milky, 'opacity', pct >= 65 ? (0.28 * clamp((pct - 65) / 35, 0, 1)).toFixed(3) : '0');
+    setStyle(parts.milky, 'opacity', pct >= 65 ? (0.10 + 0.18 * clamp((pct - 65) / 35, 0, 1)).toFixed(3) : '0');
     setStyle(parts.warm, 'opacity', pct >= 80 ? (0.35 + 0.65 * clamp((pct - 80) / 15, 0, 1)).toFixed(3) : '0');
     setStyle(parts.red, 'opacity', pct >= 95 ? (0.4 + 0.6 * clamp((pct - 95) / 5, 0, 1)).toFixed(3) : '0');
   }
@@ -1013,7 +1146,9 @@
     var phase = typeof s.phase === 'string' ? s.phase : 'idle';
     var pct = clamp(num(s.contextPct, 10), 0, 100);
     var moving = animOK();
-    setStyle(root, 'opacity', String(1 - clamp(num(cfg.dim, 0), 0, 80) / 100));
+    var show = String(1 - clamp(num(cfg.dim, 0), 0, 80) / 100);
+    setStyle(root, 'opacity', show);
+    setStyle(deep, 'opacity', show);
     toggle(root, 'cra-still', !moving);
     toggle(root, 'cra-touch', touching);
     toggle(root, 'cra-wait', phase === 'waiting' && !touching);

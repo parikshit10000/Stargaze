@@ -16,10 +16,9 @@ const isHidden = atom({ plugin: 'read-aloud-controls', key: 'isHidden' } as cons
 const files = { state: '', cmd: '' }
 
 // The reader: python + speak.py, found once per session (see paths.ts).
-const found: { python: string; speak: string | null; looked: boolean } = {
+const found: { python: string; speak: Promise<string | null> | undefined } = {
   python: 'python',
-  speak: null,
-  looked: false,
+  speak: undefined,
 }
 
 async function readJson($: EngineInterface, path: string): Promise<unknown> {
@@ -31,9 +30,13 @@ async function readJson($: EngineInterface, path: string): Promise<unknown> {
   }
 }
 
-async function findReader($: EngineInterface): Promise<string | null> {
-  if (found.looked) return found.speak
-  found.looked = true
+/** One lookup, shared: a second press while it runs waits for the same answer. */
+function findReader($: EngineInterface): Promise<string | null> {
+  found.speak ??= lookForReader($)
+  return found.speak
+}
+
+async function lookForReader($: EngineInterface): Promise<string | null> {
   try {
     const m = await $.session.machine()
     found.python = m.sysname === 'Windows_NT' ? 'python' : 'python3'
@@ -49,13 +52,10 @@ async function findReader($: EngineInterface): Promise<string | null> {
   })
   for (const p of list) {
     try {
-      if (await $.fs.exists(p)) {
-        found.speak = p
-        break
-      }
+      if (await $.fs.exists(p)) return p
     } catch {}
   }
-  return found.speak
+  return null
 }
 
 function same(a: Reader, b: Reader): boolean {
@@ -172,8 +172,12 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
-    pollTimer?.cancel()
-    pollTimer = undefined
+    // /clear, /resume and /branch swap the chat inside this process, and no
+    // session.start follows: keep watching the reader, or the row goes dead.
+    if (e.reason !== 'clear' && e.reason !== 'resume') {
+      pollTimer?.cancel()
+      pollTimer = undefined
+    }
     return next(e)
   })
 

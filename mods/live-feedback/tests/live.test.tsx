@@ -42,7 +42,7 @@ const DRAWN = ['desktop', 'vscode'] as const
 type Posted = Record<string, unknown> & { seq: number; phase: string; event?: string }
 type Agent = { id: string; status: string; taskStatus: string; tokenCount: number; tokenSamples: number[]; label: string; cost?: { usd: number } }
 
-function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[] } = {}) {
+function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[]; turns?: number } = {}) {
   const posts: Posted[] = []
   const requests: { url: string; method?: string; timeoutMs?: number }[] = []
   const opens: string[] = []
@@ -63,6 +63,8 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[] } = {})
     commands: string[]
     /** Commands run through $.command.run. */
     ran: string[]
+    /** What $.session.id() answers. */
+    sessionId: string
   } = {
     fetchFails: opts.fetchFails ?? false,
     surfaces: opts.surfaces,
@@ -72,12 +74,16 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[] } = {})
     rejectNext: 0,
     commands: ['compact', 'clear', 'helpers'],
     ran: [],
+    sessionId: 'sess-1',
   }
   const clock = mock.clock(on, { now: START })
   if (opts.surfaces) on('session.surfaces', () => ({ value: (state.surfaces ?? []) as never }))
 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: 'sess-1' }))
+  on('session.id', () => ({ value: state.sessionId }))
+  // Prompts already in the transcript. Left out: the kit's own answer (none).
+  if (opts.turns !== undefined) on('session.turns', () => ({ value: opts.turns as number }))
+  on('classic.SessionStart', () => ({}))
   on('session.cwd', () => ({ value: 'C:/work/app' }))
   on('session.usage', () => ({
     value: { startedAt: START, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] },
@@ -1557,4 +1563,46 @@ test('Claude\'s own permission wait works as before; its own PermissionRequest c
   await w.clock.advance(300)
   expect(last(w).phase).toBe('working')
   expect(w.events().filter(x => x === 'needs-you')).toHaveLength(1)
+})
+
+test('a resumed chat shows the quiet Ready strip right away', async ($, on) => {
+  const w = world(on, { turns: 3 })
+  await begin($, w)
+  for (const surface of DRAWN) expect((await band($, surface)).alt).toContain('Ready · your turn')
+  expect((await band($, 'terminal')).text).toContain('Ready · your turn')
+})
+
+test('a chat with no prompts yet keeps the band hidden', async ($, on) => {
+  const w = world(on, { turns: 0 })
+  await begin($, w)
+  for (const surface of ALL) {
+    const b = await band($, surface)
+    expect(b.alt).toBeUndefined()
+    expect(b.text).toBe('')
+  }
+})
+
+test('/resume and /branch: the Ready strip shows and posts carry the new chat id', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  for (const [source, id] of [['resume', 'sess-2'], ['fork', 'sess-3']] as const) {
+    await ($ as Engine).session.end({ reason: 'resume', sessionId: w.state.sessionId, resume: { sessionId: w.state.sessionId } })
+    w.state.sessionId = id
+    await ($ as Engine).classic.SessionStart({ source })
+    await w.clock.advance(300)
+    expect((await band($, 'vscode')).alt).toContain('Ready · your turn')
+    expect(last(w).session).toBe(id)
+  }
+})
+
+test("a helper's own to-do list never changes Claude's list", async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'Do the work')
+  const call = ($ as Engine).tool.call
+  await call({ tool: 'TaskCreate', tool_use_id: 'a', subject: 'Mine' })
+  await call({ tool: 'TaskCreate', tool_use_id: 'b', subject: 'Theirs only', agentId: 'agent-1' })
+  await call({ tool: 'TaskUpdate', tool_use_id: 'c', taskId: 't-4', status: 'completed', agentId: 'agent-1' })
+  await w.clock.advance(300)
+  expect(last(w).tasks).toEqual({ done: 0, total: 1 })
 })

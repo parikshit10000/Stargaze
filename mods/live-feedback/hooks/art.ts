@@ -26,9 +26,11 @@ export const ROLE_COLOURS: Record<Role, string> = {
 const CRAB_ORANGE = '#E07650'
 const INK = '#F3F4F6'      // main text
 const INK2 = '#C9CDD5'     // second text
-const INK3 = '#9AA0AC'     // quiet text (about 6:1 on the glass)
-const INK4 = '#7D8392'     // not reached yet (about 4.3:1)
+const INK3 = '#A6ACB8'     // quiet text (at least 4.5:1 on the brightest glass)
+const INK4 = '#9AA0AC'     // not reached yet (at least 4.5:1 too)
 const GLASS = '#14161E'
+const NIGHT = '#6A63E8'    // the night-sky corner of the glass
+const EMPTY = '.14'        // white over glass: a bar piece not reached yet
 
 type Out = { svg: string; alt: string; height: number }
 export type Pose = 'asleep' | 'listening' | 'thinking' | 'working' | 'waiting' | 'done' | 'error' | 'sad' | 'stopped'
@@ -46,7 +48,7 @@ const pad2 = (v: number): string => (v < 10 ? '0' : '') + v
 const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`
 
 function clampW(w: unknown): number {
-  return Math.round(clamp(num(w, 480), 240, 1200))
+  return Math.round(clamp(num(w, 480), 240, 1600))
 }
 
 export function fmtClock(ms: number): string {
@@ -465,21 +467,84 @@ function doc(W: number, H: number, defs: string, css: string, body: string): str
     `<style>${BASE_CSS}${quietCss(css, defs + body)}${RM}</style><defs>${defs}</defs>${body}</svg>`
 }
 
-/** Glass card parts: glow blur, colour wash, top sheen. */
+/** Glass card parts: glow blur, colour wash, top sheen, a night-blue corner and a lit top rim. */
 function glassDefs(col: string): string {
   return `<filter id="blur" x="-10%" y="-60%" width="120%" height="220%"><feGaussianBlur stdDeviation="3.2"/></filter>` +
     `<linearGradient id="tint" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${col}" stop-opacity=".16"/><stop offset=".55" stop-color="${col}" stop-opacity=".03"/><stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient>` +
-    `<linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".08"/><stop offset=".5" stop-color="#ffffff" stop-opacity="0"/></linearGradient>`
+    `<linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".08"/><stop offset=".5" stop-color="#ffffff" stop-opacity="0"/></linearGradient>` +
+    `<radialGradient id="night" cx="1" cy="1" r=".8"><stop offset="0" stop-color="${NIGHT}" stop-opacity=".16"/><stop offset="1" stop-color="${NIGHT}" stop-opacity="0"/></radialGradient>` +
+    `<linearGradient id="rim" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ffffff" stop-opacity="0"/><stop offset=".1" stop-color="#ffffff" stop-opacity=".34"/><stop offset=".55" stop-color="#ffffff" stop-opacity=".12"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>`
 }
-/** Glass card: glow, dark translucent fill, colour wash, top sheen, 1 px border at 60%. */
+/** Glass card: glow, dark translucent fill, colour wash, night corner, top sheen, 1 px border at 60%, 1 px lit rim inside the top edge. */
 function glass(x: number, y: number, w: number, h: number, col: string, glowCls: string, glowOpacity: number, id = ''): string {
   const r = 12
   const box = `x="${n2(x)}" y="${n2(y)}" width="${n2(w)}" height="${n2(h)}" rx="${r}"`
   return `<g${id ? ` id="${id}"` : ''} class="${glowCls}" opacity="${n2(glowOpacity)}"><rect ${box} fill="none" stroke="${col}" stroke-width="3" filter="url(#blur)"/></g>` +
     `<rect ${box} fill="${GLASS}" fill-opacity=".72"/>` +
     `<rect ${box} fill="url(#tint)"/>` +
+    `<rect ${box} fill="url(#night)"/>` +
     `<rect ${box} fill="url(#sheen)"/>` +
-    `<rect x="${n2(x + 0.5)}" y="${n2(y + 0.5)}" width="${n2(w - 1)}" height="${n2(h - 1)}" rx="${r - 0.5}" fill="none" stroke="${col}" stroke-opacity=".6"/>`
+    `<rect x="${n2(x + 0.5)}" y="${n2(y + 0.5)}" width="${n2(w - 1)}" height="${n2(h - 1)}" rx="${r - 0.5}" fill="none" stroke="${col}" stroke-opacity=".6"/>` +
+    `<rect x="${n2(x + r)}" y="${n2(y + 1)}" width="${n2(w - 2 * r)}" height="1" fill="url(#rim)"/>`
+}
+
+/**
+ * Thinking and working only: a soft light that travels once round the card's
+ * border. A mask keeps it on the border line, so it can never reach a word.
+ * One lap is two or three 4 s breaths. Only `transform` moves; the still
+ * picture (reduced motion) has no light at all.
+ */
+function borderLight(x: number, y: number, w: number, h: number, col: string, t: number): { defs: string; css: string; svg: string } {
+  const lap = w >= 550 ? 12 : 8
+  const rx = clamp(w * 0.16, 56, 130)
+  const c = lighten(col, 0.55)
+  const ring = `x="${n2(x + 0.5)}" y="${n2(y + 0.5)}" width="${n2(w - 1)}" height="${n2(h - 1)}" rx="11.5" fill="none" stroke="#ffffff"`
+  // the corners, as shares of the way round, so the speed stays the same on every side
+  const a = n2((50 * w) / (w + h))
+  const b = n2(50 + (50 * w) / (w + h))
+  const at = (dx: number, dy: number): string => `{opacity:1;transform:translate(${n2(dx)}px,${n2(dy)}px)}`
+  return {
+    defs: `<radialGradient id="beam"><stop offset="0" stop-color="${lighten(col, 0.8)}"/><stop offset=".35" stop-color="${c}" stop-opacity=".75"/><stop offset="1" stop-color="${c}" stop-opacity="0"/></radialGradient>` +
+      `<mask id="ring" maskUnits="userSpaceOnUse" x="0" y="0" width="${n2(w + 2 * x)}" height="${n2(h + 2 * y)}"><rect ${ring} stroke-width="7" stroke-opacity=".2"/><rect ${ring} stroke-width="1.6"/></mask>`,
+    css: `.beam{animation:beam ${lap}s linear ${phaseAt(t, lap)} infinite}@keyframes beam{0%${at(0, 0)}${a}%${at(w, 0)}50%${at(w, h)}${b}%${at(0, h)}100%${at(0, 0)}}`,
+    svg: `<g mask="url(#ring)"><ellipse class="beam" cx="${n2(x)}" cy="${n2(y)}" rx="${n2(rx)}" ry="30" fill="url(#beam)" opacity="0"/></g>`,
+  }
+}
+
+// Tiny star groups inside a filled bar: how far along, how high (0..1), big or
+// small, and whether a hairline joins it to the star before.
+const STARS: [number, number, boolean, boolean][] = [
+  [0, 0.62, false, false], [17, 0.3, true, true], [35, 0.58, false, true], [49, 0.34, false, true],
+  [84, 0.7, false, false], [112, 0.36, false, false], [127, 0.68, true, true], [146, 0.42, false, true],
+]
+const STARS_STEP = 178
+/** Very faint constellations on the filled parts of the bar (`spans`: [from, to] in px), still. */
+function barStars(spans: [number, number][], from: number, y: number, h: number): string {
+  let small = ''
+  let big = ''
+  let lines = ''
+  for (const [a, b] of spans) {
+    let prev: [number, number] | null = null
+    for (let k = Math.max(0, Math.floor((a - from) / STARS_STEP)); from + k * STARS_STEP < b; k++) {
+      for (const [dx, dy, isBig, joined] of STARS) {
+        const sx = from + 12 + k * STARS_STEP + dx
+        if (sx < a + 5 || sx > b - 5) { prev = null; continue }
+        const sy = y + h * dy
+        if (joined && prev) lines += `M${n2(prev[0])} ${n2(prev[1])}L${n2(sx)} ${n2(sy)}`
+        if (isBig) big += `M${n2(sx)} ${n2(sy)}h0`
+        else small += `M${n2(sx)} ${n2(sy)}h0`
+        prev = [sx, sy]
+      }
+    }
+  }
+  const path = (d: string, w: number, o: string): string => (d ? `<path d="${d}" stroke="#ffffff" stroke-width="${w}" stroke-opacity="${o}" stroke-linecap="round" fill="none"/>` : '')
+  return path(lines, 0.6, '.26') + path(small, 1.5, '.55') + path(big, 2.3, '.7')
+}
+
+/** A tiny four-point star, centred on (0,0). */
+const sparkStar = (r: number): string => {
+  const q = n2(r * 0.24)
+  return `M0 ${n2(-r)}L${q} -${q}L${n2(r)} 0L${q} ${q}L0 ${n2(r)}L-${q} ${q}L${n2(-r)} 0L-${q} -${q}Z`
 }
 /** A full breath every `period` s (the sky's floor light uses the same: 4 s thinking, 3.6 s waiting). */
 const glowCss = (period: number, t: number): string =>
@@ -490,10 +555,10 @@ function chip(right: number, cy: number, label: string, size: number, icon: stri
   const tw = textWidth(label, size)
   const w = 10 + (iconW ? iconW + 6 : 0) + tw + 10
   const x = right - w
-  const h = 22
+  const h = 24
   return {
     w,
-    svg: `<rect x="${n2(x)}" y="${n2(cy - h / 2)}" width="${n2(w)}" height="${h}" rx="11" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".16"/>` +
+    svg: `<rect x="${n2(x)}" y="${n2(cy - h / 2)}" width="${n2(w)}" height="${h}" rx="12" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".16"/>` +
       (iconW ? `<g transform="translate(${n2(x + 10)},${n2(cy - 6)})">${icon}</g>` : '') +
       `<text x="${n2(x + 10 + (iconW ? iconW + 6 : 0))}" y="${n2(cy + size * 0.35)}" font-size="${size}" fill="${INK2}">${esc(label)}</text>`,
   }
@@ -545,9 +610,9 @@ function timer(x: number, y: number, size: number, elapsed: number, fill: string
   const shift = S < 600 ? hw + dw : S < 3600 ? hw : 0
   const width = timerWidth(elapsed, size)
   const top = n2(-0.92 * size)
-  const svg = `<clipPath id="tclip"><rect x="-1" y="${top}" width="${n2(dw + 2)}" height="${n2(L)}"/></clipPath>` +
-    `<clipPath id="thclip"><rect x="-1" y="${top}" width="${n2(hw + 2)}" height="${n2(L)}"/></clipPath>` +
-    `<clipPath id="tout"><rect x="-0.5" y="${n2(-1.2 * size)}" width="${n2(5 * dw + 2 * cw + 2)}" height="${n2(1.8 * size)}"/></clipPath>` +
+  const svg = `<clipPath id="tclip"><rect x="0" y="${top}" width="${n2(dw)}" height="${n2(L)}"/></clipPath>` +
+    `<clipPath id="thclip"><rect x="0" y="${top}" width="${n2(hw)}" height="${n2(L)}"/></clipPath>` +
+    `<clipPath id="tout"><rect x="0" y="${n2(-1.2 * size)}" width="${n2(5 * dw + 2 * cw + 2)}" height="${n2(1.8 * size)}"/></clipPath>` +
     `<g transform="translate(${n2(x)},${n2(y)})" font-size="${n2(size)}" fill="${fill}"><g clip-path="url(#tout)">` +
     `<g class="tsh" transform="translate(${n2(-shift)},0)">` +
     col(0, ten, Math.floor(S / 3600) % 10, 'tmt thr', 'thclip', true) +
@@ -695,9 +760,9 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   const bad = !stopped && mm.mood === 'bad' && (phase === 'idle' || phase === 'thinking' || phase === 'working')
   const col = STATE_COLOURS[bad ? 'bad' : phase]
   const wide = W >= 560
-  const p = W >= 400 ? 3 : 2.5
-  const fs1 = wide ? 16.5 : 15
-  const fs2 = wide ? 14.5 : 13.5
+  const p = wide ? 4 : W >= 400 ? 3 : 2.5
+  const fs1 = wide ? 19 : 15.5
+  const fs2 = wide ? 16 : 14
   const running = Math.max(0, Math.round(num(mm.helpers?.running)))
   const total = Math.max(running, Math.round(num(mm.helpers?.total)))
   const start = mm.turnStartedAt
@@ -770,6 +835,9 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   }
   if (phase === 'error') { title = 'Something went wrong'; detail = clean(mm.errorText, 200) }
   const altDetail = detail
+  // the reason always has line 2 to itself, so it is found in the same place every time
+  const errorLine2 = phase === 'error' ? detail : ''
+  if (errorLine2) detail = ''
   // Narrow and waiting with words: line 1 says how to answer, line 2 holds the question whole.
   let twoLine = !!waitingText && W < 440
   if (twoLine) detail = askShort
@@ -820,20 +888,26 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
 
   // ---- layout
   const idle = phase === 'idle'
-  const H = idle ? 50 : 82
+  const H = idle ? (wide ? 56 : 50) : (wide ? 94 : 84)
   const M = 5
   const x0 = M + 14
   const x1 = W - M - 14
-  const y1 = idle ? 30 : 29
-  const barY = 42
+  const y1 = idle ? (wide ? 34 : 30) : (wide ? 33 : 29)
+  const barY = wide ? 50 : 43
   const barH = wide ? 12 : 10
-  const y2 = 68
+  const y2 = wide ? 80 : 70
 
   let defs = glassDefs(col)
   let css = glowCss(phase === 'waiting' ? 3.6 : 4, elapsed) + crabCss(1.2, elapsed)
   // breathing while thinking, and through the first minute of a wait; a long wait is a still picture
   const breathe = phase === 'thinking' || (phase === 'waiting' && !waitLong)
   let body = glass(M, M, W - 2 * M, H - 2 * M, col, breathe ? 'breathe' : 'glow', idle ? 0.25 : 0.6, sid ? `cra-s-${sid}` : '')
+  if (phase === 'thinking' || phase === 'working') {
+    const light = borderLight(M, M, W - 2 * M, H - 2 * M, col, elapsed)
+    defs += light.defs
+    css += light.css
+    body += light.svg
+  }
 
   // chips on the right of line 1: the chat chip at the far right (it stays put),
   // the helpers chip beside it. Narrow strips show one chip, and drop it when
@@ -856,7 +930,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   type ChipSpec = { label: string; icon: string; iconW: number }
   const helperSpec: ChipSpec | null = helperChip ? { label: helperChip, icon: crabIcon, iconW: 12 * iconP } : null
   const chatSpec: ChipSpec | null = chatChip && pct != null ? { label: chatChip, icon: weatherIcon(pct), iconW: 12 } : null
-  const chipW = (c: ChipSpec): number => 10 + c.iconW + 6 + textWidth(c.label, 13) + 10
+  const chipW = (c: ChipSpec): number => 10 + c.iconW + 6 + textWidth(c.label, 14) + 10
   const rowW = (list: ChipSpec[]): number => list.reduce((a, c, i) => a + chipW(c) + (i ? 6 : 0), 0)
   const fits = (list: ChipSpec[]): boolean => needText <= x1 - rowW(list) - 10 - slot - x0
   // one chip on narrow strips: helpers while any run, else the chat from 70% full, else today's helpers chip
@@ -869,7 +943,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   let chipSvg = ''
   let right = x1
   for (const c of chips) {
-    const made = chip(right, y1 - fs1 * 0.33, c.label, 13, c.icon, c.iconW)
+    const made = chip(right, y1 - fs1 * 0.33, c.label, 14, c.icon, c.iconW)
     chipSvg += made.svg
     right -= made.w + 6
   }
@@ -886,9 +960,6 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   if (detail && titleT === title) {
     detailT = fit(detail, fs1, false, avail - used - sepW1)
   }
-  // an error reason that does not fit on line 1 gets line 2 to itself
-  const errorLine2 = phase === 'error' && !!detail && detailT !== detail
-  if (errorLine2) detailT = ''
   if (detailT) used += sepW1 + textWidth(detailT, fs1)
   // the quiet tail ("· nothing is lost", "· last: 2:14 · 3 files changed"): whole, shorter, or not at all
   const tailT = detailT === detail ? tails.find((t) => used + sepW1 + textWidth(t, fs1) <= avail) ?? '' : ''
@@ -909,7 +980,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   }
   const textEnd = x0 + used
   if (used > 0) boxes.push({ kind: 'text', x0, y0: y1 - fs1 * 0.75, x1: textEnd, y1: y1 + fs1 * 0.25 })
-  if (chips.length) boxes.push({ kind: 'chip', x0: right + 10, y0: y1 - fs1 * 0.33 - 12, x1: x1, y1: y1 - fs1 * 0.33 + 12 })
+  if (chips.length) boxes.push({ kind: 'chip', x0: right + 10, y0: y1 - fs1 * 0.33 - 13, x1: x1, y1: y1 - fs1 * 0.33 + 13 })
 
   // ---- idle: one quiet line, the crab awake at the right (asleep only when dozing)
   if (idle) {
@@ -930,7 +1001,13 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   const far = reached.length ? STEPS[Math.max(...reached.map((s) => STEPS.indexOf(s)))] ?? null : null
   // Done with no task list: one solid bar, the crab resting at its end (no empty, unlabelled piece).
   const solidDone = phase === 'done' && !tasks
-  if (tasks && tasks.length > 12) {
+  // Nothing to count yet (thinking or waiting with no task list, or an error
+  // before the first step): one quiet track with a soft tip at the furthest
+  // step. Five empty pieces looked like a loader that broke.
+  const quietTrack = !tasks && (phase === 'thinking' || phase === 'waiting' || (phase === 'error' && !reached.length))
+  if (quietTrack) {
+    // drawn below, in one piece
+  } else if (tasks && tasks.length > 12) {
     const n = tasks.length
     const done = tasks.filter((t) => t.status === 'completed').length
     const ip = tasks.some((t) => t.status === 'in_progress')
@@ -951,16 +1028,32 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   defs += `<linearGradient id="gfill" gradientUnits="userSpaceOnUse" x1="${x0}" y1="0" x2="${x1}" y2="0"><stop offset="0" stop-color="${col}"/><stop offset="1" stop-color="${lighten(col, 0.38)}"/></linearGradient>` +
     `<linearGradient id="shine" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ffffff" stop-opacity="0"/><stop offset=".5" stop-color="#ffffff" stop-opacity=".6"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>`
   const rr = barH / 2
+  const mid = barY + barH / 2
+  const filled: [number, number][] = [] // the finished parts, for the gloss, the stars and the Done sweep
+  const halo = (x: number, r: number): string => `<circle cx="${n2(x)}" cy="${n2(mid)}" r="${n2(r)}" fill="url(#tipglow)"/>`
+  if (phase !== 'done') {
+    const g = lighten(col, 0.5)
+    defs += `<radialGradient id="tipglow"><stop offset="0" stop-color="${g}" stop-opacity=".85"/><stop offset=".45" stop-color="${g}" stop-opacity=".3"/><stop offset="1" stop-color="${g}" stop-opacity="0"/></radialGradient>`
+  }
   let bar = ''
   let lead = x0
   let active: { x: number; w: number } | null = null
   const flagAt: number[] = []
-  if (solidDone) {
+  if (quietTrack) {
+    const w = (barW - 12) / 5
+    const tx = x0 + Math.max(0, far ? STEPS.indexOf(far) : 0) * (w + 3) + Math.max(barH, w * 0.55) - rr
+    defs += `<linearGradient id="gsoft" gradientUnits="userSpaceOnUse" x1="${x0}" y1="0" x2="${n2(tx + rr)}" y2="0"><stop offset="0" stop-color="${col}" stop-opacity=".12"/><stop offset="1" stop-color="${lighten(col, 0.2)}" stop-opacity=".9"/></linearGradient>`
+    bar += `<rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}" fill="#ffffff" fill-opacity="${EMPTY}"/>` +
+      `<rect x="${x0}" y="${barY}" width="${n2(tx + rr - x0)}" height="${barH}" rx="${rr}" fill="url(#gsoft)"/>` +
+      halo(tx, rr + 7) + `<circle cx="${n2(tx)}" cy="${n2(mid)}" r="${n2(rr - 1)}" fill="${lighten(col, 0.6)}"/>`
+    lead = tx
+  } else if (solidDone) {
+    filled.push([x0, x1])
     bar += `<rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}" fill="url(#gfill)"/>`
     lead = x1
   } else if (continuous) {
     const fw = barW * continuous.frac
-    bar += `<rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}" fill="#ffffff" fill-opacity=".09"/>`
+    bar += `<rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}" fill="#ffffff" fill-opacity="${EMPTY}"/>`
     defs += `<clipPath id="barclip"><rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}"/></clipPath>`
     let inner = fw > 0 ? `<rect x="${x0}" y="${barY}" width="${n2(fw)}" height="${barH}" fill="url(#gfill)"/>` : ''
     if (continuous.act) {
@@ -972,7 +1065,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
     }
     bar += `<g clip-path="url(#barclip)">${inner}</g>`
     lead = x0 + fw
-    if (fw > 0) flagAt.push(x0 + fw)
+    if (fw > 0) { flagAt.push(x0 + fw); filled.push([x0, x0 + fw]) }
   } else {
     for (const s of segs) {
       const r = Math.min(rr, s.w / 2)
@@ -980,33 +1073,53 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
       if (s.s === 'done') {
         bar += `<rect ${box} fill="url(#gfill)"/>`
         flagAt.push(s.x + s.w)
+        filled.push([s.x, s.x + s.w])
         lead = s.x + s.w
       } else if (s.s === 'active') {
-        bar += `<rect ${box} fill="#ffffff" fill-opacity=".09"/>`
+        bar += `<rect ${box} fill="#ffffff" fill-opacity="${EMPTY}"/>`
         if (!active) active = { x: s.x, w: s.w }
       } else {
-        bar += `<rect ${box} fill="#ffffff" fill-opacity=".09"/>`
+        bar += `<rect ${box} fill="#ffffff" fill-opacity="${EMPTY}"/>`
       }
     }
   }
+  // Depth on the finished parts: light along the top like a glass tube, and faint stars inside.
+  if (filled.length) {
+    defs += '<linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".34"/><stop offset=".5" stop-color="#ffffff" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity=".14"/></linearGradient>'
+    for (const [a, b] of filled) bar += `<rect x="${n2(a)}" y="${barY}" width="${n2(b - a)}" height="${barH}" rx="${n2(Math.min(rr, (b - a) / 2))}" fill="url(#gloss)"/>`
+    if (phase !== 'error') bar += barStars(filled, x0, barY, barH) // no decoration on bad news
+  }
   if (active) {
-    // "You are here": the brightest part of the bar. A light gradient over
-    // the first 55% of the current task (not a measured amount: it only marks
-    // the place), ending in a glowing tip where the crab stands.
+    // "You are here": a comet. A soft tail over the first 55% of the current
+    // task (not a measured amount: it only marks the place), ending in a
+    // bright head where the crab stands.
     const fw = Math.max(barH, active.w * 0.55)
     const tipX = active.x + fw - rr
-    const ty = barY + barH / 2
-    defs += `<linearGradient id="gact" gradientUnits="userSpaceOnUse" x1="${n2(active.x)}" y1="0" x2="${n2(active.x + fw)}" y2="0"><stop offset="0" stop-color="${col}"/><stop offset="1" stop-color="${lighten(col, 0.45)}"/></linearGradient>` +
-      `<filter id="tipglow" x="-150%" y="-150%" width="400%" height="400%"><feGaussianBlur stdDeviation="2.5"/></filter>`
+    defs += `<linearGradient id="gact" gradientUnits="userSpaceOnUse" x1="${n2(active.x)}" y1="0" x2="${n2(active.x + fw)}" y2="0"><stop offset="0" stop-color="${col}" stop-opacity=".3"/><stop offset=".6" stop-color="${lighten(col, 0.1)}"/><stop offset="1" stop-color="${lighten(col, 0.6)}"/></linearGradient>`
     bar += `<rect x="${n2(active.x)}" y="${barY}" width="${n2(fw)}" height="${barH}" rx="${n2(Math.min(rr, fw / 2))}" fill="url(#gact)"/>`
     if (phase === 'working') {
       const sw = Math.max(18, fw * 0.6)
       defs += `<clipPath id="actclip"><rect x="${n2(active.x)}" y="${barY}" width="${n2(fw)}" height="${barH}" rx="${n2(Math.min(rr, fw / 2))}"/></clipPath>`
-      css += `.shim{animation:shim 1.8s linear ${phaseAt(elapsed, 1.8)} infinite}@keyframes shim{from{transform:translateX(${n2(-sw)}px)}to{transform:translateX(${n2(fw)}px)}}`
+      css += `.shim{animation:shim 1.8s linear ${phaseAt(elapsed, 1.8)} infinite}@keyframes shim{0%{opacity:0;transform:translateX(${n2(-sw)}px)}60%{opacity:1}100%{opacity:1;transform:translateX(${n2(fw)}px)}}`
       bar += `<g clip-path="url(#actclip)"><rect class="shim" x="${n2(active.x)}" y="${barY}" width="${n2(sw)}" height="${barH}" fill="url(#shine)" transform="translate(${n2((fw - sw) / 2)},0)"/></g>`
     }
-    bar += `<circle cx="${n2(tipX)}" cy="${n2(ty)}" r="${n2(rr + 1)}" fill="${lighten(col, 0.6)}" opacity=".7" filter="url(#tipglow)"/>` +
-      `<circle cx="${n2(tipX)}" cy="${n2(ty)}" r="${n2(rr + 1)}" fill="${lighten(col, 0.6)}"/>`
+    bar += halo(tipX, rr + 9)
+    if (phase === 'working') {
+      // three star sparks drift off the head, over the empty track only (never
+      // up to the words); same 1.8 s beat as the light in the tail
+      const run = Math.min(34, x1 - tipX - rr - 4)
+      if (run > 8) {
+        const star = lighten(col, 0.75)
+        const S3: [number, number, number][] = [[1, -0.3, 3.6], [0.72, 0.34, 2.8], [0.88, 0.02, 3.1]]
+        S3.forEach(([far3, up, r], i) => {
+          css += `.sp${i}{animation:sp${i} 1.8s ease-out ${phaseAt(elapsed, 1.8, i * 0.6)} infinite}` +
+            `@keyframes sp${i}{0%{opacity:0;transform:translate(0,0) scale(.5)}20%{opacity:1;transform:translate(${n2(run * far3 * 0.35)}px,${n2(barH * up * 0.5)}px) scale(1)}100%{opacity:0;transform:translate(${n2(run * far3)}px,${n2(barH * up)}px) scale(.3)}}`
+          bar += `<g transform="translate(${n2(tipX + rr)},${n2(mid)})"><path class="sp${i}" d="${sparkStar(r)}" fill="${star}" opacity="0"/></g>`
+        })
+      }
+    }
+    bar += `<circle cx="${n2(tipX)}" cy="${n2(mid)}" r="${n2(rr + 1)}" fill="${lighten(col, 0.6)}"/>` +
+      `<circle cx="${n2(tipX)}" cy="${n2(mid)}" r="${n2(rr * 0.55)}" fill="#ffffff"/>`
     lead = tipX
   }
 
@@ -1039,6 +1152,29 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
     : Infinity
   const party = doneAge > -1 && doneAge < 1.6
   const crabSvg = `<g transform="translate(${n2(cx)},${n2(cy)})">${crab(pose, CRAB_ORANGE, p, null, phase === 'working' || phase === 'thinking' || party)}</g>`
+  // Done: a gold star behind the crown. As the turn ends, one light sweeps the
+  // bar (0.6 s) and the star bursts at the top of the hop; the soft glow stays.
+  let crownStar = ''
+  if (phase === 'done') {
+    defs += '<radialGradient id="crownglow"><stop offset="0" stop-color="#F6CB4C" stop-opacity=".5"/><stop offset="1" stop-color="#F6CB4C" stop-opacity="0"/></radialGradient>'
+    let burst = ''
+    if (party) {
+      const age = Math.max(0, doneAge)
+      const sw = Math.max(56, barW * 0.2)
+      defs += `<clipPath id="doneclip">${filled.map(([a, b]) => `<rect x="${n2(a)}" y="${barY}" width="${n2(b - a)}" height="${barH}" rx="${n2(Math.min(rr, (b - a) / 2))}"/>`).join('')}</clipPath>`
+      css += `.sweep{animation:sweep .6s cubic-bezier(.4,0,.3,1) -${n2(age)}s 1 both}@keyframes sweep{0%{opacity:1;transform:translateX(${n2(-sw)}px)}100%{opacity:1;transform:translateX(${n2(barW)}px)}}` +
+        `.burst{animation:burst .9s cubic-bezier(.2,.7,.3,1) ${n2(0.25 - age)}s 1 both}@keyframes burst{0%{opacity:0;transform:scale(.3)}35%{opacity:1;transform:scale(1.08)}55%{opacity:1;transform:scale(1)}100%{opacity:0;transform:scale(1)}}`
+      bar += `<g clip-path="url(#doneclip)"><rect class="sweep" x="${x0}" y="${barY}" width="${n2(sw)}" height="${barH}" fill="url(#shine)" opacity="0"/></g>`
+      let rays = ''
+      for (let i = 0; i < 12; i++) {
+        const a = (Math.PI * i) / 6
+        const [r0, r1] = [3.2 * p, (i % 2 ? 3.8 : 4.4) * p]
+        rays += `M${n2(Math.cos(a) * r0)} ${n2(Math.sin(a) * r0)}L${n2(Math.cos(a) * r1)} ${n2(Math.sin(a) * r1)}`
+      }
+      burst = `<path class="burst" d="${rays}" stroke="#FFE08A" stroke-width="${n2(p * 0.45)}" stroke-linecap="round" fill="none" opacity="0"/>`
+    }
+    crownStar = `<g transform="translate(${n2(cx + 6 * p)},${n2(cy + p)})"><circle r="${n2(4.6 * p)}" fill="url(#crownglow)"/>${burst}</g>`
+  }
   if (party) css += confettiCss(Math.max(0, doneAge)) + `.hop{animation-delay:-${n2(Math.max(0, doneAge))}s}`
 
   // ---- line 2
@@ -1057,7 +1193,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
       clock2 = (lead2 ? `<text x="${n2(x1 - tw)}" y="${y2}" font-size="${fs2}" fill="${INK3}">waiting</text>` : '') + t2.svg
       css += t2.css
     }
-    right2 = x1 - tw - 12
+    right2 = x1 - tw - 10
     // the whole question comes first: when it does not fit beside the clock, the clock gives way (the alt keeps it)
     if (twoLine && textWidth(question, fs2, true) > right2 - x0) {
       clock2 = ''
@@ -1071,7 +1207,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
     line2 += snagMark(x0, y2 - fs2 * 0.36 - 4 * sp, sp) +
       `<text x="${n2(x0 + 10 * sp + 7)}" y="${y2}" font-size="${fs2}" fill="${INK2}">${esc(fit(stepError, fs2, false, right2 - x0 - 10 * sp - 7))}</text>`
   } else if (errorLine2) {
-    line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" fill="${lighten(STATE_COLOURS.error, 0.55)}">${esc(fit(detail, fs2, false, x1 - x0))}</text>`
+    line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" fill="${lighten(STATE_COLOURS.error, 0.55)}">${esc(fit(errorLine2, fs2, false, x1 - x0))}</text>`
   } else if (twoLine) {
     // the question itself, whole when it fits, bold
     line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" class="b" fill="${INK}">${esc(fit(question, fs2, true, right2 - x0))}</text>`
@@ -1106,6 +1242,10 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
       if (bT) s += `<tspan fill="${INK3}">${esc(sep)}</tspan><tspan fill="${INK2}">${esc(bT)}</tspan>`
     }
     line2 += s + '</text>' + nextSvg
+  } else if (phase !== 'working') {
+    // over, or waiting: a quiet recap of the steps it really took
+    const got = STEPS.filter((s) => reached.includes(s) || (phase === 'done' && (s === 'think' || s === 'reply'))).map((s) => STEP_LABEL[s])
+    if (got.length) line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" fill="${INK3}">${esc(got.join(' → '))}</text>`
   } else {
     const segW = segs[0]?.w ?? 0
     const colourOf = (st: Step): [string, string] => {
@@ -1114,7 +1254,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
       if (seg && seg.s === 'done') return [INK2, 's6']
       return [INK4, '']
     }
-    if (segW >= 62 && phase !== 'waiting') {
+    if (segW >= 62) {
       // each label under its own segment, arrows in the gaps
       segs.forEach((sg, i) => {
         const st = STEPS[i] ?? 'think'
@@ -1133,7 +1273,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
     }
   }
 
-  body += line1 + chipSvg + bar + flags + crabSvg + line2
+  body += line1 + chipSvg + bar + flags + crownStar + crabSvg + line2
   return { svg: doc(W, H, defs, css, body), alt, height: H }
 }
 
@@ -1185,12 +1325,12 @@ function needsBadge(cx: number, cy: number, r = 7.5): string {
 }
 
 /** Small status badge: tick (done), x (failed), square (stopped). */
-function badge(cx: number, cy: number, st: HelperStatus, r = 7.5): string {
+function badge(cx: number, cy: number, st: HelperStatus, r = 7.5, draws = false): string {
   if (st === 'running') return ''
   const fill = st === 'done' ? STATE_COLOURS.done : st === 'failed' ? STATE_COLOURS.error : '#6B7180'
   const k = r / 7.5
   const mark = st === 'done'
-    ? `<path d="M${n2(cx - 3.4 * k)} ${n2(cy + 0.2 * k)}l${n2(2.3 * k)} ${n2(2.4 * k)}l${n2(4.6 * k)} ${n2(-4.8 * k)}" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>`
+    ? `<path d="M${n2(cx - 3.4 * k)} ${n2(cy + 0.2 * k)}l${n2(2.3 * k)} ${n2(2.4 * k)}l${n2(4.6 * k)} ${n2(-4.8 * k)}" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"${draws ? ' class="tick" pathLength="1" stroke-dasharray="1"' : ''}/>`
     : st === 'failed'
       ? `<path d="M${n2(cx - 2.6 * k)} ${n2(cy - 2.6 * k)}l${n2(5.2 * k)} ${n2(5.2 * k)}M${n2(cx + 2.6 * k)} ${n2(cy - 2.6 * k)}l${n2(-5.2 * k)} ${n2(5.2 * k)}" stroke="#ffffff" stroke-width="2" stroke-linecap="round" fill="none"/>`
       : `<rect x="${n2(cx - 2.6 * k)}" y="${n2(cy - 2.6 * k)}" width="${n2(5.2 * k)}" height="${n2(5.2 * k)}" rx="1" fill="#ffffff"/>`
@@ -1206,7 +1346,7 @@ function badge(cx: number, cy: number, st: HelperStatus, r = 7.5): string {
  */
 export function helperCardSvg(x: Helper, o: { width: number; now: number; moving?: boolean }): Out {
   const W = clampW(o?.width)
-  const H = 88
+  const H = 100
   const hx = (x ?? {}) as Partial<Helper>
   const role = roleOf(hx.role)
   const st = statusOf(hx.status)
@@ -1229,36 +1369,43 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
   const found = st === 'running' ? '' : clean(hx.found, 300)
   const moving = o?.moving === true && st === 'running' && !waiting
 
+  // The tick draws itself once, as the helper finishes. A card drawn later is a still picture.
+  const tickAge = st === 'done' && hx.endedAt != null ? (now - endAt) / 1000 : Infinity
+  const ticking = tickAge >= 0 && tickAge < 0.7
+
   const M = 4
   const p = 3
   const ax = 18
   const tx = ax + 12 * p + 18
   const xr = W - M - 14
-  const y1 = 27
-  const y2 = 48
-  const y3 = 67
-  const barY = 75
-  const fs = 15
-  const fs2 = 13.5
+  const y1 = 29
+  const y2 = 52
+  const y3 = 73
+  const barY = 84
+  const fs = 16
+  const fs2 = 14.5
   const good = st === 'done' ? STATE_COLOURS.done : rc
 
   let defs = glassDefs(stCol) +
     `<linearGradient id="spark" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${rc}" stop-opacity=".35"/><stop offset="1" stop-color="${rc}" stop-opacity="0"/></linearGradient>` +
-    `<linearGradient id="hbar" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${darken(good, 0.1)}"/><stop offset="1" stop-color="${lighten(good, 0.25)}"/></linearGradient>` +
+    `<radialGradient id="avatar"><stop offset="0" stop-color="${rc}" stop-opacity=".34"/><stop offset=".6" stop-color="${rc}" stop-opacity=".14"/><stop offset="1" stop-color="${rc}" stop-opacity="0"/></radialGradient>` +
+    // running: a comet's tail, faint at the back; done: solid from end to end
+    `<linearGradient id="hbar" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${darken(good, 0.1)}"${st === 'running' ? ' stop-opacity=".25"' : ''}/><stop offset="1" stop-color="${lighten(good, 0.25)}"/></linearGradient>` +
     `<linearGradient id="shine" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ffffff" stop-opacity="0"/><stop offset=".5" stop-color="#ffffff" stop-opacity=".55"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>`
   let css = crabCss(1.2, elapsed)
   let body = glass(M, M, W - 2 * M, H - 2 * M, stCol, 'glow', st === 'running' ? 0.35 : 0.5)
 
   // avatar: soft halo, costume crab, status badge
-  const crabTop = 31
-  body += `<circle cx="${n2(ax + 6 * p)}" cy="${n2(crabTop + 2.5 * p)}" r="25" fill="${rc}" fill-opacity=".13"/>`
+  const crabTop = 36
+  body += `<circle cx="${n2(ax + 6 * p)}" cy="${n2(crabTop + 2.5 * p)}" r="27" fill="url(#avatar)"/>`
   const pose: Pose = st === 'running' ? 'working' : st === 'done' ? 'done' : st === 'failed' ? 'sad' : 'asleep'
   // Card crabs do not walk (several cards at once would be a lot of motion):
   // a running one stands and bobs slowly; a finished one is still.
   const still = crab(pose, rc, p, role === 'general' ? null : role, false, false)
   body += `<g transform="translate(${ax},${crabTop})">${moving ? `<g class="bob">${still}</g>` : still}</g>`
   // the badge sits on the halo's lower right, off the crab and clear of the text
-  body += waiting ? needsBadge(ax + 12 * p + 6, crabTop + 8 * p - 2, 7) : badge(ax + 12 * p + 6, crabTop + 8 * p - 2, st, 7)
+  body += waiting ? needsBadge(ax + 12 * p + 6, crabTop + 8 * p - 2, 7) : badge(ax + 12 * p + 6, crabTop + 8 * p - 2, st, 7, ticking)
+  if (ticking) css += `.tick{animation:tick .4s cubic-bezier(.3,.7,.4,1) ${n2(0.2 - tickAge)}s 1 both}@keyframes tick{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}`
 
   // line 1: title
   body += `<text x="${tx}" y="${y1}" font-size="${fs}" class="b" fill="${INK}">${esc(fit(title, fs, true, xr - tx))}</text>`
@@ -1282,12 +1429,12 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
     // "Stopped early" already says it: line 3 then starts at the time
     const said = found.toLowerCase().startsWith(STATUS_WORD[st].toLowerCase())
     const stat = said ? fmtClock(elapsed * 1000) : `${STATUS_WORD[st]} · ${fmtClock(elapsed * 1000)}`
-    const bw = model ? textWidth(model, 13) + 14 : 0
+    const bw = model ? textWidth(model, 14) + 14 : 0
     const withBadge = model && bw + 10 + textWidth(stat, fs2) <= room
     let cx3 = tx
     if (withBadge) {
-      body += `<rect x="${tx}" y="${y3 - 14.5}" width="${n2(bw)}" height="20" rx="6" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".18"/>` +
-        `<text x="${tx + 7}" y="${y3}" font-size="13" fill="${INK2}">${esc(model)}</text>`
+      body += `<rect x="${tx}" y="${y3 - 15}" width="${n2(bw)}" height="20" rx="6" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".18"/>` +
+        `<text x="${tx + 7}" y="${y3}" font-size="14" fill="${INK2}">${esc(model)}</text>`
       cx3 += bw + 10
     }
     let line = stat
@@ -1314,9 +1461,9 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
   // line 2: model badge, time, activity
   let cx2 = tx
   if (model) {
-    const bw = textWidth(model, 13) + 14
-    body += `<rect x="${tx}" y="${y2 - 14.5}" width="${n2(bw)}" height="20" rx="6" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".18"/>` +
-      `<text x="${tx + 7}" y="${y2}" font-size="13" fill="${INK2}">${esc(model)}</text>`
+    const bw = textWidth(model, 14) + 14
+    body += `<rect x="${tx}" y="${y2 - 15}" width="${n2(bw)}" height="20" rx="6" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".18"/>` +
+      `<text x="${tx + 7}" y="${y2}" font-size="14" fill="${INK2}">${esc(model)}</text>`
     cx2 += bw + 10
   }
   if (st === 'running') {
@@ -1364,8 +1511,11 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
       `<path d="M${n2(bx + pw + 6)} ${n2(mid)}H${n2(bx + bw)}" stroke="${NEEDS_YOU}" stroke-opacity=".45" stroke-width="3" stroke-linecap="round" stroke-dasharray="0 5" fill="none"/>`
   } else if (st === 'running' && !moving) {
     const pw = Math.round(bw * 0.28)
+    defs += `<radialGradient id="hhead"><stop offset="0" stop-color="${lighten(rc, 0.4)}" stop-opacity=".8"/><stop offset="1" stop-color="${rc}" stop-opacity="0"/></radialGradient>`
     body += `<rect x="${bx}" y="${barY}" width="${pw}" height="${bh}" rx="2.5" fill="url(#hbar)"/>` +
-      `<path d="M${n2(bx + pw + 6)} ${n2(mid)}H${n2(bx + bw)}" stroke="${rc}" stroke-opacity=".55" stroke-width="3" stroke-linecap="round" stroke-dasharray="0 5" fill="none"/>`
+      // the comet's head, in the crab's colour (still: the clock is what moves on a card)
+      `<circle cx="${n2(bx + pw - 2.5)}" cy="${n2(mid)}" r="9" fill="url(#hhead)"/><circle cx="${n2(bx + pw - 2.5)}" cy="${n2(mid)}" r="3.8" fill="${lighten(rc, 0.6)}"/>` +
+      `<path d="M${n2(bx + pw + 9)} ${n2(mid)}H${n2(bx + bw)}" stroke="${rc}" stroke-opacity=".55" stroke-width="3" stroke-linecap="round" stroke-dasharray="0 5" fill="none"/>`
   } else if (st === 'running') {
     const pw = Math.round(bw * 0.28)
     body += `<rect x="${bx}" y="${barY}" width="${n2(bw)}" height="${bh}" rx="2.5" fill="#ffffff" fill-opacity=".08"/>`
