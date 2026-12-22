@@ -58,6 +58,13 @@ strip only watches a loop. It never stops one.
 
 <img src="preview/strip-loop-wait.png" alt="Status strip: Next check 2:29, 8 rounds, 6 quiet, 2 changed. The crab sleeps by a clock." width="480">
 
+**How much longer:** after the clock. "12 min left of your 20 min" when you gave
+a time limit. "Likely under 10 min more" is learned from your past jobs: about
+4 in 5 stay under it. It can go up on a long job. The job lengths stay on your
+computer.
+
+<img src="preview/strip-eta-likely.png" alt="Status strip: Working, 1:20, likely under 10 min more" width="480">
+
 **Other chats:** a row of small crabs, one for each other open chat.
 
 <img src="preview/strip-others.png" alt="Status strip with small crabs for other chats; one waves" width="480">

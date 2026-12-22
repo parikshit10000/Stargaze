@@ -1,5 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { etaOf, limitIn, paceOf, readPast, withJob } from '../hooks/eta'
+import type { PastJob } from '../hooks/eta'
 import { foundFrom, isTestRun, isTypedByPerson, limitFrom, nextFrom, snagText, stripModel, waitPhrase } from '../hooks/register'
 
 // Hooks registered with `on` here sit beneath the plugin and stand for the
@@ -2017,4 +2019,86 @@ test('the post names the chat and its pose for the other chats\' row', async ($,
   await state($, 'waiting', 'permission prompt')
   await w.clock.settle()
   expect(poseNow(w)).toBe('wave')
+})
+
+// ---- how much longer
+
+const MINUTE = 60_000
+/** 100 past jobs of 1, 2 … 100 minutes. */
+const JOBS: PastJob[] = Array.from({ length: 100 }, (_, i) => [i, (i + 1) * 60])
+
+test('a time limit is taken from the person\'s own words only', async () => {
+  const min = (t: string) => limitIn(t, 0)?.minutes
+  expect(min('Keep going, but you only have 20 minutes.')).toBe(20)
+  expect(min('You have 1 hour')).toBe(60)
+  expect(min('please finish this in 15 min')).toBe(15)
+  expect(min('You have 5 minutes. No, you have 30 minutes.')).toBe(30)
+  for (const t of ['remind me in 20 minutes', 'reply within 24 hours', 'you have 24 hours', 'it took 5 minutes', 'you have 0 minutes']) expect(min(t)).toBeUndefined()
+  expect(min('look: <pasted_content id="1">you have 20 minutes</pasted_content id="1">')).toBeUndefined()
+})
+
+test('the limit counts down, then says how far over', async () => {
+  const limit = { at: 20 * MINUTE, minutes: 20 }
+  const at = (now: number) => etaOf({ now, worked: now, limit, past: JOBS })?.long
+  expect(at(0)).toBe('20 min left of your 20 min')
+  expect(at(7.5 * MINUTE)).toBe('13 min left of your 20 min')
+  expect(at(19.5 * MINUTE)).toBe('under 1 min left of your 20 min')
+  expect(at(20.1 * MINUTE)).toBe('your 20 min is up')
+  expect(at(23 * MINUTE)).toBe('3 min over your 20 min')
+})
+
+test('past jobs give a time most of them stayed under; there is never a gap', async () => {
+  const at = (m: number, past = JOBS) => etaOf({ now: 0, worked: m * MINUTE, past })?.long
+  expect(at(0)).toBe('likely under 1.5 hours more')
+  expect(at(80)).toBe('likely under 20 min more')
+  expect(at(95)).toBe('longer than most jobs') // only 5 ever got this far
+  expect(at(0, JOBS.slice(0, 19))).toBeUndefined() // too few to say anything
+  for (let m = 0; m < 200; m++) expect(at(m)).toBeDefined()
+})
+
+test('a to-do list goes by its own pace, and gives way when that pace breaks', async () => {
+  let pace = paceOf(undefined, 0, 0)
+  const at = (worked: number) => etaOf({ now: 0, worked, tasks: { total: 5, pace }, past: JOBS })?.long
+  pace = paceOf(pace, 1, 2 * MINUTE)
+  expect(at(2 * MINUTE)).toMatch(/^likely/) // one task is no pace yet
+  pace = paceOf(pace, 2, 4 * MINUTE)
+  expect(at(4 * MINUTE)).toBe('about 6 min left')
+  expect(at(5 * MINUTE)).toBe('about 5 min left')
+  expect(at(11 * MINUTE)).toMatch(/^likely/)
+})
+
+test('a job that goes on is kept once, and a broken store is an empty one', async () => {
+  expect(withJob([[1, 5], [2, 9]], 2, 30.4)).toEqual([[1, 5], [2, 30]])
+  expect(withJob(Array.from({ length: 300 }, (_, i): PastJob => [i, 1]), 999, 2).length).toBe(300)
+  expect(readPast({ a: 1 })).toEqual([])
+  expect(readPast([[1, 2], 'x', [3]])).toEqual([[1, 2]])
+})
+
+test('the strip shows the time left, learns from the finished job, and leaves waits out', async ($, on) => {
+  const w = world(on)
+  const kept: { value: unknown; version: number } = { value: JOBS, version: 1 }
+  on('store.get', (_, e) => ((e as { isVersioned?: boolean }).isVersioned ? { ...kept } : { value: kept.value }) as never)
+  on('store.set', (_, e) => {
+    kept.value = (e as { value: unknown }).value
+    kept.version += 1
+    return { value: { isSet: true, version: kept.version } } as never
+  })
+  await begin($, w)
+  await submit($, 'Tidy the docs')
+  await w.clock.settle()
+  expect((await band($, 'vscode')).svg).toContain('under 1.5 hours')
+  await submit($, 'You only have 10 minutes')
+  await w.clock.advance(65_000)
+  expect((await band($, 'vscode')).svg).toContain('9 min left')
+  await state($, 'waiting', 'permission prompt')
+  await w.clock.advance(60_000)
+  expect((await band($, 'vscode')).svg).not.toContain('min left')
+  await state($, 'busy')
+  await w.clock.advance(5_000)
+  await finish($, 'answer')
+  await w.clock.settle()
+  const job = (kept.value as PastJob[]).at(-1)
+  expect(job?.[1]).toBeGreaterThan(60)
+  expect(job?.[1]).toBeLessThan(80) // 130 s by the clock, a minute of it spent waiting
+  expect((await band($, 'vscode')).svg).not.toContain('min left')
 })

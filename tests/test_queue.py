@@ -326,6 +326,51 @@ class QueueTest(unittest.TestCase):
         self.prompt_hook("me")
         self.assertIsNone(child.poll())
 
+    def ask_hook(self, tool, given, event="PermissionRequest", session="me", path=""):
+        e = {"session_id": session, "cwd": "C:\\work\\alpha", "tool_name": tool, "tool_input": given,
+             "hook_event_name": event, "transcript_path": path}
+        stdin = io.TextIOWrapper(io.BytesIO(json.dumps(e).encode()), encoding="cp1252")
+        with mock.patch.object(sys, "stdin", stdin), \
+                mock.patch.object(sys, "stdout", io.StringIO()) as out:
+            self.assertEqual(speak.hook_ask_mode(), 0)
+        self.assertEqual(out.getvalue(), "")        # never a decision
+
+    QUESTION = {"questions": [{"question": "Which colour?", "options": [{"label": "Red"}, {"label": "Blue"}]}]}
+
+    def test_a_question_is_read_once_with_its_answers(self):
+        self.ask_hook("AskUserQuestion", self.QUESTION, "PreToolUse")
+        self.ask_hook("AskUserQuestion", self.QUESTION)
+        self.assertEqual(self.texts(), ["Claude asks: Which colour? You can pick: Red; Blue."])
+
+    def test_a_permission_says_what_for_and_never_the_command(self):
+        self.ask_hook("Bash", {"command": "rm -rf build", "description": "Delete the build output"})
+        self.ask_hook("Edit", {"file_path": "C:\\x\\secret.py"})
+        self.ask_hook("ExitPlanMode", {"plan": "# x"})
+        self.assertEqual(sorted(self.texts()), [
+            "Claude needs your OK to change a file.",
+            "Claude needs your OK to run a command: Delete the build output."])
+
+    def test_a_question_goes_before_the_replies_that_wait(self):
+        for n in range(5):
+            self.hook(f"s{n}", f"Reply {n}.")
+        self.ask_hook("Edit", {})
+        self.assertEqual(self.texts()[0], "Claude needs your OK to change a file.")
+        self.assertEqual(self.texts()[1:], [f"Reply {n}." for n in range(1, 5)])
+
+    def test_a_question_answered_meanwhile_is_not_read(self):
+        for ago, played in ((0, []), (60, ["Claude needs your OK to change a file."])):
+            self.played.clear()
+            path = self.asked_turn("me", ago)       # an entry before or after the question
+            speak.write_queue([{"text": "Claude needs your OK to change a file.", "session_id": "me",
+                                "label": "me", "ts": time.time() - 30, "ask": path}])
+            speak.drain()
+            self.assertEqual(self.played, played)
+
+    def test_always_read_off_keeps_questions_quiet_too(self):
+        self.cfg["auto_read"] = False
+        self.ask_hook("AskUserQuestion", self.QUESTION, "PreToolUse")
+        self.assertEqual(self.texts(), [])
+
     def test_loops_and_notices_are_not_the_person(self):
         self.hook("me", "Waiting.")
         self.prompt_hook("me", source="loop_wakeup")

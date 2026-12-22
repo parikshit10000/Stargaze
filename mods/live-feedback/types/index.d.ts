@@ -79,6 +79,8 @@ export type LiveState = {
   doing?: 'read' | 'hammer' | 'type' | 'search'
   /** A result just now: cleared after 2 s. */
   reaction?: 'cheer' | 'slump'
+  /** How much longer, in words; written only when the words change (hooks/eta.ts). */
+  eta?: { long: string; short: string }
   /** Whole minutes with no news, from 3 on. */
   quietMin?: number
   /** Times the same step with the same input failed in a row, from 1. */

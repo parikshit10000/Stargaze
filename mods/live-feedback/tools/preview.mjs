@@ -70,6 +70,8 @@ const STATES = [
   ['hammer', 'Working: changing files, one step failed', S({ phase: 'working', turnStartedAt: NOW - 80000, doing: 'hammer', nowText: 'Editing extension.js', facts: FACTS })],
   ['type', 'Working: running a command', S({ phase: 'working', doing: 'type', nowText: 'Running the tests', facts: { read: 4, changed: 2, ran: 3, failed: 0 } })],
   ['search', 'Working: searching', S({ phase: 'working', doing: 'search', nowText: 'Searching for the pause button', facts: { read: 1, changed: 0, ran: 0, failed: 0 } })],
+  ['eta-likely', 'How much longer: learned from past jobs', S({ phase: 'working', turnStartedAt: NOW - 80000, doing: 'hammer', nowText: 'Editing extension.js', facts: FACTS, eta: { long: 'likely under 10 min more', short: 'under 10 min' } })],
+  ['eta-limit', 'How much longer: a time limit the person gave', S({ phase: 'working', turnStartedAt: NOW - 480000, doing: 'type', nowText: 'Running the tests', facts: FACTS, eta: { long: '12 min left of your 20 min', short: '12 min left' } })],
   ['tasks-7', 'A task list: one segment per task, the only bar', S({ phase: 'working', doing: 'hammer', nowText: 'Editing player.js', tasks: seven, facts: FACTS, helpers: { running: 2, total: 3 } })],
   ['tasks-14', '14 tasks', S({ phase: 'working', turnStartedAt: NOW - 754000, doing: 'type', nowText: 'Running the tests', tasks: many })],
   ['quiet', 'No news for 3 minutes', S({ phase: 'working', turnStartedAt: NOW - 5 * MIN, doing: 'type', nowText: 'Running the tests', quietMin: 3, facts: FACTS })],

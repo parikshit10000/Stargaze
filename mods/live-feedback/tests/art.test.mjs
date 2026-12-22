@@ -692,7 +692,8 @@ check('no overlaps, every state and width', () => {
   const full = { others, limit: { pct: 82, resets: '3:00 PM' }, facts: FACTS, helpers: { running: 2, total: 2 } }
   let seen = 0
   for (const m of [...Object.values(MODELS), S({ loop: LOOP }), S({ phase: 'working', loop: LOOP }), S({ recap: { asked: 'A long thing that was asked some time ago', changed: 3, next: 'run the tests' } })]) {
-    for (const extra of [{}, full]) for (const w of [280, 320, 360, 480, 560, 800, 1000, 1600]) {
+    const eta = { long: 'likely under 1.5 hours more', short: 'under 1.5 hours' }
+    for (const extra of [{}, full, { eta }, { ...full, eta }]) for (const w of [280, 320, 360, 480, 560, 800, 1000, 1600]) {
       const boxes = []
       const { height } = stripSvg({ ...m, ...extra }, { width: w, boxes })
       const at = `${m.phase} @${w}`
@@ -708,6 +709,18 @@ check('no overlaps, every state and width', () => {
     }
   }
   assert.ok(seen > 500, 'many states checked')
+})
+check('how much longer: on the strip at every width, whatever else is there', () => {
+  const eta = { long: 'likely under 10 min more', short: 'under 10 min' }
+  const others = { chats: ['wave', 'hammer'].map((pose) => ({ session: 's', title: 'Some chat', pose })), more: 0 }
+  const extras = [{}, { tasks: seven }, { facts: FACTS }, { others }, { helpers: { running: 2, total: 2 } }, { quietMin: 4 }, { repeats: 3, nowText: 'Running a long test of everything there is' }, { errorText: 'That command did not work' }]
+  for (const phase of ['thinking', 'working']) for (const x of extras) for (const w of [280, 320, 360, 420, 480, 560, 800, 1200, 1600]) {
+    const f = stripSvg(S({ phase, eta, nowText: 'Running the tests', ...x }), { width: w })
+    assert.ok(words(f.svg).includes('under 10 min'), `${phase} ${Object.keys(x)} @${w}: ${words(f.svg)}`)
+    assert.ok(f.alt.includes('Likely under 10 min more'), 'and in the alt text')
+  }
+  assert.ok(words(stripSvg(S({ phase: 'working', eta }), { width: 800 }).svg).includes('likely under 10 min more'), 'in full when there is room')
+  for (const phase of ['idle', 'waiting', 'done', 'error']) assert.ok(!stripSvg(S({ phase, eta }), { width: 800 }).svg.includes('10 min'), `not while ${phase}`)
 })
 check('no words under 13 px', () => {
   for (const [name, r] of outputs) for (const [, size] of r.svg.matchAll(/font-size="([\d.]+)"/g)) assert.ok(Number(size) >= 13, `${name}: ${size}`)

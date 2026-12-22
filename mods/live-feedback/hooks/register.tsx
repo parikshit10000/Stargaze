@@ -5,6 +5,8 @@
 // ever named like the JSX factory; drawn state lives in atoms; render
 // hooks only read.
 import { atom, read, update } from 'claude-code'
+import { etaOf, limitIn, paceOf, readPast, withJob } from './eta'
+import type { Limit, Pace, PastJob } from './eta'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import { STATE_COLOURS, fmtClock, fmtTokens, helperCardSvg, helpersHeaderSvg, poseOf, shortModel, stripSvg } from './art'
@@ -465,6 +467,7 @@ export function stripModel(
   return {
     ...(isBusy && s.nowText ? { nowText: s.nowText } : {}),
     ...(isBusy && s.doing ? { doing: s.doing } : {}),
+    ...(isBusy && s.eta ? { eta: s.eta } : {}),
     ...(isBusy && s.quietMin ? { quietMin: s.quietMin } : {}),
     ...(isBusy && (s.repeats ?? 0) >= REPEATS_FROM ? { repeats: s.repeats } : {}),
     ...(s.phase !== 'waiting' && s.reaction ? { reaction: s.reaction } : {}),
@@ -504,7 +507,7 @@ export function stripModel(
 /** Line 1 of the strip in plain words (the terminal draws this; art.ts draws its own). */
 export function headline(m: StripModel): string {
   const since = m.turnStartedAt === null ? '' : ` · ${fmtClock(Math.max(0, m.now - m.turnStartedAt))}`
-  const doing = m.nowText ? ` · ${m.nowText}` : ''
+  const doing = `${m.eta ? ` · ${m.eta.long}` : ''}${m.nowText ? ` · ${m.nowText}` : ''}`
   const between = m.loop && (m.phase === 'done' || m.phase === 'idle') && !m.stopped ? m.loop : undefined
   if (between) return between.nextAt === null ? 'Loop on · waiting for the next round' : `Loop on · next check at ${clockText(between.nextAt)}`
   switch (m.phase) {
@@ -971,6 +974,9 @@ async function sendEnded($: E$): Promise<void> {
 function cancelTimers(): void {
   for (const t of [postTimer, fadeTimer, errorTimer, idleTimer, refreshTimer, stillTimer, stopTimer, owedTimer, waitTimer, dozeTimer, reactionTimer, quietTimer, loopLateTimer, othersTimer]) t?.cancel()
   postTimer = fadeTimer = errorTimer = idleTimer = refreshTimer = stillTimer = stopTimer = owedTimer = waitTimer = dozeTimer = reactionTimer = quietTimer = loopLateTimer = othersTimer = undefined
+  etaTimer?.cancel()
+  etaTimer = undefined
+  job = undefined
   failedKey = planText = crons = undefined
   dropHeld()
   stopTick()
@@ -1026,6 +1032,59 @@ async function news($: E$): Promise<void> {
   lastNewsAt = await now($)
   if ((await read($, live)).quietMin !== undefined) await update($, live, (s): LiveState => ({ ...s, quietMin: undefined }))
   if (!quietTimer) quietLater($, QUIET_FROM_MIN * 60_000)
+}
+
+// ---- how much longer (hooks/eta.ts)
+
+const ETA_MS = 5_000
+let etaTimer: Timer | undefined
+// The person's own job now running: its clock, waits left out.
+let job: { start: number; waited: number; beat: number; pace?: Pace } | undefined
+let timeLimit: Limit | undefined
+let past: PastJob[] = []
+
+/** Start or go on counting. A loop's round is not a job of its own: its countdown is on the strip. */
+async function startEta($: E$, isRound: boolean): Promise<void> {
+  const start = (await read($, live)).turnStartedAt
+  if (isRound || start === null) {
+    job = undefined
+    return
+  }
+  const at = await now($)
+  if (job?.start === start) job.beat = at
+  else job = { start, waited: 0, beat: at }
+  past = readPast(await $.store.get('jobs').catch(() => undefined))
+  if (!etaTimer) etaTimer = $.clock.every(ETA_MS, () => void refreshEta($).catch(() => {}))
+  await refreshEta($)
+}
+
+async function refreshEta($: E$): Promise<void> {
+  const s = await read($, live)
+  if (!job || !isActive(s.phase)) {
+    etaTimer?.cancel()
+    etaTimer = undefined
+    return
+  }
+  const at = await now($)
+  if (s.phase === 'waiting') job.waited += at - job.beat
+  job.beat = at
+  const worked = Math.max(0, at - job.start - job.waited)
+  job.pace = s.tasks ? paceOf(job.pace, doneCount(s.tasks), worked) : undefined
+  const eta = etaOf({ now: at, worked, limit: timeLimit, past, ...(s.tasks && job.pace ? { tasks: { total: s.tasks.length, pace: job.pace } } : {}) })
+  // Only new words are written: each write draws the strip again.
+  if (eta?.long !== s.eta?.long) await update($, live, (x): LiveState => ({ ...x, eta }))
+}
+
+/** A job ended with an answer: its length is what later guesses learn from. */
+async function endJob($: E$, at: number): Promise<void> {
+  if (!job) return
+  const seconds = (at - job.start - job.waited) / 1000
+  if (seconds < 1) return
+  for (let tries = 0; tries < 3; tries++) {
+    const held = await $.store.get('jobs', { isVersioned: true })
+    const { isSet } = await $.store.set('jobs', withJob(readPast(held.value), job.start, seconds), { ifVersion: held.version })
+    if (isSet) return // another chat may write at the same moment
+  }
 }
 
 /** One timer, at most one redraw a minute; it ends by itself when Claude is not at work. */
@@ -1738,6 +1797,8 @@ export const register: Register = on => {
       const typed = isTypedByPerson(e)
       const isRound = e.origin?.kind === 'scheduled-trigger'
       if (typed && e.command === undefined) {
+        const at = await now($)
+        timeLimit = limitIn(e.text, at) ?? (timeLimit && timeLimit.at > at ? timeLimit : undefined)
         const asked = askedFrom(e.text)
         await saveMemo($, (m): Memo => ({ title: m.title, first: m.first ?? asked, asked: asked ?? m.asked, changed: 0 }))
       }
@@ -1755,6 +1816,7 @@ export const register: Register = on => {
           if (l) await setLoop($, { ...l, round: l.round + 1, isRunning: true, nextAt: null, dueAt: undefined, noop: undefined })
         }
         await startTurn($, typed ? e.text : undefined, typed || isRound)
+        await startEta($, isRound).catch(() => {})
       } else if (typed) {
         freshNext = true // a typed command that runs a model turn starts a fresh one
       }
@@ -1803,7 +1865,10 @@ export const register: Register = on => {
     try {
       if (e.agentId === undefined) {
         const s = await read($, live)
-        if (!isActive(s.phase)) await startTurn($, undefined)
+        if (!isActive(s.phase)) {
+          await startTurn($, undefined)
+          await startEta($, job === undefined).catch(() => {}) // goes on from the person's job, or is not theirs
+        }
       }
     } catch {
       // the turn goes on whatever happens here
@@ -2212,9 +2277,10 @@ export const register: Register = on => {
         const s = await read($, live)
         const isQuiet = await endRound($, e.reason, s.files.length).catch(() => false)
         await saveMemo($, (m): Memo => ({ ...m, endedAt: at, changed: s.files.length, next: e.reason === 'answer' ? nextFrom(e.answer ?? '') : undefined })).catch(() => {})
-        await update($, live, (x): LiveState => ({ ...x, planReady: undefined, quietMin: undefined, repeats: undefined, doing: undefined, reaction: undefined }))
+        await update($, live, (x): LiveState => ({ ...x, eta: undefined, planReady: undefined, quietMin: undefined, repeats: undefined, doing: undefined, reaction: undefined }))
         quietTimer?.cancel()
         quietTimer = undefined
+        if (e.reason === 'answer') await endJob($, at).catch(() => {})
         dozeLater($, s.turn)
         if (e.reason === 'answer') {
           const lastTurnMs = s.turnStartedAt !== null ? Math.max(0, at - s.turnStartedAt) : e.durationMs

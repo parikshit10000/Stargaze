@@ -1407,16 +1407,21 @@ def write_queue(items: list) -> None:
     os.replace(tmp, QUEUEFILE)
 
 
-def enqueue(text: str, session_id: str, label: str, asked: float = 0) -> None:
+def enqueue(text: str, session_id: str, label: str, asked: float = 0,
+            ask: str = "") -> None:
     """Add a reply to the queue. The newest is never the one left out: a full
     queue lets go of its oldest, and what this chat said before `asked` (the
-    person's last message there) goes too."""
+    person's last message there) goes too. `ask` (a transcript) marks a question
+    that holds Claude up: it goes first, and is dropped once answered."""
     with queue_lock():
         items = [i for i in read_queue()
                  if i.get("session_id") != session_id or i["ts"] >= asked]
-        items.append({"text": text, "session_id": session_id, "label": label,
-                      "ts": time.time()})
-        write_queue(items[-QUEUE_MAX:])
+        item = {"text": text, "session_id": session_id, "label": label, "ts": time.time()}
+        if ask:
+            items = [{**item, "ask": ask}] + items[-(QUEUE_MAX - 1):]
+        else:
+            items = (items + [item])[-QUEUE_MAX:]
+        write_queue(items)
 
 
 def reading_now() -> dict:
@@ -1578,6 +1583,8 @@ def drain() -> int:
                 return 0
             item = items.pop(0)
             write_queue(items)
+        if item.get("ask") and answered(pathlib.Path(item["ask"]), item["ts"]):
+            continue
         chat = item.get("session_id") or item.get("label", "")
         try:
             last = LASTCHATFILE.read_text(encoding="utf-8")
@@ -1679,6 +1686,82 @@ def last_asked(path: pathlib.Path) -> float:
             return when.timestamp()
     except Exception:                             # noqa: BLE001 — deliberate
         pass
+    return 0
+
+
+ASK_FRESH = 3               # seconds in which a question cannot be old news
+
+
+def answered(path: pathlib.Path, ts: float) -> bool:
+    """Has this chat moved on since it asked? Its answer, or the result of the
+    step that was allowed, is written down as a user entry."""
+    if time.time() - ts < ASK_FRESH:
+        return False
+    try:
+        with path.open("rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - TURN_TAIL))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+        for line in reversed(lines):
+            if '"user"' not in line or '"timestamp"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(e, dict) and e.get("type") == "user" and not e.get("isSidechain"):
+                when = datetime.datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00"))
+                return when.timestamp() > ts
+    except Exception:                             # noqa: BLE001 — deliberate
+        pass
+    return False
+
+
+def ask_words(event: dict) -> str:
+    """What to say when Claude stops for the person. Never a raw command."""
+    tool, given = str(event.get("tool_name") or ""), event.get("tool_input")
+    given = given if isinstance(given, dict) else {}
+    if tool == "AskUserQuestion":
+        said = []
+        for q in given.get("questions") or []:
+            if not isinstance(q, dict) or not q.get("question"):
+                continue
+            labels = [str(o["label"]).rstrip(".") for o in q.get("options") or []
+                      if isinstance(o, dict) and o.get("label")]
+            said.append(str(q["question"]) + (f" You can pick: {'; '.join(labels)}." if labels else ""))
+        return spoken_form("Claude asks: " + " Next question: ".join(said), 1200) if said else ""
+    if event.get("hook_event_name") != "PermissionRequest" or tool == "ExitPlanMode":
+        return ""                                    # a plan has its own reading
+    what = ("run a command" if tool in ("Bash", "PowerShell")
+            else "change a file" if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit")
+            else "read a file" if tool in ("Read", "Glob", "Grep")
+            else "open a web page" if tool == "WebFetch"
+            else "search the web" if tool == "WebSearch" else "use a tool")
+    why = spoken_form(str(given.get("description") or ""), 160) if what == "run a command" else ""
+    return f"Claude needs your OK to {what}{': ' + why if why else ''}".rstrip(".") + "."
+
+
+def hook_ask_mode() -> int:
+    """PreToolUse (AskUserQuestion) and PermissionRequest entry. It only
+    observes: anything on stdout could be read as the person's decision."""
+    try:
+        event = json.loads(_stdin_text() or "{}")
+        # A question can come through both events: the first one speaks.
+        if (event.get("tool_name") == "AskUserQuestion"
+                and event.get("hook_event_name") == "PermissionRequest"):
+            return 0
+        text = ask_words(event) if load_config().get("auto_read") else ""
+        if not text:
+            return 0
+        path = event.get("transcript_path", "")
+        session = str(event.get("session_id") or path)
+        asked = last_asked(pathlib.Path(path)) if path else 0
+        enqueue(text, session, chat_label(event.get("cwd", ""), session, path), asked, ask=path or "?")
+        make_way(session, asked, playing=True)
+        if not drain_alive():
+            detach(["--drain"])
+    except Exception as e:                        # noqa: BLE001 — deliberate
+        print(f"read-aloud ask hook: {e}", file=sys.stderr)
     return 0
 
 
@@ -1966,6 +2049,7 @@ def main() -> int:
     ap.add_argument("--detach", action="store_true")
     ap.add_argument("--hook", action="store_true")
     ap.add_argument("--hook-plan", action="store_true", dest="hook_plan")
+    ap.add_argument("--hook-ask", action="store_true", dest="hook_ask")
     ap.add_argument("--hook-prompt", action="store_true", dest="hook_prompt")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--drain", action="store_true", help=argparse.SUPPRESS)
@@ -2001,6 +2085,8 @@ def main() -> int:
         return hook_mode()
     if args.hook_plan:
         return hook_plan_mode()
+    if args.hook_ask:
+        return hook_ask_mode()
     if args.hook_prompt:
         return hook_prompt_mode()
     if args.stop:

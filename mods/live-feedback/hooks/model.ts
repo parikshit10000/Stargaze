@@ -183,6 +183,8 @@ export interface StripModel {
   facts?: Facts
   /** Whole minutes with no news while thinking/working, from 3 on. Never said while waiting on the person. */
   quietMin?: number
+  /** thinking/working: how much longer, in words, and a shorter form (hooks/eta.ts). */
+  eta?: { long: string; short: string }
   /** The same step with the same input failed this many times in a row (3 or more). */
   repeats?: number
   /** Which working pose fits the tool now running (read, hammer, type, search). Absent: think. */

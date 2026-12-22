@@ -834,6 +834,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
 
   // ---- what is going on, in words
   const nowText = busy ? clean(mm.nowText, 200) || (phase === 'thinking' ? 'Reading your message' : STEP_WORDS[mm.step as Step] ?? 'Working on it') : ''
+  const eta = busy && mm.eta ? { long: clean(mm.eta.long, 60), short: clean(mm.eta.short, 40) } : null
   const stepError = busy ? clean(mm.errorText, 200) : ''
   const quiet = busy ? count(mm.quietMin) : 0
   const repeats = busy ? count(mm.repeats) : 0
@@ -916,6 +917,13 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   const rows: Row[] = []
   const words = (size: number, parts: Part[]): void => { if (parts.length) rows.push({ size, draw: (x, y, w) => runs(parts, x, y, size, w).svg }) }
   const plain = (t: string, fill = INK2): Part => ({ t, fill })
+  // How much longer: after the clock on line 1, in the longest words that leave
+  // the chips their room; a panel too narrow for that has it first on the last line.
+  const line1Used = partsWidth([{ t: title, fill: INK, b: 'b' as const }], fs1) + textWidth(SEP, fs1) + (clock ? Math.max(timerWidth(clock.at, fs1), 4 * 0.539 * fs1 + 0.217 * fs1) : 0)
+  const chipsNeed = (mm.limit && num(mm.limit.pct) >= 75 ? 100 : 0) + (running > 0 || helpersTotal > 0 ? 105 : 0)
+  const etaFits = (t: string, spare: number): boolean => line1Used + textWidth(SEP + t, fs1) + spare <= x1Top - x0
+  const etaTop = !eta ? '' : [eta.long, eta.short].find((t) => t && etaFits(t, chipsNeed)) ?? (etaFits(eta.short, 0) ? eta.short : '')
+  const etaLow: Part[] = eta && !etaTop ? [{ t: eta.short, fill: INK }] : []
   const factsAt = (size: number, w = max): Part[] => factParts(factsThatFit(facts, size, w))
   /** Words that must be read whole: a second line when one is not enough. True when it took two. */
   const wrapped = (size: number, p: Part): boolean => {
@@ -931,7 +939,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   let barTasks: Task[] | null = null
   const pushTasks = (list: Task[]): void => {
     const [a, b] = taskLine(list, phase)
-    words(fs3, joined([{ t: a, fill: INK, b: 's6' as const }, ...(b ? [plain(b)] : [])]))
+    words(fs3, joined([...etaLow, { t: a, fill: INK, b: 's6' as const }, ...(b ? [plain(b)] : [])]))
     barTasks = list
   }
   if (busy) {
@@ -945,10 +953,13 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
     const side = shared && wide ? factsAt(fs3, max - partsWidth(main, fs2) - 32) : []
     if (side.length) rows.push({ size: fs2, draw: (x, y, w) => runs(main, x, y, fs2, w).svg + runs(side, x + partsWidth(main, fs2) + 28, y, fs3, w).svg })
     else words(fs2, split && lead ? [lead] : main)
-    if (split && rest) words(fs3, [plain(rest.t.slice(SEP.length))])
+    if (split && rest) words(fs3, [...etaLow, ...(etaLow.length ? [plain(SEP, INK3)] : []), plain(rest.t.slice(SEP.length))])
     else if (tasks) pushTasks(tasks)
     else if (loop?.rounds.length) loopLine(fs3)
-    else words(fs3, factsAt(fs3))
+    else {
+      const got = factsAt(fs3, max - (etaLow.length ? partsWidth(etaLow, fs3) + textWidth(SEP, fs3) : 0))
+      words(fs3, [...etaLow, ...(etaLow.length && got.length ? [plain(SEP, INK3)] : []), ...got])
+    }
   } else if (phase === 'waiting') {
     // a question that needs two lines takes the clock's place
     if (!wrapped(fs2, { t: question, fill: INK, b: 'b' })) rows.push({
@@ -1029,6 +1040,11 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
     css += t.css
     used += clockGap + timerRoom
   }
+  if (etaTop) {
+    const said = runs([{ t: SEP, fill: INK3 }, plain(etaTop, INK2)], x0 + used, y1, fs1, x1Top - x0 - used)
+    body += said.svg
+    used += said.w
+  }
   boxes.push({ kind: 'text', x0, y0: y1 - fs1 * 0.75, x1: x0 + used, y1: y1 + fs1 * 0.25 })
 
   // a long clock beside the chats wins the room; the alt text still names them
@@ -1081,6 +1097,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   } else if (phase === 'done' && !loopWaits) alts.push(`Done${lastTook != null ? ` · took ${fmtClock(lastTook)}` : ''}`)
   else if (phase === 'error') alts.push(`${title} · ${clean(mm.errorText, 200) || 'The turn ended early'}`)
   else alts.push(`${title}${detail ? ` · ${detail}` : ''}${clockAlt}`)
+  if (eta) alts.push(eta.long.charAt(0).toUpperCase() + eta.long.slice(1))
   if (busy) alts.push([alarm, stepError, alarm && quiet >= 3 && repeats < 3 ? `still ${lowerNow}` : nowText].filter(Boolean).join('. '))
   if (idle && !stopped && lastTook != null && !loop && !recap) alts.push(`Last reply took ${fmtClock(lastTook)}`)
   if (factAlt && !stopped) alts.push(factAlt)
