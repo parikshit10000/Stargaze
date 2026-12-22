@@ -14,7 +14,35 @@ def said(md: str) -> str:
     return speak.spoken_form(md, 4000)
 
 
+class PartsTest(unittest.TestCase):
+    TEXT = ("Yes. The tests all pass now, and the sky stays where it is while the box grows. "
+            "Next I looked at the voice. " + "It reads one sentence after another without a break; " * 60)
+
+    def test_parts_start_short_and_never_outrun_the_voice(self):
+        parts = speak.chunk_text(self.TEXT, 120, 1200)
+        self.assertLessEqual(len(parts[0]), 120)
+        for a, b in zip(parts, parts[1:]):
+            self.assertLessEqual(len(b), max(120, 2 * len(a)))
+        self.assertEqual(" ".join(parts).split(), self.TEXT.split())      # nothing lost, no word cut
+
+    def test_a_long_sentence_is_cut_between_words(self):
+        text = "word " * 200 + "end"
+        parts = speak.chunk_text(text, 120, 400)
+        self.assertEqual(" ".join(parts).split(), text.split())
+        self.assertEqual(" ".join(speak.chunk_text(text, 30, 400)).split(), text.split())  # a tiny first part ends too
+        self.assertEqual("".join(speak.chunk_text("x" * 700, 120, 400)), "x" * 700)
+
+
 class SpokenFormTest(unittest.TestCase):
+    def test_signs_that_carry_meaning_are_said(self):
+        self.assertEqual(said("Keep it under <5 seconds, and z >= 3."), "Keep it under less than 5 seconds, and z at least 3.")
+        self.assertEqual(said("Open Settings > Apps > Startup."), "Open Settings, Apps, Startup.")
+        self.assertEqual(said("It is in C# now."), "It is in C sharp now.")
+        self.assertEqual(said("- [x] done one\n- [ ] still two"), "done one. still two.")
+        self.assertEqual(said("See (https://x.com/a), then go."), "See ( link ), then go.")
+        self.assertEqual(said("> a quoted line"), "a quoted line")
+        self.assertEqual(said("> 3 of the tests fail"), "3 of the tests fail")
+
     def test_a_windows_path_and_its_pointer_word_go(self):
         self.assertEqual(
             said(r"Evidence from C:\Users\sam\AppData\Local\Temp\probe\run1.png shows the strip works."),

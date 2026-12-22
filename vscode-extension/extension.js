@@ -163,6 +163,8 @@ function isPlaying() {
   // seconds of a run go on loading a voice, and a click lands in them.
   if (child && child.exitCode === null && !child.killed) return true;
   try {
+    // Older than this start of the computer: a power cut left it, and its number may be anyone's by now.
+    if (fs.statSync(PIDFILE).mtimeMs < Date.now() - os.uptime() * 1000 - 5000) return false;
     const pid = parseInt(fs.readFileSync(PIDFILE, 'utf8').trim(), 10);
     if (!pid) return false;
     process.kill(pid, 0);                 // signal 0 only asks: still alive?

@@ -181,8 +181,8 @@
     }).join('');
   }
 
-  // Two pictures, `EDGE` px larger than the panel on every side: the far stars
-  // and the band's dust, and the near stars. They drift at different speeds.
+  // Three pictures, `EDGE` px larger than the panel on every side: the far stars,
+  // the near stars, and the band's dust, which stays with the band.
   var EDGE = 48;
   function svgHead(w, h) {
     return '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '">';
@@ -191,14 +191,19 @@
     // Brackets too: encodeURIComponent leaves them, and the halos use url(#...).
     return 'url("data:image/svg+xml,' + encodeURIComponent(out.join('')).replace(/\(/g, '%28').replace(/\)/g, '%29') + '")';
   }
-  function farSvg(n, dust, w, h) {
-    var far = [[], [], [], []], fine = [[], [], [], []], i;
+  function farSvg(n, w, h) {
+    var far = [[], [], [], []], i;
     var out = [svgHead(w, h), '<g id="f">'];
     for (i = 0; i < farCount(n, w, h); i++) {
       var f = FAR[i];
       far[f.k].push('M' + (f.x * w).toFixed(1) + ' ' + (f.y * h).toFixed(1) + 'h0');
     }
-    out.push(tinyPaths(far, '#CBD8FF'), '</g><g id="d">');
+    out.push(tinyPaths(far, '#CBD8FF'), '</g></svg>');
+    return svgUrl(out);
+  }
+
+  function dustSvg(dust, w, h) {
+    var fine = [[], [], [], []], out = [svgHead(w, h), '<g id="d">'];
     var a = bandAngle(w, h), ca = Math.cos(a), sa = Math.sin(a);
     var cx = BAND.cx * w, cy = BAND.cy * h, half = 0.62 * Math.sqrt(w * w + h * h), sig = bandWidth(w, h) * 0.8;
     for (var j = 0; j < dust && j < DUST.length; j++) {
@@ -349,6 +354,7 @@
     // an accent inside a word; the side gutters keep their full brightness.
     '#cra-sky .cra-stars,#cra-sky .cra-far{position:absolute;left:-' + EDGE + 'px;top:-' + EDGE + 'px;bottom:-' + EDGE + 'px;' +
       'width:calc(200% + ' + 4 * EDGE + 'px);background-repeat:repeat-x}' +   // the picture twice, side by side: it flows without end
+    '#cra-sky .cra-dust{position:absolute;left:-' + EDGE + 'px;top:-' + EDGE + 'px;right:-' + EDGE + 'px;bottom:-' + EDGE + 'px;background-repeat:no-repeat}' +
     '#cra-sky .cra-starbox{' +
       '-webkit-mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.55) 9%,rgba(0,0,0,.55) 91%,#000 95%,#000 100%);' +
       'mask-image:linear-gradient(90deg,#000 0,#000 5%,rgba(0,0,0,.55) 9%,rgba(0,0,0,.55) 91%,#000 95%,#000 100%)}' +
@@ -604,6 +610,7 @@
     parts.milky.appendChild(parts.band);
     parts.starBox = div('cra-l cra-starbox', parts.flash);
     parts.farBox = div('cra-l cra-drift', parts.starBox);
+    parts.dustBox = div('cra-l cra-drift', parts.starBox);
     parts.nearBox = div('cra-l cra-drift', parts.starBox);
     parts.glints = [];
     parts.warm = div('cra-l cra-warm', parts.flash);
@@ -665,24 +672,43 @@
     return { w: Math.round(w), h: Math.round(h) };
   }
 
-  // Cut the message box out of the sky, round corners and all, so the box
-  // stands in front of it and keeps its own colours.
+  // Cut the message box, and a card that asks him something, out of the sky,
+  // round corners and all: they stand in front of it and keep their own colours.
+  var CARD = 'div[class*="permissionRequestContainer_"]';
   var hole = '';
-  function cutHole() {
-    var box = null, el = null, path = 'none';
+  function inFront() {
+    var els = Array.prototype.slice.call(document.querySelectorAll(CARD));
     if (composer && composer.isConnected) {
-      el = composer.querySelector('fieldset') || composer;
-      box = el.getBoundingClientRect();
-      if (!(box.width > 0 && box.height > 0)) { el = composer; box = el.getBoundingClientRect(); }
+      var box = composer.querySelector('fieldset'), r = box && box.getBoundingClientRect();
+      els.unshift(r && r.width > 0 && r.height > 0 ? box : composer);
     }
-    if (box && box.width > 0 && box.height > 0) {
-      var css = window.getComputedStyle(el), size = skySize();
-      var q = clamp(parseFloat(css.borderTopLeftRadius) || 0, 0, Math.min(box.width, box.height) / 2);
-      var f = function (v) { return Math.round(v * 100) / 100; };
-      var arc = function (x, y) { return 'a' + f(q) + ' ' + f(q) + ' 0 0 1 ' + f(x) + ' ' + f(y); };
-      path = 'path(evenodd,"M0 0H' + size.w + 'V' + size.h + 'H0Z M' + f(box.left + q) + ' ' + f(box.top) +
-        'h' + f(box.width - 2 * q) + arc(q, q) + 'v' + f(box.height - 2 * q) + arc(-q, q) +
-        'h' + f(2 * q - box.width) + arc(-q, -q) + 'v' + f(2 * q - box.height) + arc(q, -q) + 'Z")';
+    var boxes = [];
+    els.forEach(function (el) {
+      var r = el.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) return;
+      var b = { l: r.left, t: r.top, r: r.right, b: r.bottom, q: parseFloat(window.getComputedStyle(el).borderTopLeftRadius) || 0 };
+      // Two that touch become one hole: overlapping holes would cancel out.
+      for (var i = 0; i < boxes.length; i++) {
+        var o = boxes[i];
+        if (o.l >= b.r || o.r <= b.l || o.t >= b.b || o.b <= b.t) continue;
+        b = { l: Math.min(o.l, b.l), t: Math.min(o.t, b.t), r: Math.max(o.r, b.r), b: Math.max(o.b, b.b), q: Math.min(o.q, b.q) };
+        boxes.splice(i, 1);
+        i = -1;                                // it grew: compare with all of them again
+      }
+      boxes.push(b);
+    });
+    return boxes;
+  }
+  function cutHole() {
+    var boxes = inFront(), size = skySize(), path = 'none';
+    var f = function (v) { return Math.round(v * 100) / 100; };
+    if (boxes.length) {
+      path = 'path(evenodd,"M0 0H' + size.w + 'V' + size.h + 'H0Z' + boxes.map(function (b) {
+        var w = b.r - b.l, h = b.b - b.t, q = clamp(b.q, 0, Math.min(w, h) / 2);
+        var arc = function (x, y) { return 'a' + f(q) + ' ' + f(q) + ' 0 0 1 ' + f(x) + ' ' + f(y); };
+        return ' M' + f(b.l + q) + ' ' + f(b.t) + 'h' + f(w - 2 * q) + arc(q, q) + 'v' + f(h - 2 * q) + arc(-q, q) +
+          'h' + f(2 * q - w) + arc(-q, -q) + 'v' + f(2 * q - h) + arc(q, -q) + 'Z';
+      }).join('') + '")';
     }
     if (path === hole && root.style.clipPath) return;
     hole = path;
@@ -704,6 +730,7 @@
         if (f.querySelector('fieldset')) resizeObs.observe(f.querySelector('fieldset'));
       }
     }
+    if (resizeObs) document.querySelectorAll(CARD).forEach(function (c) { resizeObs.observe(c); });
     var b = 0;
     if (composer && composer.isConnected) {
       var vh = window.innerHeight || document.documentElement.clientHeight || 0;
@@ -731,10 +758,12 @@
     // A fade still running finishes now, so at most two pictures ever exist per depth.
     if (fadeTimer) { fadeTimer = cancel(fadeTimer); settleStars(); }
     var moving = fade && animOK();
-    var a = swapStars(parts.farBox, 'cra-far', farSvg(n, dust, w, h), n - was, was < 0, moving);
+    var a = swapStars(parts.farBox, 'cra-far', farSvg(n, w, h), n - was, was < 0, moving);
+    swapStars(parts.dustBox, 'cra-dust', dustSvg(dust, w, h), n - was, was < 0, moving);
     var b = swapStars(parts.nearBox, 'cra-stars', starSvg(n, w, h), n - was, was < 0, moving);
     if (a || b) fadeTimer = later(settleStars, 1300, 'stars');
     placeGlints(n, w, h);
+    if (skyTime && animOK()) moveSky(skyTime);     // a new size, or a sky made again: go on from here
   }
 
   // One depth's picture for the next; true when it fades.
@@ -760,7 +789,7 @@
 
   function settleStars() {
     fadeTimer = null;
-    [[parts.farBox, '.cra-far'], [parts.nearBox, '.cra-stars']].forEach(function (d) {
+    [[parts.farBox, '.cra-far'], [parts.dustBox, '.cra-dust'], [parts.nearBox, '.cra-stars']].forEach(function (d) {
       if (!d[0]) return;
       var all = d[0].querySelectorAll(d[1]), keep = null;
       for (var i = all.length - 1; i >= 0; i--) {
@@ -776,15 +805,17 @@
   // One slow clock moves everything. Every depth follows the same path, the near
   // ones further: that is what makes the sky look deep. The pace says what is
   // going on: quicker while Claude works, at rest when it is his moment.
-  var TICK_MS = 40, GLINTS = 9;
+  var TICK_MS = 40, SLOW_TICK_MS = 80, GLINTS = 9;
   var FLOW = 7, FAR_FLOW = 3;                  // px a second at pace 1: near stars, far stars
+  var laps = { near: 0, far: 0 };              // how much of the picture went by, 0..1: holds when the panel changes width
   var driftTimer = null, pace = 0, skyTime = 0, lastTick = 0;
   var lean = { x: 0, y: 0, toX: 0, toY: 0 };   // towards the pointer, -1..1
 
   function wantedPace() {
     var phase = live && live.phase;
     if (!root || !animOK() || document.hidden || held || touching || phase === 'waiting') return 0;
-    return phase === 'working' || phase === 'thinking' ? 3 : 1;
+    // With the companion gone nobody knows what Claude does: no hurry.
+    return (phase === 'working' || phase === 'thinking') && fails < 10 ? 3 : 1;
   }
 
   function wakeDrift() {
@@ -803,10 +834,12 @@
     pace += (to - pace) * Math.min(1, dt * 2.5);     // a second or so to pick up or to settle
     if (!to && pace < 0.04) { pace = 0; return; }    // at rest: no clock runs
     skyTime += dt * pace;
+    laps.near = (laps.near + dt * pace * FLOW / lap()) % 1;
+    laps.far = (laps.far + dt * pace * FAR_FLOW / lap()) % 1;
     lean.x += (lean.toX - lean.x) * Math.min(1, dt * 1.4) * Math.min(1, pace);
     lean.y += (lean.toY - lean.y) * Math.min(1, dt * 1.4) * Math.min(1, pace);
     moveSky(skyTime);
-    driftTimer = later(tick, TICK_MS, 'drift');
+    driftTimer = later(tick, to === 1 && pace < 1.1 ? SLOW_TICK_MS : TICK_MS, 'drift');   // slow steps are small anyway
   }
 
   function shift(el, x, y, scale) {
@@ -815,7 +848,7 @@
 
   // One picture of stars, in px: after that far the flow starts over, unseen.
   function lap() { return starW + 2 * EDGE; }
-  function flowed() { return (skyTime * FLOW) % lap(); }
+  function flowed() { return laps.near * lap(); }
 
   // Something that rides with the near stars, `x` px into their picture. When it
   // has left on the left it goes to the second copy, still out of sight.
@@ -826,9 +859,10 @@
 
   function moveSky(t) {
     var off = flowed(), x = Math.sin(t / 12), y = Math.sin(t / 15);
-    shift(parts.farBox, -((t * FAR_FLOW) % lap()) - 2 * lean.x, -2 * lean.y);
+    shift(parts.farBox, -laps.far * lap() - 2 * lean.x, -2 * lean.y);
     shift(parts.nearBox, -off - 7 * lean.x, -7 * lean.y);
     shift(parts.band, 40 * x - 3 * lean.x, 22 * y - 3 * lean.y);
+    shift(parts.dustBox, 40 * x - 3 * lean.x, 22 * y - 3 * lean.y);
     shift(parts.nebula, 48 * Math.sin(t / 9) - 5 * lean.x, 30 * Math.sin(t / 11) - 5 * lean.y, 1.04 - 0.04 * Math.cos(t / 15));
     shift(parts.blue, -52 * Math.sin(t / 8) - 9 * lean.x, 36 * Math.sin(t / 10) - 9 * lean.y, 1.05 - 0.05 * Math.cos(t / 13));
     if (bloomEl) ride(bloomEl.star, off);

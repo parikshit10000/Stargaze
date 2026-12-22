@@ -44,6 +44,7 @@ import contextlib
 import datetime
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -127,7 +128,7 @@ DEFAULTS = {
     "audio_latency": 0.15,  # seconds from player to ear; follow-along waits this long
     "max_chars": 12000,     # hard cap; ~14 minutes of speech
     "chunk_chars": 1800,    # per-request size, under every provider's limit
-    "first_chars": 260,     # first chunk is tiny: its size is the latency
+    "first_chars": 120,     # first part is tiny: its size is the wait (120: 2.8 s, 260: 5.4 s)
     "model": "",            # openai: default tts-1; openrouter: default fish-audio/s3-pro:free
     "pcm_rate": 44100,      # openrouter: sample rate of the raw PCM it returns
     "command": "",          # custom engine: template with {text} and/or {out}
@@ -355,10 +356,18 @@ def spoken_form(md: str, max_chars: int) -> str:
     # A link: keep its words, drop the URL; a link whose words ARE a path goes.
     s = re.sub(r"\[([^\]]*)\]\([^)]*\)",
                lambda m: "\x00" if _is_pathlike(m.group(1)) else m.group(1), s)
-    s = re.sub(r"https?://\S+", " link ", s)
+    s = re.sub(r"https?://[^\s)]+", " link ", s)
     s = re.sub(r"^\s*\|.*\|\s*$", " ", s, flags=re.M)   # tables
+    s = re.sub(r"^[ \t]*(?:>[ \t]+)+", "", s, flags=re.M)  # a quoted line's mark is no "more than"
     s = re.sub(r"^[ \t]*[-*+]\s+", "", s, flags=re.M)   # bullets
     s = re.sub(r"^#{1,6}\s*", "", s, flags=re.M)        # headings
+    s = re.sub(r"^\[[ xX]\]\s+", "", s, flags=re.M)      # a list's tick boxes
+    s = re.sub(r"\bC#(?!\w)", "C sharp", s)
+    s = re.sub(r"(?<=[\w)])[ ]?(>=|<=)[ ]?(?=[\w-])",
+               lambda m: " at least " if m.group(1) == ">=" else " at most ", s)
+    s = re.sub(r"(?<![\w<>=-])([<>])[ ]?(?=\d)",
+               lambda m: "more than " if m.group(1) == ">" else "less than ", s)
+    s = re.sub(r"(?<=\w) > (?=[A-Za-z])", ", ", s)        # "Settings > Apps"
     s = re.sub(r"[*#<>]+", "", s)                        # marks, before the holes are tidied
     s = re.sub(r"[ \t]*(?:→|⇒|➜|=>)[ \t]*", ", ", s)     # "Settings → Display"
     s = re.sub(r"(?<=\d)[ \t]?×[ \t]?(?=\d)", " by ", s)
@@ -435,36 +444,30 @@ def plan_points(md: str) -> str:
 
 
 def chunk_text(s: str, first: int, full: int) -> list[str]:
-    """Split at sentence boundaries; sizes ramp first → 4×first → full."""
-    def limits():
-        yield min(first, full)
-        yield min(4 * first, full)
-        while True:
-            yield full
-
-    gen = limits()
-    limit = next(gen)
+    """Split at sentence ends. The first part is short: you wait while it is made.
+    Each next one is at most twice as long as the one before, so it is ready
+    before that has been said (a voice service makes sound about 2.6 times as
+    fast as it plays, and needs half a second to begin)."""
     parts: list[str] = []
-    cur = ""
+    cur, limit = "", min(first, full)
+
+    def close(part: str) -> None:
+        nonlocal cur, limit
+        parts.append(part)
+        cur, limit = "", min(max(first, 2 * len(part)), full)
+
     for sent in re.split(r"(?<=[.!?;:]) +", s):
-        while len(sent) > limit:                # pathological unbroken run
-            take = limit - len(cur) - 1 if cur else limit
-            if take < 40:                       # no room left in this chunk
-                parts.append(cur)
-                cur = ""
-                limit = next(gen)
+        while len(sent) > limit:                # a sentence longer than the part may be
+            room = limit - len(cur) - 1 if cur else limit
+            if cur and room < 40:                       # no room left in this one
+                close(cur)
                 continue
-            head, sent = sent[:take], sent[take:]
-            cur = f"{cur} {head}".strip()
-            parts.append(cur)
-            cur = ""
-            limit = next(gen)
+            cut = sent.rfind(" ", 0, room + 1)  # between words, never inside one
+            head, sent = (sent[:cut], sent[cut + 1:]) if cut > 0 else (sent[:room], sent[room:])
+            close(f"{cur} {head}".strip())
         if cur and len(cur) + len(sent) + 1 > limit:
-            parts.append(cur)
-            cur = sent
-            limit = next(gen)
-        else:
-            cur = f"{cur} {sent}".strip()
+            close(cur)
+        cur = f"{cur} {sent}".strip()
     if cur:
         parts.append(cur)
     return parts
@@ -1075,6 +1078,10 @@ def stop() -> None:
         return
     if pid == os.getpid():
         return
+    if IS_WIN and not _reading_in(PIDFILE):      # it died without tidying up
+        _drop_parts(pid)
+        PIDFILE.unlink(missing_ok=True)
+        return
     try:
         if IS_WIN:
             _kill_tree_win(pid)
@@ -1625,8 +1632,18 @@ def _pid_in(path: pathlib.Path) -> int:
         return 0
 
 
-def _alive(pid: int) -> bool:
-    """Is this pid a running process of ours? Never os.kill(pid, 0) on Windows:
+def _reading_in(path: pathlib.Path) -> int:
+    """The live reading this pid file names, else 0. After a power cut the file
+    stays, and its number may go to a program started later: not ours."""
+    pid = _pid_in(path)
+    try:
+        return pid if pid and _alive(pid, path.stat().st_mtime) else 0
+    except OSError:
+        return 0
+
+
+def _alive(pid: int, by: float = math.inf) -> bool:
+    """Is this pid a running process of ours, started before `by`? Never os.kill(pid, 0) on Windows:
     there, signal 0 is CTRL_C_EVENT."""
     if pid <= 0:
         return False
@@ -1646,6 +1663,7 @@ def _alive(pid: int) -> bool:
     k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     k.QueryFullProcessImageNameW.argtypes = [
         wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
     k.CloseHandle.argtypes = [wintypes.HANDLE]
     handle = k.OpenProcess(0x1000, False, pid)       # QUERY_LIMITED_INFORMATION
     if not handle:
@@ -1654,6 +1672,11 @@ def _alive(pid: int) -> bool:
         code = wintypes.DWORD()
         if not k.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
             return False                             # 259: STILL_ACTIVE
+        born, *rest = (wintypes.FILETIME() for _ in range(4))
+        if k.GetProcessTimes(handle, ctypes.byref(born), *map(ctypes.byref, rest)):
+            started = ((born.dwHighDateTime << 32) + born.dwLowDateTime) / 1e7 - 11644473600
+            if started > by + 2:
+                return False
         name, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
         if not k.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
             return True
@@ -1665,13 +1688,11 @@ def _alive(pid: int) -> bool:
 
 def reader_busy() -> bool:
     """Is some other process reading right now? A dead pid does not count."""
-    pid = _pid_in(PIDFILE)
-    return pid != os.getpid() and _alive(pid)
+    return _reading_in(PIDFILE) not in (0, os.getpid())
 
 
 def drain_alive() -> bool:
-    pid = _pid_in(DRAINFILE)
-    return pid != os.getpid() and _alive(pid)
+    return _reading_in(DRAINFILE) not in (0, os.getpid())
 
 
 def play_queued(text: str, item: dict) -> int:
@@ -1776,8 +1797,8 @@ def user_stop() -> None:
     """
     clear_queue()
     stop()
-    pid = _pid_in(DRAINFILE)
-    if pid != os.getpid() and _alive(pid):
+    pid = _reading_in(DRAINFILE)
+    if pid not in (0, os.getpid()):
         # The tree, not just the worker: its child may not have claimed yet.
         try:
             if IS_WIN:
@@ -1818,7 +1839,12 @@ def _stdin_text() -> str:
 def _typed(entry: dict) -> bool:
     """Did the person write this prompt, rather than a loop or a notice?"""
     kind = (entry.get("origin") or {}).get("kind")
-    return kind == "human" or (kind is None and entry.get("isMeta") is not True)
+    return kind == "human" or (kind is None and entry.get("isMeta") is not True and not _woken(entry))
+
+
+def _woken(entry: dict) -> bool:
+    """Did a loop or a schedule send this prompt? Such an entry looks typed otherwise."""
+    return entry.get("turnOrigin") == "scheduled" or bool(entry.get("wakeupSource"))
 
 
 def typed_at(line: str) -> float:
@@ -1926,6 +1952,28 @@ def ask_words(event: dict) -> str:
     return f"Claude needs your OK to {what}{': ' + why if why else ''}".rstrip(".") + "."
 
 
+def open_call(path: str, tool: str) -> str:
+    """The id of this tool's newest call with no result yet; "?" when not found.
+    Without it, another step's result would pass for the answer."""
+    done = set()
+    try:
+        for line in reversed(tail_lines(pathlib.Path(path))):
+            if '"tool_' not in line:
+                continue
+            try:
+                blocks = (json.loads(line).get("message") or {}).get("content")
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            for b in reversed(blocks if isinstance(blocks, list) else []):
+                if b.get("type") == "tool_result":
+                    done.add(b.get("tool_use_id"))
+                elif b.get("type") == "tool_use" and b.get("name") == tool and b.get("id") not in done:
+                    return b["id"]
+    except Exception:                             # noqa: BLE001 — deliberate
+        pass
+    return "?"
+
+
 def hook_ask_mode() -> int:
     """PreToolUse (AskUserQuestion) and PermissionRequest entry. It only
     observes: anything on stdout could be read as the person's decision."""
@@ -1943,7 +1991,7 @@ def hook_ask_mode() -> int:
         session = str(event.get("session_id") or path)
         asked = last_asked(pathlib.Path(path)) if path else 0
         enqueue(text, session, chat_label(event.get("cwd", ""), session, path), asked, path,
-                ask=event.get("tool_use_id") or "?")
+                ask=event.get("tool_use_id") or open_call(path, event.get("tool_name", "")))
         make_way(session, asked)
         if not drain_alive():
             detach(["--drain"])
@@ -2005,7 +2053,7 @@ def quiet_round(path: pathlib.Path) -> bool:
                 if any(b.get("type") == "tool_result" for b in blocks) or e.get("turnCompanion"):
                     continue
                 kind = (e.get("origin") or {}).get("kind")
-                fired = kind == "scheduled-trigger" or (e.get("isMeta") is True and kind != "human")
+                fired = kind == "scheduled-trigger" or _woken(e) or (e.get("isMeta") is True and kind != "human")
                 return fired and noop is True    # the prompt this turn answers
             if e.get("type") == "assistant" and noop is None:
                 for b in reversed(blocks):
@@ -2098,7 +2146,8 @@ def hook_plan_mode() -> int:
         if _plans_seen().get(session) == digest:
             return 0
         asked = last_asked(pathlib.Path(path)) if path else 0
-        enqueue(text, session, chat_label(event.get("cwd", ""), session, path), asked, path)
+        enqueue(text, session, chat_label(event.get("cwd", ""), session, path), asked, path,
+                ask=event.get("tool_use_id") or "?")      # approved or refused: no more of it
         make_way(session, asked)
         with queue_lock():
             seen = _plans_seen()
@@ -2254,6 +2303,9 @@ def show_status(cfg: dict) -> None:
 
 
 def main() -> int:
+    for out in (sys.stdout, sys.stderr):         # an old console has no arrow sign: show "?", do not crash
+        if hasattr(out, "reconfigure"):
+            out.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stop", action="store_true")

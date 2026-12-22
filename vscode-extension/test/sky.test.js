@@ -540,6 +540,29 @@ function boot(opts) {
     [p, q, r, v].forEach(x => x.close());
   }
 
+  // ---------------------------------------------------------------- the drift, long after
+  {
+    const p = boot(); await sleep(1500);
+    const starts = () => [...(p.$('#cra-sky').style.clipPath || '').matchAll(/M/g)].length;
+    ok(starts() === 2, 'one hole: the message box');
+    const card = p.w.document.createElement('div'); card.className = 'permissionRequestContainer_x';
+    card.getBoundingClientRect = () => ({ left: 10, right: 410, top: 400, bottom: 600, width: 400, height: 200, x: 10, y: 400 });
+    p.w.document.body.appendChild(card); await sleep(1200);
+    ok(starts() === 3, 'a card that asks him something is cut out of the sky too');
+    card.getBoundingClientRect = () => ({ left: 10, right: 410, top: 500, bottom: 760, width: 400, height: 260, x: 10, y: 500 });
+    await sleep(1200);
+    ok(starts() === 2, 'a card over the message box: one hole around both, not two that cancel out');
+    card.remove(); await sleep(1100);
+    const x = () => +/translate3d\(([-\d.]+)px/.exec(p.$('#cra-sky .cra-stars').parentNode.style.transform)[1];
+    // A theme change makes the sky again: the stars go on from where they were.
+    const b = p.w.document.createElement('button'); b.className = 'cra-btn cra-composer'; b.dataset.state = 'playing';
+    p.$('#composer').appendChild(b); await sleep(2400);
+    const was = x();
+    p.w.document.body.className = 'vscode-light'; await sleep(60); p.w.document.body.className = 'vscode-dark'; await sleep(200);
+    ok(Math.abs(x() - was) < 0.1, 'a sky made again while it rests starts where it was (' + was + ' -> ' + x() + ')');
+    p.close();
+  }
+
   // ---------------------------------------------------------------- the Sessions list page
   {
     const p = boot({ sessionList: true, noForm: true }); await sleep(3000);

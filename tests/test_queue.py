@@ -157,6 +157,32 @@ class QueueTest(unittest.TestCase):
             self.assertEqual(self.loop_turn(prompt, *self.wakeup(noop=True)), [])
         self.assertEqual(self.detached, [])
 
+    WOKEN = {"type": "user", "wakeupSource": "loop_wakeup", "turnOrigin": "scheduled",
+             "message": {"content": "/loop check the build"}}                # as Claude Code 2.1.354 saves a wake
+
+    def test_a_loop_that_wakes_itself_is_not_the_person(self):
+        self.assertEqual(self.loop_turn(self.WOKEN, *self.wakeup(noop=True)), [])
+        self.assertEqual(speak.typed_at(self.line(**self.WOKEN)), 0)
+
+    def test_a_pid_given_to_a_later_program_is_not_ours(self):
+        child = self.reading()
+        self.assertTrue(speak.reader_busy())
+        old = time.time() - 86400
+        os.utime(speak.PIDFILE, (old, old))                # written before that program began
+        if speak.IS_WIN:
+            self.assertFalse(speak.reader_busy())
+            speak.stop()
+            self.assertIsNone(child.poll())                # and it is left alone
+            self.assertFalse(speak.PIDFILE.exists())
+
+    def test_the_open_call_is_found_by_its_tool(self):
+        def use(i, name): return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": i, "name": name}]}}
+        def result(i): return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i}]}}
+        path = self.dir / "calls.jsonl"
+        path.write_text("\n".join(map(json.dumps, [use("a", "Bash"), use("b", "Bash"), use("c", "Read"), result("b")])), encoding="utf-8")
+        self.assertEqual(speak.open_call(str(path), "Bash"), "a")
+        self.assertEqual(speak.open_call(str(path), "Edit"), "?")
+
     def test_a_typed_question_is_answered_aloud_even_in_a_quiet_loop(self):
         self.assertEqual(self.loop_turn(self.prompt("human"), *self.wakeup(noop=True)), ["Round over."])
 

@@ -206,8 +206,8 @@
     } catch (e) { /* not that kind of page */ }
     if (id !== chatId) {
       chatId = id;
-      if (id && early !== null) { var on = early; early = null; setOption('auto', on); }
-      else if (id) { alwaysAt = 0; setTimeout(loadOptions, 0); }     // another chat, its own switch
+      if (id && early !== null && early.box === document.querySelector('form')) { var on = early.on; early = null; setOption('auto', on); }
+      else if (id) { early = null; alwaysAt = 0; setTimeout(loadOptions, 0); }     // another chat, its own switch
     }
     return chatId;
   }
@@ -273,18 +273,19 @@
 
   // The words speech adds that the page does not show.
   function spokenWords(head) {
-    var text = String(head).replace(/\(code omitted\)/g, ' ').replace(/(^|\s)link(?=$|[\s.,;:!?)])/g, ' ');
+    var text = String(head).replace(/\(code omitted\)/g, ' ').replace(/A table with \d+ rows is on screen\./g, ' ').replace(/(^|\s)link(?=$|[\s.,;:!?)])/g, ' ');
     var out = text.split(/[\s_]+/).map(norm).filter(Boolean);
     if (String(head).length >= 300 && out.length < 12) out.pop();     // cut mid-word
     return out.slice(0, 12);
   }
 
   // One reply's words as they would be heard: file names split at "_", code
-  // blocks and tables left out, as speech leaves them out.
-  function pageWords(node) {
+  // blocks left out, as speech leaves them out. A small table is read aloud, a
+  // big one only named: `tables` says which way to look at them.
+  function pageWords(node, tables) {
     var out = [];
     tokensOf(node).forEach(function (t) {
-      if (t.node.parentElement.closest('pre,table')) return;
+      if (t.node.parentElement.closest(tables ? 'pre' : 'pre,table')) return;
       t.node.nodeValue.slice(t.s, t.e).split('_').forEach(function (part) {
         var n = norm(part);
         if (n) out.push(n);
@@ -320,7 +321,8 @@
       var want = spokenWords(tries[t]);
       if (!want.length) continue;
       for (var i = nodes.length - 1; i >= 0; i--) {
-        if (holds(pageWords(nodes[i]), want)) return nodes[i];
+        if (holds(pageWords(nodes[i], false), want)) return nodes[i];
+        if (nodes[i].querySelector('table') && holds(pageWords(nodes[i], true), want)) return nodes[i];
       }
     }
     return null;
@@ -331,7 +333,9 @@
     hl.head = head;
     hl.adopted = true;
     hl.matchedAt = Date.now();
+    changed = false;
   }
+  var changed = true;                        // has the page changed since the last search?
 
   // Keep the mark on the message being read. A reading this tab started knows
   // its own text; the first opening words seen are its own. If they change,
@@ -341,8 +345,8 @@
     if (!said) return;
     if (hl.head === undefined) { hl.head = said; return; }
     if (hl.head !== said) { retarget(said); return; }
-    // Not found yet, or the panel rebuilt it: look again, once a second.
-    if (hl.adopted && !(hl.root && hl.root.isConnected) && Date.now() - hl.matchedAt > 1000) retarget(said);
+    // Not found yet, or the panel rebuilt it: look again once it has changed, once a second.
+    if (hl.adopted && changed && !(hl.root && hl.root.isConnected) && Date.now() - hl.matchedAt > 1000) retarget(said);
   }
 
   function follow(root, range, cold) {
@@ -541,6 +545,18 @@
     if (active) paint(active, state);
     var mates = document.querySelectorAll('.cra-composer');
     for (var i = 0; i < mates.length; i++) if (mates[i] !== active) paint(mates[i], state);
+    paintOwn(state);
+  }
+
+  // The reply being read has a speaker of its own: it is a handle on the same reading too.
+  var own = null;
+  function paintOwn(state) {
+    var b = hl && hl.root && active ? hl.root.querySelector('.cra-msg') : null;
+    // A highlight over several replies is none of theirs.
+    if (b && !(b.craMsg && (b.craMsg === hl.root || b.craMsg.contains(hl.root)))) b = null;
+    if (own && own !== b && own !== active) paint(own, 'idle');
+    own = b;
+    if (b && b !== active) paint(b, state);
   }
 
   function isReading() {
@@ -590,7 +606,8 @@
 
   function settle() {
     paintAll('idle');
-    active = null;
+    if (own) paint(own, 'idle');
+    own = active = null;
     spoken = '';
     if (timer) { clearInterval(timer); timer = null; }
     if (markTimer) { clearInterval(markTimer); markTimer = null; }
@@ -656,10 +673,10 @@
     active = b;
     spoken = text;
     startedAt = Date.now();
-    paintAll('loading');                     // seconds of silence follow: show them
-    syncControls();
     follow(root, range, false);
     hl.toEnd = !range;                       // a highlighted part is read as it is, never more
+    paintAll('loading');                     // seconds of silence follow: show them
+    syncControls();
     ask('/speak', text).then(watch).catch(function () { unreachable(b); });
   }
 
@@ -785,7 +802,7 @@
     change[key] = value;
     applyOptions(change);                    // show it at once
     if (chat()) change.chat = chatId;
-    else if (key === 'auto') { early = value; return; }
+    else if (key === 'auto') { early = { on: value, box: document.querySelector('form') }; return; }
     ask('/reading-options', JSON.stringify(change), 'application/json').then(function (r) {
       if (!r.ok) throw new Error('refused');
       return r.json();
@@ -1050,6 +1067,7 @@
   // times a second: look again after changes, but at most five times a second.
   var queued = false;
   function soon() {
+    changed = true;
     if (queued) return;
     queued = true;
     setTimeout(function () { queued = false; ensure(); }, 200);
@@ -1063,6 +1081,7 @@
     loadOptions();
     setInterval(function () {
       ensure();
+      if (early !== null) chat();            // also while hidden: the first reply may be near
       // Notice a reading that began somewhere else.
       if (!active && !document.hidden) {
         status().then(function (j) {

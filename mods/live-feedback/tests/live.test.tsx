@@ -1583,7 +1583,7 @@ test('a helper prompt never sticks: its end, a busy session or 10 quiet minutes 
   expect(last(w).phase).not.toBe('waiting')
 })
 
-test('Claude\'s own permission wait works as before; its own PermissionRequest changes nothing', async ($, on) => {
+test('Claude\'s own permission wait works as before; its own PermissionRequest changes nothing; a helper waits its turn', async ($, on) => {
   const w = world(on)
   await begin($, w)
   await submit($, 'read it')
@@ -1605,8 +1605,12 @@ test('Claude\'s own permission wait works as before; its own PermissionRequest c
   await state($, 'busy')
   await call
   await w.clock.advance(300)
+  expect(last(w).phase).toBe('waiting')
+  expect(last(w).waitingText).toMatch(/^A helper asks/)
+  await $.agent.report({ agentId: 'agent-7', subagentType: 'x', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'ok' })
+  await w.clock.advance(300)
   expect(last(w).phase).toBe('working')
-  expect(w.events().filter(x => x === 'needs-you')).toHaveLength(1)
+  expect(w.events().filter(x => x === 'needs-you')).toHaveLength(2)
 })
 
 test('a resumed chat shows the quiet Ready strip right away', async ($, on) => {
@@ -1831,6 +1835,7 @@ test('a self-paced loop: rounds are counted by what Claude said of them, and a t
   expect(await text($)).toMatch(/2 rounds: 1 quiet, 1 changed/)
 
   await submit($, 'how is it going?')
+  expect(await text($)).not.toMatch(/Round \d/) // his own question, between two rounds
   await finish($, 'answer')
   expect(await text($)).toMatch(/2 rounds:/)
   for (const surface of DRAWN) expect((await band($, surface)).buttons).toEqual([]) // watched, never touched
@@ -2101,4 +2106,131 @@ test('the strip shows the time left, learns from the finished job, and leaves wa
   expect(job?.[1]).toBeGreaterThan(60)
   expect(job?.[1]).toBeLessThan(80) // 130 s by the clock, a minute of it spent waiting
   expect((await band($, 'vscode')).svg).not.toContain('min left')
+})
+
+// ---- faults found in the review of 22 Dec
+
+const asksFor = ($: Parameters<Parameters<typeof test>[1]>[0], agent_id: string | undefined, command: string, description: string) =>
+  $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command, description }, ...(agent_id ? { agent_id, agent_type: 'Explore' } : {}) })
+const says = async ($: Parameters<Parameters<typeof test>[1]>[0]) => (await band($, 'terminal')).text
+
+test('two helpers ask: when one is gone the other still needs you', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await spawn($, 'One')
+  await spawn($, 'Two')
+  for (const id of ['agent-1', 'agent-2']) w.agents.push({ id, status: 'running', taskStatus: 'running', tokenCount: 1, tokenSamples: [], label: id })
+  await finish($, 'answer')
+  await asksFor($, 'agent-1', 'rm -r old', 'Delete the old folder')
+  await asksFor($, 'agent-2', 'ls', 'List files')
+  await w.clock.settle()
+  expect(await says($)).toContain('Delete the old folder') // the first to ask
+  await $.agent.report({ agentId: 'agent-2', subagentType: 'x', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'ok' })
+  await w.clock.settle()
+  expect(await says($)).toContain('Delete the old folder')
+  await $.agent.report({ agentId: 'agent-1', subagentType: 'x', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'ok' })
+  await w.clock.settle()
+  expect(await says($)).not.toContain('Needs you')
+})
+
+test('a helper that asks during your answer to Claude gets its turn after it', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await spawn($, 'One')
+  w.agents.push({ id: 'agent-1', status: 'running', taskStatus: 'running', tokenCount: 1, tokenSamples: [], label: 'x' })
+  await asksFor($, undefined, 'npm test', 'Run the tests')
+  await state($, 'waiting', 'permission prompt')
+  await asksFor($, 'agent-1', 'rm -r old', 'Delete the old folder')
+  await w.clock.settle()
+  expect(await says($)).toContain('Run the tests')
+  await state($, 'busy')
+  await w.clock.settle()
+  expect(await says($)).toMatch(/Needs you.*Delete the old folder/)
+})
+
+test('Needs you names the step that asks, not the last one started', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  let open = (): void => {}
+  w.state.gate = new Promise<void>(r => (open = r))
+  const first = $.tool.call({ tool: 'Read', file_path: 'C:/other/secret.txt' })
+  await w.clock.advance(50)
+  const second = $.tool.call({ tool: 'Read', file_path: 'C:/work/app/notes.md' })
+  await w.clock.advance(50)
+  await $.classic.PermissionRequest({ tool_name: 'Read', tool_input: { file_path: 'C:/other/secret.txt' } })
+  await state($, 'waiting', 'permission prompt')
+  await w.clock.settle()
+  expect(await says($)).toContain('secret.txt')
+  expect(await says($)).not.toContain('notes.md')
+  open()
+  await first
+  await second
+})
+
+test('a time limit is for its own job, in the words people use', async ($, on) => {
+  const min = (t: string) => limitIn(t, 0)?.minutes
+  expect(min('You have around 1 hour to come to a conclusion')).toBe(60)
+  expect(min('you have about an hour')).toBe(60)
+  expect(min('you have half an hour')).toBe(30)
+  expect(min('you have up to 30 minutes')).toBe(30)
+  expect(min('Why are the tests done in 10 minutes?')).toBeUndefined()
+  expect(min('How are you? You have 10 minutes')).toBe(10)
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'You have 60 minutes. Tidy the docs')
+  await w.clock.advance(120_000)
+  expect((await band($, 'vscode')).svg).toContain('left')
+  await finish($, 'answer')
+  await submit($, 'what is 2+2?')
+  await w.clock.advance(6_000)
+  expect((await band($, 'vscode')).svg).not.toContain('left of your')
+  expect((await band($, 'vscode')).svg).not.toContain('min left')
+})
+
+test('words after a slash command are the job: its limit and what you asked', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'What is the weather')
+  await finish($, 'answer')
+  await w.clock.advance(60_000)
+  await $.prompt.submit({ text: '/tidy You have 60 minutes. Fix the login page', command: 'tidy', wait: false })
+  await $.turn.start({ turnId: 'turn-2' })
+  await w.clock.advance(6_000)
+  expect((await band($, 'vscode')).svg).toContain('min left')
+  await finish($, 'answer')
+  await w.clock.advance(11 * MINUTE)
+  expect(await says($)).toContain('Fix the login page')
+  expect(await says($)).not.toContain('weather')
+})
+
+test('words after a command that ran nothing are not brought back later', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await $.prompt.submit({ text: '/model opus please', command: 'model', wait: false })
+  await submit($, 'Fix the login page')
+  await finish($, 'answer')
+  await w.clock.advance(1000)
+  await $.turn.start({ turnId: 'turn-9' })
+  await finish($, 'answer')
+  await w.clock.advance(11 * MINUTE)
+  expect(await says($)).toContain('Fix the login page')
+})
+
+test('two helpers are over at idle: a third helper that asks is shown', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  for (const n of ['One', 'Two', 'Three']) await spawn($, n)
+  for (const id of ['agent-1', 'agent-2', 'agent-3']) w.agents.push({ id, status: 'running', taskStatus: 'running', tokenCount: 1, tokenSamples: [], label: id })
+  await finish($, 'answer')
+  await asksFor($, 'agent-1', 'rm -r old', 'Delete the old folder')
+  await asksFor($, 'agent-2', 'ls', 'List files')
+  await state($, 'idle')
+  await w.clock.advance(20_000)
+  await asksFor($, 'agent-3', 'ls', 'Third thing')
+  await w.clock.settle()
+  expect(await says($)).toContain('Needs you')
 })

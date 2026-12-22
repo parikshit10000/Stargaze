@@ -36,15 +36,18 @@ const MIN = 60_000
 const LIMIT_MAX = 8 * 60 // minutes; "within 24 hours" is not about this job
 const STEPS = [1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240] // minutes
 
-const SAID = /\b(?:only have|you have|you['’]ve got|you got|(?:finish|done|ready)(?: \w+){0,3} (?:in|within))\s+(?:only |about |just )?(\d{1,3})\s*(min(?:ute)?s?|hours?|hrs?)\b/gi
+const SAID = /\b(?:only have|you have|you['’]ve got|you got|(?:finish|done|ready)(?: \w+){0,3} (?:in|within))\s+(?:(?:only|about|just|around|roughly|up to|at most|max|maximum) ){0,2}(\d{1,3}|half an|an)\s*(min(?:ute)?s?|hours?|hrs?)\b/gi
+const ASKED = /(?:^|[.!?\n])\s*(?:why|how|what|when|where|who|is|are|was|were|did|does)\b[^.!?\n]*$/i // "Why are the tests done in 10 minutes?" sets no limit
 const PASTED = /<(pasted_content[\w-]*)[^>]*>[\s\S]*?<\/\1[^>]*>/g
 
 /** The last time limit the person typed, or undefined. Pasted text is not theirs. */
 export function limitIn(text: string, now: number): Limit | undefined {
-  const said = [...text.replace(PASTED, ' ').matchAll(SAID)].pop()
+  const own = text.replace(PASTED, ' ')
+  const said = [...own.matchAll(SAID)].filter(m => !ASKED.test(own.slice(0, m.index))).pop()
   if (!said) return undefined
-  const minutes = Number(said[1]) * (/^h/i.test(said[2] ?? '') ? 60 : 1)
-  return minutes > 0 && minutes <= LIMIT_MAX ? { at: now + minutes * MIN, minutes } : undefined
+  const [, n = '', unit = ''] = said
+  const minutes = (/^half/i.test(n) ? 0.5 : /^an/i.test(n) ? 1 : Number(n)) * (/^h/i.test(unit) ? 60 : 1)
+  return minutes >= 1 && minutes <= LIMIT_MAX ? { at: now + minutes * MIN, minutes } : undefined
 }
 
 export function paceOf(was: Pace | undefined, done: number, worked: number): Pace {

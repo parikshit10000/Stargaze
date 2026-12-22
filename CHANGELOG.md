@@ -2,6 +2,32 @@
 
 Newest first. One section per part.
 
+## A round of fixes (2026-12-22)
+
+**Voice**
+- It starts sooner: the first part is shorter, about 3 seconds to make where it took 5. Each next part is at most twice as long, so it is ready in time. A long sentence is split between words, not inside one.
+- A loop that wakes itself is no longer taken for you typing, so it does not cut off a reply being read.
+- A plan stops being read once you have answered it.
+- After a power cut, a left-over note no longer makes it look as if something is being read.
+- "<5" is said as "less than 5", ">=" as "at least", "A > B" as "A, B", "C#" as "C sharp".
+
+**Strip**
+- Two helpers that ask at once are both shown, one after the other, and the strip names the step that really asks.
+- Time limits: "around 1 hour" and "half an hour" are understood. A limit ends with its job, and a question that mentions minutes sets none.
+- A job you type between two loop rounds is not shown as a round.
+
+**Buttons**
+- A reply with a table near its start gets the yellow mark too.
+- The speaker on the reply being read shows Pause, whoever started the reading.
+- "Always read aloud" pressed in a new chat stays with that chat.
+- A long chat no longer does heavy work each second while another chat is read.
+
+**Sky**
+- Permission and question cards stand in front of the sky, like the message box.
+- Stars no longer jump when the panel changes width, or when the sky is made again.
+- The Milky Way keeps its star dust. The stars slow down when the companion goes away.
+- The idle sky moves in half as many steps.
+
 ## The sky drifts (2026-12-22)
 
 - **The sky no longer squeezes** when the message box grows. It fills the whole panel at one size and the box stands in front of it.

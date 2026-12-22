@@ -124,7 +124,7 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); 
   srv.calls.length = 0; comp.click(); await sleep(1100);
   ok(speaks() === 1 && /Second reply text/.test(srv.calls[0]) && comp.dataset.state === 'playing', 'Send-side button with nothing reading starts the latest reply');
   b2.click(); await sleep(40);
-  ok(speaks() === 1 && toggles() === 1 && comp.dataset.state === 'paused' && b2.dataset.state === 'idle', "that reply's own button pauses it too");
+  ok(speaks() === 1 && toggles() === 1 && comp.dataset.state === 'paused' && b2.dataset.state === 'paused' && b1.dataset.state === 'idle', "that reply's own button pauses it too, and shows it");
   b2.click(); await sleep(700);
   ok(toggles() === 2 && comp.dataset.state === 'playing', 'and resumes it');
   // while it plays, the button shows Pause and pauses, whatever is highlighted
@@ -145,6 +145,12 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); 
   // --- draft
   $('#input').textContent = 'Please check the delivery report for me.';
   $('#input').dispatchEvent(new w.Event('input', { bubbles: true })); await sleep(350);
+  {
+    const wide = w.document.createRange(); wide.setStart($('#m1 li').firstChild, 0); wide.setEnd($('#m2 p').firstChild, 6);
+    sel.empty(); sel.addRange(wide); comp.click(); await sleep(60);
+    ok(comp.dataset.state === 'loading' && b1.dataset.state === 'idle' && b2.dataset.state === 'idle', 'a highlight over two replies: neither speaker claims the reading');
+    sel.empty(); $$('.cra-ctl')[1].click(); await sleep(60);
+  }
   const d = $('.cra-draft');
   ok(d && d.style.display !== 'none' && /Draft/.test(d.textContent) && d.nextElementSibling === comp, 'draft button appears beside the speaker once there is a draft');
   srv.words[0] = 'Please check the delivery report for me'.split(' ').map((t, i) => [t, i * 0.3, i * 0.3 + 0.25]);
@@ -218,6 +224,61 @@ let fails = 0; const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); 
     await sleep(900);
     ok(marked() === null, 'another tab cuts in: the old mark goes (' + marked() + ')');
     await end();
+  }
+
+  // --- tables near the start, a page that stands still, and a switch pressed in a new chat
+  {
+    const d = new JSDOM(`<body><div data-testid="assistant-message" id="t1"><p>Here are the results:</p>
+      <table><tr><th>Name</th><th>Time</th></tr><tr><td>Alpha</td><td>nine</td></tr></table><p>All went well today.</p>${row}</div>
+      <form><div role="textbox" aria-label="Message input" contenteditable="true"></div><button type="submit" class="sendButton_x"></button></form></body>`,
+    { runScripts: 'outside-only', pretendToBeVisual: true });
+    const p = d.window, doc = p.document, calls = [];
+    let head = '', walks = 0, hidden = false;
+    Object.defineProperty(p.HTMLElement.prototype, 'innerText', { get() { return this.textContent; } });
+    Object.defineProperty(doc, 'hidden', { get: () => hidden });
+    p.Element.prototype.getClientRects = () => [1];
+    p.Element.prototype.scrollIntoView = () => {};
+    p.Highlight = function (r) { this.range = r; };
+    p.CSS = { highlights: new Map() };
+    const walker = doc.createTreeWalker.bind(doc);
+    doc.createTreeWalker = (...a) => { walks++; return walker(...a); };
+    p.fetch = (url, opts = {}) => {
+      const route = url.replace('http://127.0.0.1:48777', '');
+      calls.push(route + (opts.body ? ' :: ' + opts.body : ''));
+      const body = route.startsWith('/words') ? { words: head.split(' ').map((t, i) => [t, i * 0.05, i * 0.05 + 0.04]) }
+        : route.startsWith('/status') ? { playing: !!head, phase: head ? 'playing' : 'idle', chunk: 0, pos: 0, t0: Date.now() / 1000 - 5, head }
+          : opts.body ? JSON.parse(opts.body) : {};
+      return Promise.resolve({ ok: true, json: () => Promise.resolve(body) });
+    };
+    p.eval(src);
+    const speaker = () => doc.querySelector('#t1 .cra-msg').dataset.state;
+    for (const said of ['Here are the results: Name: Time. Alpha: nine. All went well today.',
+      'Here are the results: A table with 12 rows is on screen. All went well today.']) {
+      head = said; await sleep(2800);
+      ok(p.CSS.highlights.get('cra-word') && speaker() === 'playing', 'a reply with a table is marked, its own speaker shows Pause: ' + said.slice(22, 45));
+      head = ''; await sleep(700);
+      ok(speaker() === 'idle', 'and goes back to Play when it ends');
+    }
+    head = 'Words of some other chat that are nowhere on this page.'; await sleep(2900);
+    walks = 0; await sleep(2300);
+    ok(walks === 0, 'no match and a page that stands still: it is not searched again and again (' + walks + ')');
+    head = ''; await sleep(700);
+
+    const be = id => { const f = doc.querySelector('form'); f.__reactFiber$x = { memoizedProps: { session: { sessionId: id } } }; };
+    const press = () => doc.querySelector('.cra-always').click();
+    const told = () => calls.filter(c => /"auto"/.test(c));
+    if (!doc.querySelector('.cra-always')) ok(false, 'the switch is there');
+    else {
+      press(); await sleep(50);
+      ok(told().length === 0, 'a chat with no id yet: the choice is kept');
+      hidden = true; be('new-chat'); await sleep(2300);
+      ok(told().length === 1 && /new-chat/.test(told()[0]), 'and sent once the chat has an id, also from a hidden tab: ' + told()[0]);
+      hidden = false; calls.length = 0; be(''); await sleep(2300);
+      press(); await sleep(50);
+      const f = doc.querySelector('form'), g = f.cloneNode(true); f.replaceWith(g); be('old-chat'); await sleep(2500);
+      ok(told().length === 0, 'another chat opened instead: it is not switched (' + told() + ')');
+    }
+    p.close();
   }
 
   // --- the Draft button's words are the size of the chat box's own labels
