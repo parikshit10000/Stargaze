@@ -2,6 +2,16 @@
 
 Newest first. One section per part.
 
+## The crab tells you what is happening (2026-12-22)
+
+- **Crab:** bigger, in one fixed spot, with one pose per meaning. Waving always means "needs you"; a map means a plan is ready. The table is in docs/WHY.md.
+- **Strip:** real facts, such as "Read 4 files · changed 2 · 1 step failed". "No news for 3 min" when it goes quiet, "Same step failed 3 times" when it goes in circles. The bar shows only for a real task list. The comet, edge light, starburst and full green bar are gone.
+- **Loops:** "Next check 2:30", "Round 6", and one mark per round. The voice skips rounds where nothing changed. Three failed rounds in a row show a warning. Loops are only watched: nothing here stops or changes one.
+- **Plans:** the main points are read when a plan is ready. "Read the plan" on the strip, and a speaker with the yellow highlight in the plan tab, read all of it.
+- **Other chats:** a row of small crabs shows what each open chat does. "Open: <title>" appears for one that needs you. After 10 quiet minutes the strip says what you asked, what changed and what is next.
+- **Easier reading:** a speaker beside any paragraph reads from there. The "Aa" button holds speed, short or full, easy read, and focus (the rest of the reply dims). The sky holds still while something is read.
+- **Usage limit:** shown only from 75%, with the reset time.
+
 ## Night sky, comet strip, and chats that take turns (2026-12-22)
 
 - Auto-read replies from several chats now wait for each other instead of cutting in. A reply from another chat starts with "From <chat title>." Pressing play still cuts in; Stop, or turning auto-read off, also clears what waits (up to 5).

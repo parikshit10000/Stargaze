@@ -1615,8 +1615,8 @@ def _stdin_text() -> str:
 
 def quiet_round(path: pathlib.Path) -> bool:
     """True when this turn's own ScheduleWakeup says noop: a loop round that
-    found nothing new. The turn is what follows the last prompt, typed or
-    scheduled. Any doubt is False: better a needless reading than a lost one."""
+    found nothing new. The turn is what follows the last prompt; one the person
+    typed is always answered aloud. Any doubt is False: better a needless reading than a lost one."""
     try:
         with path.open("rb") as f:
             size = f.seek(0, os.SEEK_END)
@@ -1637,7 +1637,9 @@ def quiet_round(path: pathlib.Path) -> bool:
             if e.get("type") == "user":
                 if any(b.get("type") == "tool_result" for b in blocks) or e.get("turnCompanion"):
                     continue
-                return noop is True              # the prompt this turn answers
+                kind = (e.get("origin") or {}).get("kind")
+                fired = kind == "scheduled-trigger" or (e.get("isMeta") is True and kind != "human")
+                return fired and noop is True    # the prompt this turn answers
             if e.get("type") == "assistant" and noop is None:
                 for b in reversed(blocks):
                     if b.get("type") == "tool_use" and b.get("name") == "ScheduleWakeup":

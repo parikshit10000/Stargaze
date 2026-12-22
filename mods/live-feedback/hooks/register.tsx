@@ -7,14 +7,15 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import { STATE_COLOURS, fmtClock, fmtTokens, helperCardSvg, helpersHeaderSvg, shortModel, stripSvg } from './art'
-import type { Helper, HelperStatus, LiveEvent, LivePayload, Mood, Phase, Role, Step, StripModel, WaitingFor } from './model'
-import type { LiveState, TaskItem } from '../types'
+import { STATE_COLOURS, fmtClock, fmtTokens, helperCardSvg, helpersHeaderSvg, poseOf, shortModel, stripSvg } from './art'
+import type { Facts, Helper, HelperStatus, LiveEvent, LivePayload, Loop, Mood, Phase, Recap, Role, Round, SessionsReply, Step, StripModel, WaitingFor } from './model'
+import type { LiveState, LoopState, Memo, Near, TaskItem } from '../types'
 
 type E$ = EngineInterface
 
 const PANE = 'helpers'
-const LIVE_URL = 'http://127.0.0.1:48777/live'
+const SERVER = 'http://127.0.0.1:48777'
+const LIVE_URL = `${SERVER}/live`
 const POST_GAP_MS = 250
 const RETRY_MS = 10_000
 const DONE_FADE_MS = 20_000
@@ -43,6 +44,22 @@ const FOUND_MAX = 70
 const CONTINUE_MS = 10 * 60_000
 // A helper's permission prompt shows as Needs you at most this long with no news.
 const HELPER_ASK_MAX_MS = 10 * 60_000
+// A cheer, slump or shrug holds this long.
+const REACTION_MS = 2_000
+// "No news for 3 min" from here on, while Claude works.
+const QUIET_FROM_MIN = 3
+// The same step failing this often in a row is said.
+const REPEATS_FROM = 3
+const LIMIT_FROM_PCT = 75
+const RECAP_AFTER_MS = 10 * 60_000
+const OTHERS_MS = 5_000
+const OTHERS_RETRY_MS = 30_000
+const OTHERS_MAX = 6
+const OPEN_BUTTONS = 3
+const LOOP_ROUNDS_MAX = 24
+const LOOP_WARN_AT = 3
+// A round this late is not coming: the wakeup was dropped where no event says so (Esc at an idle prompt).
+const LOOP_LATE_MS = 5 * 60_000
 
 const INITIAL: LiveState = {
   phase: 'idle',
@@ -61,8 +78,14 @@ const INITIAL: LiveState = {
 
 // Change a tag when its value's fields change: it declines what an older
 // version stored, which outlives a reload.
-const live = atom({ plugin: 'live-feedback', key: 'live' } as const, INITIAL, { shape: 'live-2' })
+const live = atom({ plugin: 'live-feedback', key: 'live' } as const, INITIAL, { shape: 'live-3' })
 const helpers = atom({ plugin: 'live-feedback', key: 'helpers' } as const, [] as Helper[], { shape: 'helpers-1' })
+const loopAtom = atom({ plugin: 'live-feedback', key: 'loop' } as const, null as LoopState | null, { shape: 'loop-1' })
+const MEMO: Memo = { changed: 0 }
+// Written with lasts: 'transcript', so a resumed chat still knows where it was.
+const memo = atom({ plugin: 'live-feedback', key: 'memo' } as const, MEMO, { shape: 'memo-1' })
+const NEAR: Near = { isUp: false, chats: [], more: 0 }
+const near = atom({ plugin: 'live-feedback', key: 'near' } as const, NEAR, { shape: 'near-1' })
 const tick = atom({ plugin: 'live-feedback', key: 'tick' } as const, 0)
 // The band reads only these counts, not the helper list: a running helper's
 // token refresh (every 2 s) then redraws the Helpers pane but not the strip.
@@ -73,9 +96,14 @@ const counts = atom({ plugin: 'live-feedback', key: 'counts' } as const, { runni
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS', 'WebFetch', 'WebSearch'])
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
 const RUN_TOOLS = new Set(['Bash', 'PowerShell'])
+const LOOP_TOOLS = new Set(['ScheduleWakeup', 'CronCreate', 'CronDelete'])
 const TASK_TOOLS = new Set(['TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'])
-const STEP_ORDER: Step[] = ['think', 'read', 'edit', 'run', 'reply']
-const STEP_WORD: Record<Step, string> = { think: 'Think', read: 'Read', edit: 'Edit', run: 'Run', reply: 'Reply' }
+const DOING: Record<string, StripModel['doing']> = {
+  Read: 'read', LS: 'read',
+  Edit: 'hammer', Write: 'hammer', MultiEdit: 'hammer', NotebookEdit: 'hammer',
+  Bash: 'type', PowerShell: 'type',
+  Grep: 'search', Glob: 'search', WebSearch: 'search', WebFetch: 'search',
+}
 
 // Real frustration only, as phrases: a bare "again", "undo", "revert", "no" or
 // "why is" is an ordinary request ("Run the tests again", "Add an undo button").
@@ -337,21 +365,126 @@ function allDone(tasks: TaskItem[] | null): boolean {
 
 const isActive = (p: Phase): boolean => p === 'thinking' || p === 'working' || p === 'waiting'
 
+const TEST_COMMAND = new RegExp(
+  String.raw`(?:^|&&)\s*(?:\w+=\S*\s+)*(?:` +
+    [
+      String.raw`(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|t)(?::\S+)?(?=\s|$)`,
+      String.raw`(?:(?:npx|pnpm|yarn|bunx|uv run|poetry run)\s+)?(?:pytest|vitest|jest|mocha|rspec|phpunit|ctest)(?=\s|$)`,
+      String.raw`python[\d.]*\s+-m\s+(?:pytest|unittest)\b`,
+      String.raw`node\s+--test\b`,
+      String.raw`(?:cargo|go|dotnet|mvn|gradle|make|deno|swift|npx playwright|claude plugin)\s+test(?=\s|$)`,
+    ].join('|') +
+    ')[^&]*$',
+)
+
+/**
+ * A shell call whose success means tests passed. Strict: a pipe, `;`, `||` or
+ * a background run can hide the tests' own result, so none of those count.
+ */
+export function isTestRun(input: Record<string, unknown>): boolean {
+  if (input.run_in_background === true) return false
+  const command = (str(input.command) ?? '').trim().replace(/\s+2>&1\s*$/, '')
+  if (!command || /[|;\n]|(^|[^&])&([^&]|$)/.test(command)) return false
+  if (/\s--?(help|version|list|collect-only|listTests)\b/.test(command)) return false
+  return TEST_COMMAND.test(command) || /^(re-?)?run(s|ning)? (all )?(the |our )?([\w-]+ ){0,2}tests?\b/i.test(str(input.description) ?? '')
+}
+
+/** The most used limit window from 75% on, with its reset time as the person reads it. */
+export function limitFrom(windows: { percentUsed: number; resetsAt?: string }[], at: number): LiveState['limit'] {
+  const top = [...windows].sort((a, b) => b.percentUsed - a.percentUsed)[0]
+  if (!top || !(top.percentUsed >= LIMIT_FROM_PCT)) return undefined
+  const resetsAt = top.resetsAt === undefined ? NaN : Date.parse(top.resetsAt)
+  if (!Number.isFinite(resetsAt)) return { pct: Math.floor(top.percentUsed) }
+  const isSoon = resetsAt - at < 20 * 60 * 60_000
+  const day = isSoon ? '' : `${new Intl.DateTimeFormat(undefined, { weekday: 'short' }).format(new Date(resetsAt))} `
+  return { pct: Math.floor(top.percentUsed), resets: day + clockText(resetsAt), until: resetsAt }
+}
+
+/** The first line the person typed, as plain words. */
+export function askedFrom(text: string): string | undefined {
+  const line = text.split(/\r?\n/).map(x => plainText(x)).find(x => x.length > 0)
+  return line ? cut(line, 60) : undefined
+}
+
+/** What a reply says comes next: its own "Next:" line, or the first line under it. */
+export function nextFrom(reply: string): string | undefined {
+  const lines = reply.split(/\r?\n/).map(x => plainText(x.replace(/^\s*(?:>\s*|#+\s+|[-*+]\s+|\d+[.)]\s+)*/, '')))
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^(?:what['’]s next|next(?: steps?)?)\s*:\s*(.*)$/i.exec(lines[i] ?? '')
+    if (!m) continue
+    const said = m[1] || lines.slice(i + 1).find(x => x.length > 0)
+    return said ? cut(said, 60) : undefined
+  }
+  return undefined
+}
+
+/** ScheduleWakeup's own bounds. */
+const wakeDelayMs = (seconds: unknown): number => clamp(typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : 60, 60, 3600) * 1000
+
+/** The loop once its running round ended. */
+export function afterRound(l: LoopState, end: Round | undefined): LoopState {
+  const { dueAt, noop: _noop, ...rest } = l
+  return {
+    ...rest,
+    isRunning: false,
+    nextAt: dueAt ?? null,
+    rounds: end === undefined ? l.rounds : [...l.rounds, end].slice(-LOOP_ROUNDS_MAX),
+    failedInRow: end === undefined ? l.failedInRow : end === 'failed' ? l.failedInRow + 1 : 0,
+  }
+}
+
+const NOTHING_NEAR = { loop: null as LoopState | null, memo: MEMO, near: NEAR }
+
+function recapOf(s: LiveState, m: Memo, now: number): Recap | undefined {
+  if (s.phase !== 'idle' || s.stopped || !m.asked || m.endedAt === undefined || now - m.endedAt < RECAP_AFTER_MS) return undefined
+  return { asked: m.asked, changed: m.changed, ...(m.next ? { next: m.next } : {}) }
+}
+
 /** The strip's data, as art.ts draws it. `session` is the $.session id (the strip's id for the sky). */
-export function stripModel(s: LiveState, c: { running: number; total: number }, now: number, session?: string): StripModel {
+export function stripModel(
+  s: LiveState,
+  c: { running: number; total: number },
+  now: number,
+  session?: string,
+  around: { loop: LoopState | null; memo: Memo; near: Near } = NOTHING_NEAR,
+): StripModel {
+  const isBusy = s.phase === 'thinking' || s.phase === 'working'
+  const { loop: l } = around
+  const loop: Loop | undefined = l
+    ? { kind: l.kind, round: l.round, nextAt: l.isRunning ? null : l.nextAt, rounds: l.rounds, failedInRow: l.failedInRow }
+    : undefined
+  const recap = loop ? undefined : recapOf(s, around.memo, now)
+  const facts: Facts | undefined = s.seen
+    ? { read: s.seen.read.length, changed: s.seen.changed.length, ran: s.seen.ran, failed: s.seen.failed }
+    : undefined
   const stopped = s.phase === 'idle' && s.stopped === true
   // The receipt: Done, and the quiet idle after it (never after a Stop).
   const isReceipt = s.phase === 'done' || (s.phase === 'idle' && !stopped && typeof s.lastTurnMs === 'number')
   const changed = isReceipt ? [...new Set(s.files.map(baseName))].slice(0, 8) : []
   const since = s.phase === 'waiting' && typeof s.waitingSince === 'number' ? s.waitingSince : undefined
   return {
-    ...((s.phase === 'thinking' || s.phase === 'working') && s.nowText ? { nowText: s.nowText } : {}),
+    ...(isBusy && s.nowText ? { nowText: s.nowText } : {}),
+    ...(isBusy && s.doing ? { doing: s.doing } : {}),
+    ...(isBusy && s.quietMin ? { quietMin: s.quietMin } : {}),
+    ...(isBusy && (s.repeats ?? 0) >= REPEATS_FROM ? { repeats: s.repeats } : {}),
+    ...(s.phase !== 'waiting' && s.reaction ? { reaction: s.reaction } : {}),
+    ...(s.phase === 'waiting' && s.planReady ? { planReady: true } : {}),
+    ...(facts ? { facts } : {}),
+    ...(loop ? { loop } : {}),
+    ...(recap ? { recap } : {}),
+    // Past its reset time the number is old news, even if nothing newer was measured.
+    ...(s.limit && !(s.limit.until !== undefined && s.limit.until <= now)
+      ? { limit: { pct: s.limit.pct, ...(s.limit.resets ? { resets: s.limit.resets } : {}) } }
+      : {}),
+    ...(around.near.chats.length > 0
+      ? { others: { chats: around.near.chats.map(x => ({ session: x.session, title: x.title, pose: x.pose })), more: around.near.more } }
+      : {}),
     ...(s.phase === 'waiting' && s.waitingText ? { waitingText: s.waitingText } : {}),
     ...(stopped ? { stopped: true } : {}),
     ...(changed.length > 0 ? { changedFiles: changed } : {}),
     ...(session ? { session } : {}),
     ...(since !== undefined ? { waitingSince: since, waitingSinceText: clockText(since) } : {}),
-    ...(s.phase === 'idle' && s.dozing === true ? { dozing: true } : {}),
+    ...(s.phase === 'idle' && s.dozing === true && !loop ? { dozing: true } : {}),
     contextPct: s.contextPct,
     phase: s.phase,
     waitingFor: s.waitingFor,
@@ -372,6 +505,8 @@ export function stripModel(s: LiveState, c: { running: number; total: number }, 
 export function headline(m: StripModel): string {
   const since = m.turnStartedAt === null ? '' : ` · ${fmtClock(Math.max(0, m.now - m.turnStartedAt))}`
   const doing = m.nowText ? ` · ${m.nowText}` : ''
+  const between = m.loop && (m.phase === 'done' || m.phase === 'idle') && !m.stopped ? m.loop : undefined
+  if (between) return between.nextAt === null ? 'Loop on · waiting for the next round' : `Loop on · next check at ${clockText(between.nextAt)}`
   switch (m.phase) {
     case 'thinking':
       return `Thinking${since}${doing}`
@@ -403,20 +538,58 @@ export function headline(m: StripModel): string {
 
 const filesWords = (n: number): string => (n > 0 ? ` · ${n} file${n === 1 ? '' : 's'} changed` : '')
 
-/** Line 2: "Task 4 of 7 · Writing tests", or the step trail. */
+/** "Read 4 files · changed 2 · ran 3 commands · 1 step failed", without the zeros. */
+export function factsWords(f: Facts): string {
+  const many = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
+  const parts = [
+    f.read > 0 ? `read ${many(f.read, 'file')}` : '',
+    f.changed > 0 ? `changed ${many(f.changed, 'file')}` : '',
+    f.ran > 0 ? `ran ${many(f.ran, 'command')}` : '',
+    f.failed > 0 ? `${many(f.failed, 'step')} failed` : '',
+  ].filter(x => x)
+  const text = parts.join(' · ')
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
+/** "8 rounds: 6 quiet, 2 changed". */
+export function roundsWords(rounds: Round[]): string {
+  if (rounds.length === 0) return ''
+  const said = (['quiet', 'checked', 'changed', 'failed'] as const)
+    .map(kind => ({ kind, n: rounds.filter(x => x === kind).length }))
+    .filter(x => x.n > 0)
+    .map(x => `${x.n} ${x.kind}`)
+  return `${rounds.length} round${rounds.length === 1 ? '' : 's'}: ${said.join(', ')}`
+}
+
+/** Line 2 in words, the most pressing fact first; '' when there is nothing true to add. */
 export function subline(m: StripModel): string {
-  if (m.errorText && (m.phase === 'working' || m.phase === 'thinking')) return `× ${m.errorText}`
-  if (m.tasks && m.tasks.length > 0) {
+  const isBusy = m.phase === 'working' || m.phase === 'thinking'
+  const parts: string[] = []
+  if (isBusy) {
+    if (m.repeats) parts.push(`Same step failed ${m.repeats} times`)
+    else if (m.errorText) parts.push(`× ${m.errorText}`)
+    if (m.quietMin) parts.push(`No news for ${m.quietMin} min`)
+    if (m.loop) parts.push(`Round ${m.loop.round}`)
+  } else if (m.loop && m.phase !== 'waiting') {
+    if (m.loop.failedInRow >= LOOP_WARN_AT) parts.push(`${m.loop.failedInRow} rounds failed in a row`)
+    parts.push(roundsWords(m.loop.rounds))
+  }
+  if (m.tasks && m.tasks.length > 0 && m.phase !== 'idle') {
     const total = m.tasks.length
     const done = m.tasks.filter(t => t.status === 'completed').length
-    if (done === total) return `All ${total} tasks done`
-    const nowIdx = m.tasks.findIndex(t => t.status === 'in_progress')
-    const idx = nowIdx >= 0 ? nowIdx : m.tasks.findIndex(t => t.status !== 'completed')
-    const current = m.tasks[idx]
-    return `Task ${Math.min(done + 1, total)} of ${total}${current ? ` · ${current.label}` : ''}`
+    const current = m.tasks.find(t => t.status === 'in_progress') ?? m.tasks.find(t => t.status !== 'completed')
+    parts.push(done === total ? `All ${total} tasks done` : `Task ${Math.min(done + 1, total)} of ${total}${current ? ` · ${current.label}` : ''}`)
   }
-  const seen = STEP_ORDER.filter(s => m.stepsSeen.includes(s))
-  return seen.map(s => STEP_WORD[s]).join(' → ')
+  if (m.facts && m.phase !== 'idle') parts.push(factsWords(m.facts))
+  if (m.recap) {
+    parts.push(`You asked: ${m.recap.asked}`)
+    if (m.recap.changed > 0) parts.push(`${m.recap.changed} file${m.recap.changed === 1 ? '' : 's'} changed`)
+    if (m.recap.next) parts.push(`Next: ${m.recap.next}`)
+  }
+  if (m.limit) parts.push(`${m.limit.pct}% of your usage limit${m.limit.resets ? ` · resets ${m.limit.resets}` : ''}`)
+  const asking = m.others?.chats.filter(x => x.pose === 'wave' || x.pose === 'plan').length ?? 0
+  if (asking > 0) parts.push(`${asking} other chat${asking === 1 ? ' needs' : 's need'} you`)
+  return parts.filter(x => x).join(' · ')
 }
 
 const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n))
@@ -459,7 +632,7 @@ let stopTimer: Timer | undefined
 // A step phrase that came while the last one was younger than 1.5 s: shown
 // when that one is old enough, if nothing newer replaced it by then.
 let heldTimer: Timer | undefined
-let heldNow: { phrase: string; turn: number } | undefined
+let heldNow: { phrase: string; doing: StripModel['doing']; turn: number } | undefined
 // A catch-up post after the companion missed one (it was away or reloading).
 let owedTimer: Timer | undefined
 let owedLeft = OWED_MAX
@@ -496,6 +669,24 @@ let helperDoneAt = 0
 // A helper's permission prompt the strip shows as Needs you (classic.PermissionRequest).
 let helperAsk: { agentId: string; text: string; since: number } | undefined
 let helperAskTimer: Timer | undefined
+let reactionTimer: Timer | undefined
+// The last event of any kind, main or helper, for "No news for 3 min".
+let lastNewsAt = 0
+let quietTimer: Timer | undefined
+// The last step that failed, as tool and input, to tell a repeat.
+let failedKey: string | undefined
+// The plan the person is asked about, for "Read the plan".
+let planText: string | undefined
+// While this mod asks for the job list itself: not Claude's work, so not counted or drawn.
+let isAskingJobs = false
+// What classic.Stop said is still scheduled, for the turn that just ended.
+let crons: { oneShot: boolean; recurring: boolean } | undefined
+let loopLateTimer: Timer | undefined
+// The strip has been drawn: only then are the other chats asked for.
+let isStripShown = false
+let othersTimer: Timer | undefined
+let othersDownUntil = 0
+let isAskingOthers = false
 
 async function now($: E$): Promise<number> {
   try {
@@ -527,6 +718,16 @@ async function hasScreen($: E$): Promise<boolean> {
   return has
 }
 
+/** `lasts` keeps it with the conversation; the engine wants it spelled out at the call. */
+async function saveMemo($: E$, change: (m: Memo) => Memo): Promise<void> {
+  await update($, memo, change, { lasts: 'transcript' })
+}
+
+/** Everything drawn beside the live state. In a render hook this subscribes to it. */
+async function aroundNow($: E$): Promise<{ loop: LoopState | null; memo: Memo; near: Near }> {
+  return { loop: await read($, loopAtom), memo: await read($, memo), near: await read($, near) }
+}
+
 async function buildPayload($: E$, event?: LiveEvent): Promise<LivePayload> {
   const s = await read($, live)
   const list = await read($, helpers)
@@ -550,6 +751,10 @@ async function buildPayload($: E$, event?: LiveEvent): Promise<LivePayload> {
   if (s.phase === 'waiting' && s.waitingText) payload.waitingText = s.waitingText
   // The same value the strip draws as "took 2:14" (the status bar's "Done · 2:14").
   if (s.phase === 'done' && typeof s.lastTurnMs === 'number') payload.lastTurnMs = s.lastTurnMs
+  const around = await aroundNow($)
+  const title = around.memo.title ?? around.memo.first
+  if (title) payload.title = title
+  payload.pose = poseOf(stripModel(s, await read($, counts), await now($), sessionId || undefined, around))
   if (event) payload.event = event
   return payload
 }
@@ -589,8 +794,10 @@ async function sendNow($: E$, event?: LiveEvent): Promise<void> {
       downUntil = isTaken ? 0 : at + RETRY_MS
       if (isTaken) owedLeft = OWED_MAX
       else owe($)
+      void setUp($, isTaken)
     })
     .catch(() => {
+      void setUp($, false)
       downUntil = at + RETRY_MS
       try {
         owe($)
@@ -598,6 +805,94 @@ async function sendNow($: E$, event?: LiveEvent): Promise<void> {
         // a timer is a nicety
       }
     })
+}
+
+/** Writes only on a change: `update` redraws even for the value it was given. */
+async function setNear($: E$, next: Near): Promise<void> {
+  if (nearKey(await read($, near)) !== nearKey(next)) await update($, near, () => next)
+}
+
+/** The companion answers, or not: "Read the plan" and "Open" need it. */
+async function setUp($: E$, isUp: boolean): Promise<void> {
+  try {
+    const x = await read($, near)
+    if (x.isUp !== isUp) await setNear($, isUp ? { ...x, isUp } : NEAR)
+  } catch {
+    // the buttons are extras
+  }
+}
+
+const isWaitingPose = (pose: string): boolean => pose === 'wave' || pose === 'plan'
+
+/** The other open chats with something to show: those that wait on the person first, then a steady order. */
+export function nearFrom(reply: SessionsReply, self: string): Near {
+  const all = reply.sessions
+    .filter(x => x.session !== self && x.pose !== 'ready' && x.pose !== 'asleep')
+    .map(x => ({ session: x.session, title: x.title, pose: x.pose, isWaiting: isWaitingPose(x.pose) || x.phase === 'waiting' }))
+    .sort((a, b) => Number(b.isWaiting) - Number(a.isWaiting) || (a.session < b.session ? -1 : 1))
+  return { isUp: true, chats: all.slice(0, OTHERS_MAX), more: Math.max(0, all.length - OTHERS_MAX) }
+}
+
+/** Equal text for equal content: the host does not keep a stored object's key order. */
+const nearKey = (x: Near): string => JSON.stringify([x.isUp, x.more, x.chats.map(c => [c.session, c.title, c.pose, c.isWaiting])])
+
+async function refreshOthers($: E$): Promise<void> {
+  if (!isStripShown || isAskingOthers) return
+  const at = await now($)
+  if (at < othersDownUntil) return
+  isAskingOthers = true
+  try {
+    const surfaces: unknown = await $.session.surfaces().catch(() => undefined)
+    if (Array.isArray(surfaces) && surfaces.length === 0) return // nobody looks
+    const r = await $.http.fetch(`${SERVER}/sessions`, { timeoutMs: 1500 })
+    if (!r.ok) throw new Error(String(r.status))
+    if (!sessionId) sessionId = await $.session.id().catch(() => '')
+    const next = nearFrom(JSON.parse(r.text) as SessionsReply, sessionId)
+    await setNear($, next)
+  } catch {
+    // An older companion has no /sessions but may still read a plan aloud, so
+    // only the row goes; a failed post is what says the companion is away.
+    othersDownUntil = at + OTHERS_RETRY_MS
+    await setNear($, { ...(await read($, near)), chats: [], more: 0 }).catch(() => {})
+  } finally {
+    isAskingOthers = false
+  }
+}
+
+function startOthers($: E$): void {
+  othersTimer?.cancel()
+  othersTimer = $.clock.every(OTHERS_MS, () => void refreshOthers($).catch(() => {}))
+}
+
+function say($: E$, text: string): void {
+  try {
+    void Promise.resolve($.ui.toast(text)).catch(() => {})
+  } catch {
+    // a toast is an extra
+  }
+}
+
+async function openChat($: E$, session: string): Promise<void> {
+  let status = 0
+  try {
+    const init = { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ session }), timeoutMs: 5000 }
+    status = (await $.http.fetch(`${SERVER}/open`, init)).status
+  } catch {
+    status = 0
+  }
+  if (status === 409) say($, 'That chat is in another window')
+  else if (status < 200 || status >= 300) say($, "Couldn't open that chat")
+}
+
+async function readPlan($: E$): Promise<void> {
+  if (!planText) return
+  let ok = false
+  try {
+    ok = (await $.http.fetch(`${SERVER}/speak`, { method: 'POST', body: planText, timeoutMs: 5000 })).ok
+  } catch {
+    ok = false
+  }
+  if (!ok) say($, "Couldn't read the plan aloud")
 }
 
 /** Posts the latest state: at once for an event, else at most every 250 ms. */
@@ -674,8 +969,9 @@ async function sendEnded($: E$): Promise<void> {
 }
 
 function cancelTimers(): void {
-  for (const t of [postTimer, fadeTimer, errorTimer, idleTimer, refreshTimer, stillTimer, stopTimer, owedTimer, waitTimer, dozeTimer]) t?.cancel()
-  postTimer = fadeTimer = errorTimer = idleTimer = refreshTimer = stillTimer = stopTimer = owedTimer = waitTimer = dozeTimer = undefined
+  for (const t of [postTimer, fadeTimer, errorTimer, idleTimer, refreshTimer, stillTimer, stopTimer, owedTimer, waitTimer, dozeTimer, reactionTimer, quietTimer, loopLateTimer, othersTimer]) t?.cancel()
+  postTimer = fadeTimer = errorTimer = idleTimer = refreshTimer = stillTimer = stopTimer = owedTimer = waitTimer = dozeTimer = reactionTimer = quietTimer = loopLateTimer = othersTimer = undefined
+  failedKey = planText = crons = undefined
   dropHeld()
   stopTick()
 }
@@ -692,8 +988,8 @@ function dropHeld(): void {
  * show it once the current one is old enough, if the turn is still busy and
  * nothing newer replaced it. One timer: a later held phrase replaces this one.
  */
-function holdPhrase($: E$, phrase: string, waitMs: number, turn: number): void {
-  heldNow = { phrase, turn }
+function holdPhrase($: E$, phrase: string, doing: StripModel['doing'], waitMs: number, turn: number): void {
+  heldNow = { phrase, doing, turn }
   if (heldTimer) return // already due: it shows the newest held phrase
   heldTimer = $.clock.after(Math.max(0, waitMs), () => {
     heldTimer = undefined
@@ -703,12 +999,149 @@ function holdPhrase($: E$, phrase: string, waitMs: number, turn: number): void {
     void (async () => {
       const at = await now($)
       await update($, live, (s): LiveState =>
-        s.turn !== held.turn || (s.phase !== 'thinking' && s.phase !== 'working') || s.nowText === held.phrase
+        s.turn !== held.turn || (s.phase !== 'thinking' && s.phase !== 'working') || (s.nowText === held.phrase && s.doing === held.doing)
           ? s
-          : { ...s, nowText: held.phrase, nowAt: at },
+          : { ...s, nowText: held.phrase, doing: held.doing, nowAt: at },
       )
+      await post($)
     })().catch(() => {})
   })
+}
+
+/** A cheer, slump or shrug: two seconds, then the crab goes back to what it does. */
+async function react($: E$, reaction: NonNullable<StripModel['reaction']>): Promise<void> {
+  await update($, live, (s): LiveState => ({ ...s, reaction }))
+  reactionTimer?.cancel()
+  reactionTimer = $.clock.after(REACTION_MS, () => {
+    reactionTimer = undefined
+    void (async () => {
+      await update($, live, (s): LiveState => (s.reaction === undefined ? s : { ...s, reaction: undefined }))
+      await post($)
+    })().catch(() => {})
+  })
+}
+
+/** Something happened: the quiet clock starts over. */
+async function news($: E$): Promise<void> {
+  lastNewsAt = await now($)
+  if ((await read($, live)).quietMin !== undefined) await update($, live, (s): LiveState => ({ ...s, quietMin: undefined }))
+  if (!quietTimer) quietLater($, QUIET_FROM_MIN * 60_000)
+}
+
+/** One timer, at most one redraw a minute; it ends by itself when Claude is not at work. */
+function quietLater($: E$, ms: number): void {
+  quietTimer = $.clock.after(ms, () => {
+    quietTimer = undefined
+    void (async () => {
+      const phase = (await read($, live)).phase
+      if (!isActive(phase)) return // the next event starts it again
+      const quietMs = (await now($)) - lastNewsAt
+      const min = Math.floor(quietMs / 60_000)
+      if (min >= QUIET_FROM_MIN && phase !== 'waiting') await update($, live, (s): LiveState => ({ ...s, quietMin: min }))
+      if (!quietTimer) quietLater($, Math.max(min + 1, QUIET_FROM_MIN) * 60_000 - quietMs)
+    })().catch(() => {})
+  })
+}
+
+// ---- loops: watched only. This mod never starts, stops or changes one.
+
+async function setLoop($: E$, next: LoopState | null): Promise<void> {
+  await update($, loopAtom, () => next)
+  watchLoop($, next)
+}
+
+/** A round that never comes: the loop is over, though no event said so. */
+function watchLoop($: E$, l: LoopState | null): void {
+  loopLateTimer?.cancel()
+  loopLateTimer = undefined
+  if (!l || l.isRunning || l.nextAt === null) return
+  const due = l.nextAt
+  void now($).then(at => {
+    loopLateTimer?.cancel()
+    loopLateTimer = $.clock.after(Math.max(0, due - at) + LOOP_LATE_MS, () => {
+      loopLateTimer = undefined
+      void (async () => {
+        const cur = await read($, loopAtom)
+        if (!cur || cur.isRunning || cur.nextAt !== due || isActive((await read($, live)).phase)) return
+        await setLoop($, null)
+        await post($)
+      })().catch(() => {})
+    })
+  }).catch(() => {})
+}
+
+/** Claude's own loop tools, once they ran. */
+async function loopTool($: E$, tool: string, input: Record<string, unknown>, result: Record<string, unknown>): Promise<void> {
+  const l = await read($, loopAtom)
+  const start = (kind: Loop['kind']): LoopState => ({ kind, ids: [], round: 1, nextAt: null, rounds: [], failedInRow: 0, isRunning: true })
+  if (tool === 'ScheduleWakeup') {
+    if (input.stop === true) {
+      if (l) await setLoop($, l.ids.length > 0 ? { ...l, kind: 'fixed', dueAt: undefined, nextAt: null } : null)
+      return
+    }
+    const dueAt = typeof result.scheduledFor === 'number' ? result.scheduledFor : (await now($)) + wakeDelayMs(input.delaySeconds)
+    const next: LoopState = { ...(l ?? start('self-paced')), kind: 'self-paced', dueAt }
+    if (typeof input.noop === 'boolean') next.noop = input.noop
+    await setLoop($, next.isRunning ? next : { ...next, nextAt: dueAt })
+  } else if (tool === 'CronCreate') {
+    if (input.recurring === false || result.recurring === false) return // a one-shot reminder is no loop
+    const next = l ?? start('fixed')
+    const id = typeof result.id === 'string' ? [result.id] : []
+    const dueAt = typeof result.nextFireAt === 'number' ? result.nextFireAt : next.dueAt
+    await setLoop($, { ...next, ids: [...next.ids, ...id], dueAt, ...(next.isRunning ? {} : { nextAt: dueAt ?? null }) })
+  } else if (tool === 'CronDelete' && l) {
+    const ids = l.ids.filter(x => x !== input.id)
+    if (result.endedLoopWakeup === true || (ids.length === 0 && l.kind === 'fixed')) await setLoop($, null)
+    else if (ids.length !== l.ids.length) await setLoop($, { ...l, ids })
+  }
+}
+
+/** What the session still has scheduled (a read-only list), or undefined when it does not say. */
+async function jobsNow($: E$): Promise<{ id: string; recurring?: boolean; nextFireAt?: number }[] | undefined> {
+  isAskingJobs = true
+  try {
+    const r = await $.tool.call({ tool: 'CronList' })
+    if (r.deny !== undefined || r.isError === true) return undefined
+    const jobs = (r.result as { jobs?: unknown } | undefined)?.jobs
+    return Array.isArray(jobs) ? jobs : undefined
+  } catch {
+    return undefined
+  } finally {
+    isAskingJobs = false
+  }
+}
+
+/** Claude's turn ended. Records the round and says whether it was a quiet one. */
+async function endRound($: E$, reason: string, filesChanged: number): Promise<boolean> {
+  const l = await read($, loopAtom)
+  const scheduled = crons
+  crons = undefined
+  if (!l) return false
+  let end: Round | undefined
+  if (l.isRunning && reason !== 'aborted') {
+    if (reason !== 'answer') end = 'failed'
+    else if (l.kind === 'self-paced' && l.noop !== undefined) end = l.noop ? 'quiet' : 'changed'
+    else end = filesChanged > 0 ? 'changed' : 'checked'
+  }
+  let next: LoopState | null = l.isRunning ? afterRound(l, end) : l
+  if (l.kind === 'fixed') {
+    const jobs = await jobsNow($)
+    const mine = jobs?.filter(x => l.ids.includes(x.id))
+    if (l.ids.length > 0 && mine?.length === 0) next = null
+    else {
+      const times = (mine ?? []).flatMap(x => (typeof x.nextFireAt === 'number' ? [x.nextFireAt] : []))
+      next = { ...next, nextAt: times.length > 0 ? Math.min(...times) : jobs ? null : next.nextAt }
+    }
+  } else if (reason === 'aborted') {
+    // The engine drops a self-paced loop's wakeup when the person presses Stop.
+    // Asked, not assumed: it stays only where the wakeup is still listed.
+    const jobs = await jobsNow($)
+    const isListed = next.nextAt !== null && jobs?.some(x => !x.recurring && Math.abs((x.nextFireAt ?? 0) - (next?.nextAt ?? 0)) < 60_000)
+    if (!isListed) next = null
+  } else if (scheduled ? !scheduled.oneShot : reason === 'answer' && next.nextAt === null) next = null // nothing will wake it
+  await setLoop($, next)
+  if (next && end === 'failed' && next.failedInRow === LOOP_WARN_AT) say($, `${LOOP_WARN_AT} loop rounds failed in a row. You may want to look.`)
+  return end === 'quiet'
 }
 
 /** Redraw this plugin's drawings once (a fresh clock), with no state change. */
@@ -785,6 +1218,14 @@ async function readContextPct($: E$): Promise<number | null> {
     return typeof c.tokens === 'number' && c.window > 0 ? Math.round((c.tokens / c.window) * 100) : null
   } catch {
     return null
+  }
+}
+
+async function readLimit($: E$): Promise<LiveState['limit']> {
+  try {
+    return limitFrom((await $.session.usage()).rateLimits, await now($))
+  } catch {
+    return undefined
   }
 }
 
@@ -933,6 +1374,7 @@ async function refreshHelpers($: E$): Promise<void> {
   if (helperAsk && ended.has(helperAsk.agentId)) await endHelperAsk($)
   for (const _id of ended) await post($, 'helper-done')
   const list = await read($, helpers)
+  if (ended.size > 0 || posted(list) !== before) await news($)
   const tracked = list.filter(x => x.status === 'running')
   if (tracked.length === 0) {
     refreshTimer?.cancel()
@@ -1076,6 +1518,7 @@ async function endHelperAsk($: E$, agentId?: string): Promise<boolean> {
 async function startTurn($: E$, text: string | undefined, fresh = text !== undefined): Promise<void> {
   const at = await now($)
   dropHelperAsk() // a new turn shows Claude's own work
+  failedKey = planText = crons = undefined
   for (const t of [fadeTimer, idleTimer, stillTimer, stopTimer, waitTimer, dozeTimer]) t?.cancel()
   fadeTimer = idleTimer = stillTimer = stopTimer = waitTimer = dozeTimer = undefined
   dropHeld()
@@ -1099,6 +1542,10 @@ async function startTurn($: E$, text: string | undefined, fresh = text !== undef
         waitingText: undefined,
         waitingSince: undefined,
         dozing: undefined,
+        planReady: undefined,
+        reaction: undefined,
+        doing: undefined,
+        repeats: undefined,
         nowText: goesOn,
         nowAt: at,
         stopped: undefined,
@@ -1120,6 +1567,11 @@ async function startTurn($: E$, text: string | undefined, fresh = text !== undef
       waitingText: undefined,
       waitingSince: undefined,
       dozing: undefined,
+      planReady: undefined,
+      reaction: undefined,
+      doing: undefined,
+      repeats: undefined,
+      seen: undefined,
       nowText: undefined,
       nowAt: undefined,
       stopped: undefined,
@@ -1136,10 +1588,10 @@ async function startTurn($: E$, text: string | undefined, fresh = text !== undef
     }
   })
   await syncCounts($).catch(() => {}) // last turn's finished helpers drop off the chip
+  await news($)
   syncTick($, 'thinking')
   await post($)
 }
-
 
 // ------------------------------------------------------------------ register
 
@@ -1167,7 +1619,13 @@ export const register: Register = on => {
     compactAsk = undefined
     if (contextPct !== null && contextPct >= ROOM_PCT) await checkCompact($).catch(() => {})
     dropHelperAsk()
-    await update($, live, (): LiveState => ({ ...INITIAL, contextPct, touched: resumed }))
+    const limit = await readLimit($)
+    await update($, live, (): LiveState => ({ ...INITIAL, contextPct, touched: resumed, ...(limit ? { limit } : {}) }))
+    isStripShown = false
+    othersDownUntil = 0
+    startOthers($)
+    // The loop and the memo stay: a reload of this mod comes through here too.
+    watchLoop($, await read($, loopAtom))
     await update($, helpers, () => [])
     await update($, counts, () => ({ running: 0, total: 0 }))
     if (resumed) dozeLater($, 0)
@@ -1204,7 +1662,10 @@ export const register: Register = on => {
         compactAsk = undefined
         owedLeft = OWED_MAX // the process goes on as a new session
         dropHelperAsk()
-        await update($, live, (s): LiveState => ({ ...INITIAL, contextPct: s.contextPct }))
+        await update($, live, (s): LiveState => ({ ...INITIAL, contextPct: s.contextPct, ...(s.limit ? { limit: s.limit } : {}) }))
+        await update($, loopAtom, () => null)
+        await saveMemo($, () => MEMO)
+        startOthers($)
         await update($, helpers, () => [])
         await update($, counts, () => ({ running: 0, total: 0 }))
       } catch {
@@ -1220,6 +1681,8 @@ export const register: Register = on => {
   on('classic.SessionStart', { source: ['resume', 'fork'] }, async ($, e, next) => {
     try {
       sessionId = '' // the next post reads the new chat's id
+      startOthers($) // session.end stopped it
+      if (e.session_title) await saveMemo($, (m): Memo => ({ ...m, title: cut(e.session_title ?? '', 60) }))
       owedLeft = OWED_MAX // session.end stopped the catch-ups
       misses.clear()
       named.clear()
@@ -1273,6 +1736,11 @@ export const register: Register = on => {
     try {
       const s = await read($, live)
       const typed = isTypedByPerson(e)
+      const isRound = e.origin?.kind === 'scheduled-trigger'
+      if (typed && e.command === undefined) {
+        const asked = askedFrom(e.text)
+        await saveMemo($, (m): Memo => ({ title: m.title, first: m.first ?? asked, asked: asked ?? m.asked, changed: 0 }))
+      }
       if (e.turnId !== undefined && isActive(s.phase)) {
         // Typed while Claude works: it joins the running turn; only the mood moves.
         if (typed) {
@@ -1282,7 +1750,11 @@ export const register: Register = on => {
         }
       } else if (e.command === undefined) {
         // A notification or a peer's message starts a turn too, but its words are not the person's.
-        await startTurn($, typed ? e.text : undefined, typed)
+        if (isRound) {
+          const l = await read($, loopAtom)
+          if (l) await setLoop($, { ...l, round: l.round + 1, isRunning: true, nextAt: null, dueAt: undefined, noop: undefined })
+        }
+        await startTurn($, typed ? e.text : undefined, typed || isRound)
       } else if (typed) {
         freshNext = true // a typed command that runs a model turn starts a fresh one
       }
@@ -1291,6 +1763,35 @@ export const register: Register = on => {
     }
     return next(e)
   }).catch(($, e, next) => next(e)) // observe only: a failure here never blocks the event
+
+  // The chat's own title, for the other chats' crab row. Observe only.
+  on('classic.UserPromptSubmit', async ($, e, next) => {
+    try {
+      const title = e.session_title ? cut(e.session_title, 60) : undefined
+      if (title && title !== (await read($, memo)).title) await saveMemo($, (m): Memo => ({ ...m, title }))
+    } catch {
+      // the title is an extra
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // What is still scheduled when Claude stops: a loop with nothing left is over. Observe only.
+  on('classic.Stop', async ($, e, next) => {
+    try {
+      if (e.agent_id === undefined && Array.isArray(e.session_crons)) {
+        const left = { oneShot: e.session_crons.some(x => !x.recurring), recurring: e.session_crons.some(x => x.recurring) }
+        const l = await read($, loopAtom)
+        if (isActive((await read($, live)).phase)) crons = left
+        else if (l && !(l.kind === 'fixed' ? left.recurring : left.oneShot)) {
+          await setLoop($, null)
+          await post($)
+        }
+      }
+    } catch {
+      // observe only
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   // A turn starts. Usually prompt.submit already started the strip's turn; a
   // prompt typed while Claude worked joins that turn and gets no
@@ -1317,6 +1818,8 @@ export const register: Register = on => {
         const at = await now($)
         const waitingFor = waitingFrom(e.waitingFor)
         const asked = pending ? waitPhrase(pending.tool, pending.input, waitingFor) : undefined
+        const planReady = pending?.tool === 'ExitPlanMode' ? true : undefined
+        planText = planReady ? str(pending?.input.plan) : undefined
         await update($, live, (s): LiveState => {
           isNew = s.phase !== 'waiting'
           return {
@@ -1326,6 +1829,7 @@ export const register: Register = on => {
             waitingText: helperAsk !== undefined && s.phase === 'waiting' ? s.waitingText : asked, // a helper's prompt keeps its words
             waitingSince: s.phase === 'waiting' ? s.waitingSince ?? at : at,
             beforeWait: s.phase === 'waiting' ? s.beforeWait : s.phase,
+            planReady,
             turnStartedAt: s.turnStartedAt ?? null,
             touched: true,
           }
@@ -1339,9 +1843,11 @@ export const register: Register = on => {
         const s = await read($, live)
         if (s.phase === 'waiting') {
           const back: Phase = s.beforeWait === 'working' ? 'working' : s.stepsSeen.length > 1 ? 'working' : 'thinking'
+          await news($)
           await update($, live, (x): LiveState => ({
             ...x,
             phase: back,
+            planReady: undefined,
             waitingFor: undefined,
             waitingText: undefined,
             waitingSince: undefined,
@@ -1415,6 +1921,11 @@ export const register: Register = on => {
           await post($)
         }
       }
+      if (e.changed.includes('rateLimits')) {
+        const limit = limitFrom(e.rateLimits, await now($))
+        const had = (await read($, live)).limit
+        if (had?.pct !== limit?.pct || had?.resets !== limit?.resets) await update($, live, (s): LiveState => ({ ...s, limit }))
+      }
     } catch {
       // observe only
     }
@@ -1423,6 +1934,7 @@ export const register: Register = on => {
 
   on('tool.call', async ($, e, next) => {
     const tool = String(e.tool)
+    if (isAskingJobs && tool === 'CronList') return next(e)
     const isMain = e.agentId === undefined
     let taskEvent: LiveEvent | undefined
     const input = e as unknown as Record<string, unknown>
@@ -1430,11 +1942,13 @@ export const register: Register = on => {
     if (mine) pending = mine
     try {
       if (!isMain) await endHelperAsk($, e.agentId) // the helper goes on: its prompt was answered
+      await news($)
       const step = stepOf(tool)
       const at = await now($)
       const path =
         typeof input.file_path === 'string' ? input.file_path : typeof input.notebook_path === 'string' ? input.notebook_path : undefined
       const phrase = isMain ? nowPhrase(tool, input) : undefined
+      const doing = DOING[tool]
       let hold: { phrase: string; waitMs: number; turn: number } | undefined
       let isPhraseSettled = false
       await update($, live, (s): LiveState => {
@@ -1452,14 +1966,14 @@ export const register: Register = on => {
         // A new phrase replaces one at least 1.5 s old, so the words do not
         // flicker; a newer one is held back and shown when that one is old enough.
         if (phrase !== undefined) {
-          if (phrase === s.nowText) isPhraseSettled = true
+          if (phrase === s.nowText && doing === s.doing) isPhraseSettled = true
           else if (s.nowAt === undefined || s.nowText === undefined || at - s.nowAt >= NOW_HOLD_MS) {
             out.nowText = phrase
+            out.doing = doing
             out.nowAt = at
             isPhraseSettled = true
           } else hold = { phrase, waitMs: NOW_HOLD_MS - (at - s.nowAt), turn: s.turn }
         }
-        if (EDIT_TOOLS.has(tool) && path && !s.files.includes(path)) out.files = [...s.files, path]
         // A helper's own to-do list is private to it: only Claude's list is drawn.
         if (isMain && tool === 'TodoWrite' && Array.isArray(input.todos)) {
           const todos = input.todos as { content?: string; status?: string; activeForm?: string }[]
@@ -1491,7 +2005,7 @@ export const register: Register = on => {
         return out
       })
       const held = hold as { phrase: string; waitMs: number; turn: number } | undefined
-      if (held) holdPhrase($, held.phrase, held.waitMs, held.turn)
+      if (held) holdPhrase($, held.phrase, doing, held.waitMs, held.turn)
       else if (isPhraseSettled) dropHeld() // the newest phrase is on show: an older held one is stale
       syncTick($, (await read($, live)).phase)
       await post($, taskEvent)
@@ -1508,6 +2022,35 @@ export const register: Register = on => {
 
     try {
       if (!isMain) await endHelperAsk($, e.agentId) // the asked step ran or was refused: answered
+      await news($)
+      // Counted once the edit went through, a helper's too: a refused or failed one changed nothing.
+      const edited = EDIT_TOOLS.has(tool) && ran.deny === undefined && ran.isError !== true ? pathOf(input) : undefined
+      if (edited) await update($, live, (s): LiveState => (s.files.includes(edited) ? s : { ...s, files: [...s.files, edited] }))
+      if (isMain && ran.deny === undefined) {
+        const isFailed = ran.isError === true
+        const { tool_use_id: _use, agentId: _agent, description: _said, ...asked } = input
+        const key = JSON.stringify([tool, asked])
+        const isSame = isFailed && key === failedKey
+        failedKey = isFailed ? key : undefined
+        const path = pathOf(input)
+        await update($, live, (s): LiveState => {
+          const seen = s.seen ?? { read: [], changed: [], ran: 0, failed: 0 }
+          const add = (list: string[], fits: boolean) => (fits && !isFailed && path && !list.includes(path) ? [...list, path] : list)
+          return {
+            ...s,
+            repeats: isFailed ? (isSame ? (s.repeats ?? 1) + 1 : 1) : undefined,
+            seen: {
+              read: add(seen.read, tool === 'Read'),
+              changed: add(seen.changed, EDIT_TOOLS.has(tool)),
+              ran: seen.ran + (RUN_TOOLS.has(tool) ? 1 : 0),
+              failed: seen.failed + (isFailed ? 1 : 0),
+            },
+          }
+        })
+        if (isFailed) await react($, 'slump')
+        else if (RUN_TOOLS.has(tool) && isTestRun(input)) await react($, 'cheer')
+        if (!isFailed && LOOP_TOOLS.has(tool)) await loopTool($, tool, input, (ran.result ?? {}) as Record<string, unknown>)
+      }
       if (ran.deny === undefined && ran.isError === true) {
         const text = snagText(tool, input) // plain words, never the tool's name
         await update($, live, (s): LiveState => ({ ...s, errorText: text }))
@@ -1590,6 +2133,7 @@ export const register: Register = on => {
         // the chat away: there the band's "Helpers" button and /helpers open it.
         if (shouldOpen && isFullscreen === true) void openPane($)
         await syncCounts($)
+        await news($)
         startRefresh($)
         await post($, 'helper-start')
       }
@@ -1602,6 +2146,7 @@ export const register: Register = on => {
   on('agent.report', async ($, e, next) => {
     try {
       await endHelperAsk($, e.agentId) // a helper that finished asks nothing more
+      if (isActive((await read($, live)).phase)) await news($)
       const at = await now($)
       const status: HelperStatus = e.status === 'completed' ? 'done' : e.status
       // What it found, for its card only (never posted).
@@ -1665,6 +2210,11 @@ export const register: Register = on => {
         stopWaitTimer()
         await closeUnreported($).catch(() => {})
         const s = await read($, live)
+        const isQuiet = await endRound($, e.reason, s.files.length).catch(() => false)
+        await saveMemo($, (m): Memo => ({ ...m, endedAt: at, changed: s.files.length, next: e.reason === 'answer' ? nextFrom(e.answer ?? '') : undefined })).catch(() => {})
+        await update($, live, (x): LiveState => ({ ...x, planReady: undefined, quietMin: undefined, repeats: undefined, doing: undefined, reaction: undefined }))
+        quietTimer?.cancel()
+        quietTimer = undefined
         dozeLater($, s.turn)
         if (e.reason === 'answer') {
           const lastTurnMs = s.turnStartedAt !== null ? Math.max(0, at - s.turnStartedAt) : e.durationMs
@@ -1687,7 +2237,9 @@ export const register: Register = on => {
           syncTick($, 'done')
           fadeLater($, s.turn)
           stillLater($, s.turn)
-          await post($, isAllDone ? 'tasks-done' : 'reply-done')
+          if (isQuiet) await react($, 'shrug')
+          // Nothing new is no news: a quiet round sets off no moment in the sky.
+          await post($, isQuiet ? undefined : isAllDone ? 'tasks-done' : 'reply-done')
           // A helper's prompt is still up: Needs you again, Done shows once it is answered.
           if (asking) await askFromHelper($, asking)
         } else if (e.reason === 'aborted') {
@@ -1750,34 +2302,25 @@ export const register: Register = on => {
     const s = await read($, live)
     if (s.phase === 'idle' && !s.touched) return next(e)
     const c = await read($, counts)
+    const around = await aroundNow($)
+    isStripShown = true
 
     if (e.surface === 'terminal') {
       await read($, tick) // redraw the terminal's timer once a second while busy
-      const m = stripModel(s, c, await now($), sessionId || undefined)
-      const { Box, Text, Progress } = $.ui.resolve(e)
+      const m = stripModel(s, c, await now($), sessionId || undefined, around)
+      const { Box, Text } = $.ui.resolve(e)
       const colour = s.mood === 'bad' && s.phase !== 'error' ? STATE_COLOURS.bad : STATE_COLOURS[s.phase]
       // Idle: awake at "your turn" (›), asleep (z) only after ten quiet minutes.
       const mark = m.stopped ? '‖' : { idle: m.dozing ? 'z' : '›', thinking: '…', working: '»', waiting: '!', done: '✓', error: '×' }[s.phase]
       const running = m.helpers.running
-      const total = m.tasks?.length ?? 0
+      const facts = subline(m)
       return (
         <Box flexDirection="column">
           <Text color={colour} bold={s.phase !== 'idle'} dimColor={s.phase === 'idle'}>
             {mark} {headline(m)}
             {running > 0 ? ` · ${running} helper${running === 1 ? '' : 's'}` : ''}
           </Text>
-          {s.phase !== 'idle' && total > 0 && (
-            <Progress
-              label={subline(m)}
-              value={m.tasks ? m.tasks.filter(t => t.status === 'completed').length : 0}
-              max={total}
-              valueText={`${m.tasks ? m.tasks.filter(t => t.status === 'completed').length : 0} of ${total} done`}
-              color={colour}
-            />
-          )}
-          {s.phase !== 'idle' && total === 0 && m.stepsSeen.length > 0 && !m.errorText && <Text dimColor>{subline(m)}</Text>}
-          {/* A step that failed while Claude works on is a calm note; red is for a turn that ended in error. */}
-          {isActive(s.phase) && s.phase !== 'waiting' && m.errorText && <Text dimColor>× {m.errorText}</Text>}
+          {facts !== '' && <Text dimColor>{facts}</Text>}
         </Box>
       )
     }
@@ -1785,20 +2328,26 @@ export const register: Register = on => {
     // While Done, the tick moves once, 1.7 s in (stillLater): this redraw,
     // with a fresh clock, draws the still crab. Busy phases never read it here.
     if (s.phase === 'done') await read($, tick)
-    const m = stripModel(s, c, await now($), sessionId || undefined)
+    const m = stripModel(s, c, await now($), sessionId || undefined, around)
     const art = stripSvg(m, { width: artWidth(e.props.bodyColumns, e.viewport?.columns) })
     const { Box, Svg, Button } = $.ui.resolve(e)
     // "Make room": the chat is nearly full and Claude is not mid-turn.
     const canMakeRoom = canCompact === true && (s.contextPct ?? 0) >= ROOM_PCT && (s.phase === 'idle' || s.phase === 'done')
+    const canReadPlan = m.planReady === true && around.near.isUp && planText !== undefined
+    const asking = around.near.chats.filter(x => x.isWaiting).slice(0, OPEN_BUTTONS)
     return (
       <Box flexDirection="column">
         <Svg source={art.svg} alt={art.alt} />
-        {(c.total > 0 || canMakeRoom) && (
-          <Box flexDirection="row" gap={1}>
+        {(c.total > 0 || canMakeRoom || canReadPlan || asking.length > 0) && (
+          <Box flexDirection="row" flexWrap="wrap" gap={1}>
+            {canReadPlan && <Button key="plan" label="Read the plan" onPress={() => readPlan($)} />}
             {c.total > 0 && (
               <Button key="helpers" label={c.running > 0 ? `Helpers · ${c.running} working` : 'Helpers'} onPress={() => openPane($)} />
             )}
             {canMakeRoom && <Button key="room" label="Make room" onPress={() => makeRoom($)} />}
+            {asking.map(x => (
+              <Button key={`open-${x.session}`} label={`Open: ${cut(x.title, 24)}`} onPress={() => openChat($, x.session)} />
+            ))}
           </Box>
         )}
       </Box>

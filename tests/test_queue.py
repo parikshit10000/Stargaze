@@ -145,9 +145,13 @@ class QueueTest(unittest.TestCase):
                 {"type": "assistant", "message": {"content": [{"type": "text", "text": "Round over."}]}}]
 
     def test_a_quiet_loop_round_is_not_read(self):
-        for kind in ("scheduled-trigger", "human"):
-            self.assertEqual(self.loop_turn(self.prompt(kind), *self.wakeup(noop=True)), [])
+        fired = {"type": "user", "isMeta": True, "message": {"content": "check it"}}   # as saved chats hold it
+        for prompt in (self.prompt("scheduled-trigger"), fired):
+            self.assertEqual(self.loop_turn(prompt, *self.wakeup(noop=True)), [])
         self.assertEqual(self.detached, [])
+
+    def test_a_typed_question_is_answered_aloud_even_in_a_quiet_loop(self):
+        self.assertEqual(self.loop_turn(self.prompt("human"), *self.wakeup(noop=True)), ["Round over."])
 
     def test_a_loop_round_with_news_is_read(self):
         self.assertEqual(self.loop_turn(self.prompt("scheduled-trigger"), *self.wakeup(noop=False)),

@@ -21,7 +21,8 @@ const { stripSvg, helperCardSvg, helpersHeaderSvg, crabSheetSvg } = art
 const root = resolve(here, '..', '..', '..')
 const out = join(root, 'docs', 'preview')
 mkdirSync(out, { recursive: true })
-const WIDTHS = [320, 480, 800]
+const WIDTHS = [320, 480, 800, 1555]
+const CARD_WIDTHS = [320, 480, 800]
 const SCALE = Number(process.env.PREVIEW_SCALE || 2)
 let CHROME = process.env.CHROME_PATH || null
 let chromeHint = 'Chromium not found, set CHROME_PATH'
@@ -53,39 +54,60 @@ const base = {
 const S = (o) => ({ ...base, ...o })
 
 const FIVE_FILES = ['extension.js', 'speak.py', 'notes.md', 'sky.js', 'buttons.js']
+const FACTS = { read: 4, changed: 2, ran: 3, failed: 1 }
+const NAMES = { changedFiles: FIVE_FILES.slice(0, 2), filesChanged: 2 }
+const MIN = 60000
+const LOOP = { kind: 'self-paced', round: 8, nextAt: NOW + 150000, rounds: ['quiet', 'quiet', 'changed', 'quiet', 'quiet', 'quiet', 'changed', 'quiet'], failedInRow: 0 }
+const OTHERS = { chats: [
+  { session: 'a', title: 'Fix login', pose: 'hammer' }, { session: 'b', title: 'Trip plan', pose: 'wave' },
+  { session: 'c', title: 'Shop site', pose: 'cheer' }, { session: 'd', title: 'Notes', pose: 'asleep' },
+  { session: 'e', title: 'Mail check', pose: 'clock' }, { session: 'f', title: 'Price research', pose: 'search' }], more: 3 }
+const waitQ = { phase: 'waiting', waitingFor: 'question', waitingText: 'Claude asks: Which colour should the pause button be?' }
 const STATES = [
-  ['idle', 'Idle (quiet, one line, crab awake: your turn)', S({ turnStartedAt: null })],
-  ['idle-receipt', 'Idle after a reply: the receipt stays until you come back', S({ lastTurnMs: 134000, filesChanged: 3, changedFiles: FIVE_FILES.slice(0, 3) })],
-  ['ready-dozing', 'Ready, after a long quiet spell: the crab dozes (still z)', S({ lastTurnMs: 134000, filesChanged: 3, changedFiles: FIVE_FILES.slice(0, 3), dozing: true })],
-  ['stopped', 'Stopped, as you asked (calm grey, pause sign)', S({ stopped: true, turnStartedAt: NOW - 20000, lastTurnMs: 20000 })],
-  ['thinking', 'Thinking (no words from Claude yet)', S({ phase: 'thinking', turnStartedAt: NOW - 12000, step: 'think', stepsSeen: ['think'] })],
-  ['thinking-now', 'Thinking, saying what about', S({ phase: 'thinking', turnStartedAt: NOW - 9000, step: 'think', stepsSeen: ['think'], nowText: 'Planning the pause button' })],
-  ['working-now', 'Working, no task list, saying what it does', S({ phase: 'working', turnStartedAt: NOW - 41000, step: 'read', stepsSeen: ['think', 'read'], nowText: 'Reading extension.js' })],
-  ['working-7', 'Working, 7 tasks, 3 done, 2 helpers', S({ phase: 'working', tasks: seven, helpers: { running: 2, total: 3 }, step: 'edit', stepsSeen: ['think', 'read', 'edit'] })],
-  ['working-14', 'Working, 14 tasks (one bar with ticks)', S({ phase: 'working', turnStartedAt: NOW - 754000, tasks: many, helpers: { running: 1, total: 1 } })],
-  ['working-trail', 'Working, no task list, no words: step trail at Edit', S({ phase: 'working', turnStartedAt: NOW - 41000, step: 'edit', stepsSeen: ['think', 'read', 'edit'] })],
-  ['waiting-permission', 'Needs you: says what to approve and where', S({ phase: 'waiting', waitingFor: 'permission', waitingText: 'OK to edit extension.js?', tasks: seven, helpers: { running: 1, total: 1 } })],
-  ['waiting-question', 'Needs you: says the question and where to answer', S({ phase: 'waiting', waitingFor: 'question', waitingText: 'Claude asks: Which colour should the pause button be?', step: 'think', stepsSeen: ['think', 'read'] })],
-  ['waiting-permission-plain', 'Needs you: approve a step (no words from Claude Code)', S({ phase: 'waiting', waitingFor: 'permission', tasks: seven, helpers: { running: 1, total: 1 } })],
-  ['waiting-question-plain', 'Needs you: answer a question (no words from Claude Code)', S({ phase: 'waiting', waitingFor: 'question', step: 'think', stepsSeen: ['think', 'read'] })],
-  ['done', 'Done, 3 files changed', S({ phase: 'done', lastTurnMs: 134000, filesChanged: 3, tasks: seven.map((t) => ({ ...t, status: 'completed' })), helpers: { running: 0, total: 3 } })],
-  ['done-trail', 'Done, no task list: one solid bar, the crab at its end, which files changed', S({ phase: 'done', lastTurnMs: 48000, filesChanged: 5, changedFiles: FIVE_FILES, step: 'reply', stepsSeen: ['think', 'read', 'edit', 'reply'] })],
-  ['done-no-files', 'Done, no task list, nothing changed', S({ phase: 'done', lastTurnMs: 21000, changedFiles: [], step: 'reply', stepsSeen: ['think', 'read', 'reply'] })],
-  ['done-trail-plain', 'Done, no task list (no file names given)', S({ phase: 'done', lastTurnMs: 48000, filesChanged: 1, step: 'reply', stepsSeen: ['think', 'read', 'edit', 'reply'] })],
-  ['working-snag', 'Working with a snag: a step failed, Claude carries on (calm amber, not red)', S({ phase: 'working', turnStartedAt: NOW - 41000, step: 'run', stepsSeen: ['think', 'read', 'edit', 'run'], nowText: 'Running the tests', errorText: "That command didn't work" })],
-  ['working-hour', 'A long turn: the clock past one hour (1:01:40)', S({ phase: 'working', turnStartedAt: NOW - 3700000, tasks: seven, helpers: { running: 1, total: 2 } })],
-  ['working-trail-back', 'No task list: a Read after a Run, the crab stays at Run', S({ phase: 'working', turnStartedAt: NOW - 41000, step: 'read', stepsSeen: ['think', 'read', 'edit', 'run', 'read'] })],
-  ['waiting-narrow-fresh', 'Needs you, first minute: "waiting 0:45", ticking (narrow: the question on line 2)', S({ phase: 'waiting', waitingFor: 'permission', waitingText: 'OK to edit extension.js?', waitingSince: NOW - 45000, waitingSinceText: '14:02', tasks: seven })],
-  ['waiting-narrow-question', 'Needs you, a question: line 1 how to answer, line 2 the question whole', S({ phase: 'waiting', waitingFor: 'question', waitingText: 'Claude asks: Which colour should the pause button be?', waitingSince: NOW - 20000, waitingSinceText: '14:02', step: 'think', stepsSeen: ['think', 'read'] })],
-  ['waiting-still', 'Needs you, after a minute: a still picture, "waiting since 14:02"', S({ phase: 'waiting', waitingFor: 'permission', waitingText: 'OK to edit extension.js?', waitingSince: NOW - 90000, waitingSinceText: '14:02', tasks: seven })],
-  ['waiting-still-question', 'Needs you, a question, after a minute (still)', S({ phase: 'waiting', waitingFor: 'question', waitingText: 'Claude asks: Which colour should the pause button be?', waitingSince: NOW - 400000, waitingSinceText: '14:02', step: 'think', stepsSeen: ['think', 'read'] })],
-  ['chat-46', 'Option, off by default: a "Chat 46% full" chip with a sun (beside the helpers chip from 440 px)', S({ phase: 'working', tasks: seven, helpers: { running: 2, total: 3 }, contextPct: 46, chatChip: true })],
-  ['chat-82', 'Option, off by default: "Chat 82% full" with a cloud (narrow: one chip, the chat from 70%)', S({ phase: 'thinking', turnStartedAt: NOW - 12000, step: 'think', stepsSeen: ['think'], contextPct: 82, chatChip: true, helpers: { running: 0, total: 2 } })],
-  ['chat-93', 'Chat 93% full, Done: the note says "chat nearly full" (no chip; the sky shows the fill)', S({ phase: 'done', lastTurnMs: 48000, filesChanged: 2, changedFiles: ['extension.js', 'speak.py'], step: 'reply', stepsSeen: ['think', 'read', 'edit', 'reply'], contextPct: 93 })],
-  ['chat-93-idle', 'Chat 93% full, your turn: the receipt ends with "chat nearly full"', S({ lastTurnMs: 134000, filesChanged: 3, changedFiles: FIVE_FILES.slice(0, 3), contextPct: 93 })],
-  ['error', 'Something went wrong', S({ phase: 'error', errorText: 'the request failed', step: 'run', stepsSeen: ['think', 'read', 'edit', 'run'] })],
-  ['mood-bad', 'Mood bad (cooler colour, crab droops)', S({ phase: 'working', mood: 'bad', tasks: seven, helpers: { running: 0, total: 0 } })],
-  ['long-text', 'Long words are cut with an ellipsis', S({ phase: 'error', errorText: 'The command "npm run build -- --watch --verbose" exited with code 1 after printing a very long message <and> some "quotes" & marks', tasks: [T('A task with a really very long name that goes on and on past the edge of any strip', 'in_progress'), T('Short', 'pending')], helpers: { running: 12, total: 12 } })],
+  // working: one pose per kind of step
+  ['think', 'Thinking', S({ phase: 'thinking', turnStartedAt: NOW - 12000 })],
+  ['read', 'Working: reading', S({ phase: 'working', turnStartedAt: NOW - 41000, doing: 'read', nowText: 'Reading extension.js', facts: { read: 1, changed: 0, ran: 0, failed: 0 } })],
+  ['hammer', 'Working: changing files, one step failed', S({ phase: 'working', turnStartedAt: NOW - 80000, doing: 'hammer', nowText: 'Editing extension.js', facts: FACTS })],
+  ['type', 'Working: running a command', S({ phase: 'working', doing: 'type', nowText: 'Running the tests', facts: { read: 4, changed: 2, ran: 3, failed: 0 } })],
+  ['search', 'Working: searching', S({ phase: 'working', doing: 'search', nowText: 'Searching for the pause button', facts: { read: 1, changed: 0, ran: 0, failed: 0 } })],
+  ['tasks-7', 'A task list: one segment per task, the only bar', S({ phase: 'working', doing: 'hammer', nowText: 'Editing player.js', tasks: seven, facts: FACTS, helpers: { running: 2, total: 3 } })],
+  ['tasks-14', '14 tasks', S({ phase: 'working', turnStartedAt: NOW - 754000, doing: 'type', nowText: 'Running the tests', tasks: many })],
+  ['quiet', 'No news for 3 minutes', S({ phase: 'working', turnStartedAt: NOW - 5 * MIN, doing: 'type', nowText: 'Running the tests', quietMin: 3, facts: FACTS })],
+  ['repeats', 'The same step failed 3 times: dizzy', S({ phase: 'working', turnStartedAt: NOW - 5 * MIN, doing: 'type', nowText: 'Running the tests', repeats: 3, facts: { ...FACTS, failed: 3 } })],
+  ['snag', 'A step failed, Claude carries on (slumps for 2 s)', S({ phase: 'working', turnStartedAt: NOW - 41000, reaction: 'slump', nowText: 'Running the tests', errorText: "That command didn't work", facts: FACTS })],
+  ['hour', 'A long turn: the clock past one hour', S({ phase: 'working', turnStartedAt: NOW - 3700000, doing: 'read', nowText: 'Reading the notes', tasks: seven })],
+  // the person's turn
+  ['ask-permission', 'Needs you: yes or no', S({ phase: 'waiting', waitingFor: 'permission', waitingText: 'OK to edit extension.js?', waitingSince: NOW - 45000, waitingSinceText: '14:02', tasks: seven })],
+  ['ask-question', 'Needs you: a question', S({ ...waitQ, waitingSince: NOW - 20000, waitingSinceText: '14:02' })],
+  ['ask-still', 'Needs you, after a minute: a still picture', S({ ...waitQ, waitingSince: NOW - 400000, waitingSinceText: '14:02' })],
+  ['ask-plain', 'Needs you, no words given', S({ phase: 'waiting', waitingFor: 'permission' })],
+  ['plan', 'A plan is ready', S({ phase: 'waiting', waitingFor: 'permission', planReady: true, waitingText: 'Plan: a bigger crab in one fixed spot', waitingSince: NOW - 20000 })],
+  // results
+  ['done', 'Done, with facts and file names', S({ phase: 'done', lastTurnMs: 134000, facts: FACTS, ...NAMES })],
+  ['done-tasks', 'Done, with a task list', S({ phase: 'done', lastTurnMs: 134000, facts: { ...FACTS, failed: 0 }, tasks: seven.map((t) => ({ ...t, status: 'completed' })), helpers: { running: 0, total: 3 } })],
+  ['done-none', 'Done, nothing changed', S({ phase: 'done', lastTurnMs: 21000, changedFiles: [] })],
+  ['done-full', 'Done, chat 93% full', S({ phase: 'done', lastTurnMs: 48000, facts: FACTS, ...NAMES, contextPct: 93 })],
+  ['error', 'Something went wrong', S({ phase: 'error', errorText: 'The request failed', facts: FACTS })],
+  // loops
+  ['loop-wait', 'A loop waits: next check, counting down', S({ loop: LOOP, lastTurnMs: 30000 })],
+  ['loop-run', 'A loop round runs', S({ phase: 'working', turnStartedAt: NOW - 20000, doing: 'read', nowText: 'Checking the build', loop: { ...LOOP, round: 9, nextAt: null }, facts: FACTS })],
+  ['loop-quiet', 'A quiet round just ended: a shrug', S({ phase: 'done', lastTurnMs: 20000, reaction: 'shrug', loop: LOOP })],
+  ['loop-unknown', 'A loop is on, the next time is not known', S({ phase: 'done', lastTurnMs: 20000, loop: { ...LOOP, nextAt: null } })],
+  ['loop-fixed', 'A fixed-time loop: "checked", never "quiet"', S({ loop: { ...LOOP, kind: 'fixed', rounds: [...LOOP.rounds, 'failed'], round: 9, nextAt: NOW + 3000000 } })],
+  ['loop-failing', 'Three rounds failed in a row', S({ loop: { ...LOOP, rounds: ['quiet', 'changed', 'failed', 'failed', 'failed'], round: 5, failedInRow: 3 } })],
+  // rest
+  ['ready', 'Ready, a new chat', S({ turnStartedAt: null })],
+  ['ready-last', 'Ready, after a reply', S({ lastTurnMs: 134000, facts: FACTS, ...NAMES })],
+  ['ready-full', 'Ready, chat 93% full', S({ lastTurnMs: 134000, facts: FACTS, ...NAMES, contextPct: 93 })],
+  ['recap', 'Where was I? After 10 minutes away', S({ lastTurnMs: 134000, recap: { asked: 'Add a pause button to the player', changed: 3, next: 'run the tests' } })],
+  ['asleep', 'Resting after a long quiet spell', S({ lastTurnMs: 134000, facts: FACTS, ...NAMES, dozing: true })],
+  ['stopped', 'Stopped, as you asked', S({ stopped: true, lastTurnMs: 20000 })],
+  // extras at the right
+  ['limit', 'Usage over 75%', S({ phase: 'working', doing: 'hammer', nowText: 'Editing player.js', facts: FACTS, limit: { pct: 82, resets: '3:00 PM' } })],
+  ['others', 'Other open chats: the one that waves needs you', S({ phase: 'working', doing: 'read', nowText: 'Reading extension.js', facts: FACTS, others: OTHERS })],
+  ['others-ready', 'Other chats while this one rests', S({ lastTurnMs: 134000, facts: FACTS, others: { chats: OTHERS.chats.slice(0, 2), more: 0 } })],
+  ['chat-chip', 'Option, off by default: a "Chat 46% full" chip', S({ phase: 'working', doing: 'read', nowText: 'Reading extension.js', helpers: { running: 2, total: 3 }, contextPct: 46, chatChip: true })],
+  ['long-text', 'Long words are cut with an ellipsis', S({ phase: 'error', errorText: 'The command "npm run build -- --watch --verbose" exited with code 1 after printing a very long message <and> some "quotes" & marks', helpers: { running: 12, total: 12 } })],
 ]
 
 const H = (o) => ({ startedAt: NOW - 42000, tokens: 12345, cost: 0.03, samples: [0, 800, 1900, 2600, 4100, 5200, 7400, 9100, 10300, 12345], ...o })
@@ -106,7 +128,6 @@ const FOUND = [
   H({ id: 'f3', title: 'Run the tests', role: 'tester', model: 'claude-sonnet-4-5', status: 'failed', startedAt: NOW - 60000, endedAt: NOW - 20000, tokens: 5200, cost: 0.02, found: 'Could not start the test server' }),
   H({ id: 'f4', title: 'Design the pause icon', role: 'designer', status: 'stopped', startedAt: NOW - 30000, endedAt: NOW - 20000, tokens: 900, found: 'Stopped early' }),
 ]
-// The running card: still by default; the older moving one kept as an alternative
 const RUNNING = HELPERS[0]
 // A helper blocked on the person (a permission prompt): calm amber "Needs you", still
 const WAITING = [
@@ -138,15 +159,6 @@ function cardsBlock(w, list, header = true) {
   for (const x of list) s += img(helperCardSvg(x, { width: w, now: NOW }), w)
   return s + '</div>'
 }
-function movingBlock(w) {
-  return `<div class="stack"><div class="w">${w} px · the agreed look: still (the pane redraws the clock while it runs)</div>${img(helperCardSvg(RUNNING, { width: w, now: NOW }), w)}` +
-    `<div class="w">Alternative: moving card (bobbing crab, gliding pill, ticking clock)</div>${img(helperCardSvg(RUNNING, { width: w, now: NOW, moving: true }), w)}</div>`
-}
-// "Ready · your turn": awake (the default) and dozing, side by side
-const READY = [['Awake: your turn', STATES.find((x) => x[0] === 'idle-receipt')[2]], ['Dozing: a long quiet spell', STATES.find((x) => x[0] === 'ready-dozing')[2]]]
-function readyBlock() {
-  return `<div class="row">${READY.map(([l, m]) => `<div class="stack"><div class="w">${l}</div>${WIDTHS.slice(0, 2).map((w) => `<div class="w">${w} px</div>${img(stripSvg(m, { width: w }), w)}`).join('')}</div>`).join('')}</div>`
-}
 
 // Screenshots made by the other tools; shown only when the file exists.
 const SKY_SHOTS = [
@@ -169,18 +181,16 @@ function shotsBlock(id, title, list) {
 }
 
 const sections = STATES.map(([n, l, m]) => stripBlock(n, l, m)).join('')
-const cards = WIDTHS.map((w) => cardsBlock(w, HELPERS)).join('')
+const cards = CARD_WIDTHS.map((w) => cardsBlock(w, HELPERS)).join('')
 const five = HELPERS.slice(0, 5)
 const index = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Live feedback preview</title><style>${css}</style></head><body><main>
-<h1>Live feedback: every state</h1><nav><a href="#idle">Strip states</a><a href="#ready-awake">Ready: awake / dozing</a><a href="#helpers">Helper cards</a><a href="#cards-found">Found</a><a href="#cards-moving">Still / moving card</a><a href="#cards-waiting">Needs you</a><a href="#headers">Helpers header</a><a href="#crabs">Crabs</a><a href="#sky">Sky</a><a href="#live">End to end</a></nav><p class="note">Made by mods/live-feedback/tools/preview.mjs from hooks/art.ts. Each picture is the real SVG drawn as an image, as VS Code draws it. Background #1f1f1f like the panel.</p>
+<h1>Live feedback: every state</h1><nav><a href="#think">Strip states</a><a href="#helpers">Helper cards</a><a href="#cards-found">Found</a><a href="#cards-waiting">Needs you</a><a href="#headers">Helpers header</a><a href="#crabs">Crabs</a><a href="#sky">Sky</a><a href="#live">End to end</a></nav><p class="note">Made by mods/live-feedback/tools/preview.mjs from hooks/art.ts. Each picture is the real SVG drawn as an image, as VS Code draws it. Background #1f1f1f like the panel.</p>
 ${sections}
-<section id="ready-awake"><h2>Ready · your turn: awake (default) and dozing, side by side</h2>${readyBlock()}</section>
 <section id="helpers"><h2>Helper cards: every role, running / done / failed / stopped</h2><div class="row">${cards}</div></section>
 <section id="cards-found"><h2>Helper cards say what each helper found</h2><div class="row">${[320, 480].map((w) => cardsBlock(w, FOUND, false)).join('')}</div></section>
-<section id="cards-moving"><h2>A running helper card: still (default) and the alternative moving card</h2><div class="row">${[320, 480].map((w) => movingBlock(w)).join('')}</div></section>
 <section id="cards-waiting"><h2>A helper that waits for you: amber "Needs you", still (with and without words)</h2><div class="row">${[320, 480].map((w) => cardsBlock(w, WAITING)).join('')}</div></section>
 <section id="headers"><h2>Helpers header: 0 and 5 helpers</h2><div class="stack">${WIDTHS.map((w) => `<div class="w">${w} px</div>${img(helpersHeaderSvg([], { width: w }), w)}${img(helpersHeaderSvg(five, { width: w }), w)}`).join('')}</div></section>
-<section id="crabs"><h2>Crab poses and costumes</h2>${img(crabSheetSvg({ width: 800 }), 800)}</section>
+<section id="crabs"><h2>Crab poses and what each one means</h2>${img(crabSheetSvg({ width: 800 }), 800)}</section>
 ${shotsBlock('sky', 'The sky behind the chat (vscode-extension/test/sky-demo.html)', SKY_SHOTS)}
 ${shotsBlock('live', 'End to end: real server, real sky, real strip (vscode-extension/test/live-smoke.mjs)', LIVE_SHOTS)}
 </main></body></html>`
@@ -217,28 +227,26 @@ for (const [n, l, m] of STATES) {
     html += `<div class="w">${w} px</div>${img(r, w)}<div style="height:8px"></div>`
     h += r.height + 30
   }
-  shoot(`strip-${n}`, html, 860, h)
+  shoot(`strip-${n}`, html, 1600, h)
 }
 // still picture under reduced motion (the timer must still read 2:14)
 {
-  const m = STATES.find((s) => s[0] === 'working-7')[2]
+  const m = STATES.find((s) => s[0] === 'tasks-7')[2]
   const r = stripSvg(m, { width: 480 })
   shoot('strip-reduced-motion', `<h2 style="margin-top:0">Reduced motion: still, timer reads 2:14</h2>${img(r, 480)}`, 540, r.height + 200, ['--force-prefers-reduced-motion'])
 }
-for (const w of WIDTHS) {
+for (const w of CARD_WIDTHS) {
   const list = HELPERS
   let h = 140 + 30 + list.length * 96
   shoot(`cards-${w}`, `<h2 style="margin-top:0">Helper cards at ${w} px</h2>${cardsBlock(w, list)}`, w + 40, h)
 }
-shoot('strip-ready-awake-dozing', `<h2 style="margin-top:0">Ready · your turn: awake (default) and dozing</h2>${readyBlock()}`, 1080, 240)
 shoot('cards-found', `<h2 style="margin-top:0">Helper cards say what each helper found</h2><div class="row">${[320, 480].map((w) => cardsBlock(w, FOUND, false)).join('')}</div>`, 900, 140 + FOUND.length * 96)
 shoot('cards-waiting', `<h2 style="margin-top:0">A helper that waits for you: amber "Needs you", still</h2><div class="row">${[320, 480].map((w) => cardsBlock(w, WAITING)).join('')}</div>`, 900, 140 + 30 + WAITING.length * 96)
-shoot('cards-moving', `<h2 style="margin-top:0">Running helper card: still (default) and Alternative: moving card</h2><div class="row">${[320, 480].map((w) => movingBlock(w)).join('')}</div>`, 900, 330)
 {
   let html = '<h2 style="margin-top:0">Helpers header: 0 and 5 helpers</h2>'
   for (const w of WIDTHS) html += `<div class="w">${w} px</div>${img(helpersHeaderSvg([], { width: w }), w)}${img(helpersHeaderSvg(five, { width: w }), w)}`
-  shoot('cards-header', html, 860, 60 + WIDTHS.length * 100)
+  shoot('cards-header', html, 1600, 60 + WIDTHS.length * 100)
   const sheet = crabSheetSvg({ width: 800 })
-  shoot('cards-crabs', `<h2 style="margin-top:0">Crab poses and costumes</h2>${img(sheet, 800)}`, 840, sheet.height + 80)
+  shoot('cards-crabs', `<h2 style="margin-top:0">Crab poses and what each one means</h2>${img(sheet, 800)}`, 840, sheet.height + 80)
 }
 rmSync(tmp, { recursive: true, force: true })

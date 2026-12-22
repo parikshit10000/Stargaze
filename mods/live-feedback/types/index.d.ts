@@ -73,6 +73,67 @@ export type LiveState = {
   waitingSince?: number
   /** Idle: 10 quiet minutes after a turn ended; the crab sleeps. */
   dozing?: boolean
+  /** What Claude really did this turn (main agent only); absent before the first tool call. */
+  seen?: { read: string[]; changed: string[]; ran: number; failed: number }
+  /** Which working pose fits the step shown in nowText; it moves with it. */
+  doing?: 'read' | 'hammer' | 'type' | 'search'
+  /** A result just now: cleared after 2 s. */
+  reaction?: 'cheer' | 'slump' | 'shrug'
+  /** Whole minutes with no news, from 3 on. */
+  quietMin?: number
+  /** Times the same step with the same input failed in a row, from 1. */
+  repeats?: number
+  /** While waiting: a plan wants a yes or no. */
+  planReady?: boolean
+  /** The most used limit window, from 75% on. */
+  limit?: { pct: number; resets?: string; /** ms since epoch: gone from the strip after it */ until?: number }
+}
+
+/** The loop in this chat. Survives a reload of the mod. */
+export type LoopState = {
+  kind: 'self-paced' | 'fixed'
+  /** The recurring cron jobs that drive a fixed loop. */
+  ids: string[]
+  round: number
+  /** When the next round is due (ms); null while unknown. */
+  nextAt: number | null
+  /** Set by the running round: when the round after it is due. */
+  dueAt?: number
+  /** What the running round said of itself (ScheduleWakeup noop). */
+  noop?: boolean
+  /** Finished rounds, oldest first, at most 24. */
+  rounds: ('quiet' | 'checked' | 'changed' | 'failed')[]
+  failedInRow: number
+  /** A round runs now; false while the loop waits, also during a typed prompt. */
+  isRunning: boolean
+}
+
+/** Where the chat was, for "Where was I?". Kept with the conversation. */
+export type Memo = {
+  /** The chat's title as Claude Code has it. */
+  title?: string
+  /** The first typed line, the title until there is one. */
+  first?: string
+  /** The first line of the last typed prompt. */
+  asked?: string
+  /** Files changed by the turn that ended at endedAt. */
+  changed: number
+  next?: string
+  endedAt?: number
+}
+
+export type LivePose =
+  | 'think' | 'read' | 'hammer' | 'type' | 'search'
+  | 'cheer' | 'slump'
+  | 'wave' | 'plan'
+  | 'clock' | 'shrug' | 'dizzy'
+  | 'ready' | 'asleep' | 'stopped'
+
+/** What the companion says: whether it answers, and the other open chats. */
+export type Near = {
+  isUp: boolean
+  chats: { session: string; title: string; pose: LivePose; isWaiting: boolean }[]
+  more: number
 }
 
 declare module 'claude-code' {
@@ -80,6 +141,9 @@ declare module 'claude-code' {
     'live-feedback': {
       live: Shaped<LiveState>
       helpers: Shaped<LiveHelper[]>
+      loop: Shaped<LoopState | null>
+      memo: Shaped<Memo>
+      near: Shaped<Near>
       /** A one-second tick, read by the terminal band for its timer, by the
        *  drawn band while Done, for its one redraw after the hop, and by the
        *  Helpers pane while a helper runs (a running card's clock is plain text). */

@@ -8,14 +8,14 @@ Pictures of the strip and the helper cards, checked for changes.
 
 What it draws:
 
-- every strip state in `mods/live-feedback/tests/art.test.mjs` (MODELS)
 - every gallery state in `mods/live-feedback/tools/preview.mjs` (STATES)
 - helper cards: running, done with found, failed, stopped, waiting
 - the helpers header
+- the sheet of all crab poses
 
-Each at 320, 480 and 800 px, in headless Chromium.
+Strips at 320, 480, 800 and 1555 px, cards at 320, 480 and 800 px, in headless Chromium.
 Animation is paused at one fixed moment, so the pictures are the same each run.
-So the clock reads 0:00 in every picture. That is expected.
+The clock keeps the time it was drawn at.
 
 Tolerance:
 

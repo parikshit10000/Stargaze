@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { foundFrom, isTypedByPerson, snagText, stripModel, waitPhrase } from '../hooks/register'
+import { foundFrom, isTestRun, isTypedByPerson, limitFrom, nextFrom, snagText, stripModel, waitPhrase } from '../hooks/register'
 
 // Hooks registered with `on` here sit beneath the plugin and stand for the
 // engine: each `$` call is answered `{ value }`, each event by its own result.
@@ -65,6 +65,17 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[]; turns?
     ran: string[]
     /** What $.session.id() answers. */
     sessionId: string
+    /** Other chats, as GET /sessions names them. */
+    chats: { session: string; title: string; pose: string; phase: string; at: number }[]
+    sessionAsks: number
+    /** Bodies posted to /speak and /open. */
+    spoken: string[]
+    opened: string[]
+    toasts: string[]
+    /** Loop tools that reached the engine, by name. */
+    loopCalls: string[]
+    /** What CronList answers. */
+    jobs: { id: string; recurring?: boolean; nextFireAt?: number }[]
   } = {
     fetchFails: opts.fetchFails ?? false,
     surfaces: opts.surfaces,
@@ -75,6 +86,13 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[]; turns?
     commands: ['compact', 'clear', 'helpers'],
     ran: [],
     sessionId: 'sess-1',
+    chats: [],
+    sessionAsks: 0,
+    spoken: [],
+    opened: [],
+    toasts: [],
+    loopCalls: [],
+    jobs: [],
   }
   const clock = mock.clock(on, { now: START })
   if (opts.surfaces) on('session.surfaces', () => ({ value: (state.surfaces ?? []) as never }))
@@ -97,7 +115,19 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[]; turns?
     state.listCalls += 1
     return { value: agents as never }
   })
+  on('ui.toast', (_, e) => {
+    state.toasts.push(String((e as { text?: string }).text))
+    return { value: undefined } as never
+  })
   on('http.fetch', (_, e) => {
+    const route = e.url.replace('http://127.0.0.1:48777', '')
+    if (route !== '/live') {
+      if (route === '/sessions') state.sessionAsks += 1
+      if (state.fetchFails) throw new Error('connection refused')
+      if (route === '/speak') state.spoken.push(String(e.init?.body))
+      if (route === '/open') state.opened.push(String(e.init?.body))
+      return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ sessions: state.chats }) } }
+    }
     requests.push({ url: e.url, method: e.init?.method, timeoutMs: e.init?.timeoutMs })
     if (state.rejectNext > 0) {
       state.rejectNext -= 1
@@ -108,6 +138,7 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[]; turns?
     return { value: { status: 204, ok: true, headers: {}, text: '' } }
   })
   on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('classic.Stop', () => ({}))
   on('session.state', (_, e) => ({ status: e.status }))
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
@@ -131,6 +162,15 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[]; turns?
       return { isError: true, result: 'exit 1', text: 'exit 1' }
     }
     if ((e as { old_string?: string }).old_string === 'fail') return { isError: true, result: 'no match', text: 'no match' }
+    const loopTool = String(e.tool)
+    if (['ScheduleWakeup', 'CronCreate', 'CronDelete', 'CronList'].includes(loopTool)) {
+      const input = e as unknown as Record<string, unknown>
+      state.loopCalls.push(loopTool)
+      if (loopTool === 'CronList') return { result: { jobs: state.jobs } }
+      if (loopTool === 'CronCreate') return { result: { id: 'job-1', humanSchedule: 'every 5 minutes', recurring: input.recurring !== false } }
+      if (loopTool === 'ScheduleWakeup' && input.stop === true) return { result: { scheduledFor: 0, clampedDelaySeconds: 0, wasClamped: false, stopped: true, cancelledWakeups: 1 } }
+      return { result: {} }
+    }
     if (String(e.tool) === 'TaskCreate') {
       const subject = (e as { subject?: string }).subject ?? 'Task'
       return { result: { task: { id: `t-${subject.length}`, subject } } }
@@ -190,6 +230,7 @@ async function band($: Engine, surface: (typeof ALL)[number], o: { viewport?: Vi
   const button = await ui.find({ type: 'Button', key: 'helpers' })
   const room = await ui.find({ type: 'Button', key: 'room' })
   const progress = await ui.find({ text: /Task \d+ of \d+/ })
+  const buttons = (await ui.findAll({ type: 'Button' })).map((x: { props: { label?: unknown } }) => String(x.props.label))
   await ui.unmount()
   return {
     text: texts.join('\n'),
@@ -199,6 +240,7 @@ async function band($: Engine, surface: (typeof ALL)[number], o: { viewport?: Vi
     buttonLabel: button ? String(button.props.label) : undefined,
     hasRoom: room !== undefined,
     progress: progress?.text,
+    buttons,
   }
 }
 
@@ -221,7 +263,7 @@ test('the band stays hidden until something happens, on every surface', async ($
   }
 })
 
-test('a turn: thinking, working with a step trail, done, then a quiet idle strip', async ($, on) => {
+test('a turn: thinking, working with real facts, done, then a quiet idle strip', async ($, on) => {
   const w = world(on)
   await begin($, w)
 
@@ -247,7 +289,7 @@ test('a turn: thinking, working with a step trail, done, then a quiet idle strip
   expect(last(w).filesChanged).toBe(1)
   const working = await band($, 'terminal')
   expect(working.text).toMatch(/Working · 0:05/)
-  expect(working.text).toMatch(/Think → Read → Edit → Run/)
+  expect(working.text).toMatch(/Read 1 file · changed 1 file · ran 1 command/)
 
   // 300 + 4400 + 300 + 7000 = 12.0 s; the clock rounds down like the in-SVG timer.
   await w.clock.advance(7000)
@@ -295,7 +337,7 @@ test('needs you: permission, question and other waits, one cue each', async ($, 
   expect(w.events().filter(x => x === 'needs-you')).toHaveLength(4)
 })
 
-test('tasks from TodoWrite fill the bar; the whole list done is one big moment', async ($, on) => {
+test('tasks from TodoWrite are counted; the whole list done is one big moment', async ($, on) => {
   const w = world(on)
   await begin($, w)
   await submit($, 'build it')
@@ -545,7 +587,7 @@ test('the post to /live: its shape, rising seq, one per 250 ms, events at once',
 
   const p = last(w)
   expect(Object.keys(p).sort()).toEqual(
-    ['contextPct', 'cwd', 'filesChanged', 'helpers', 'mood', 'phase', 'seq', 'session', 'tasks', 'turnStartedAt', 'v'].sort(),
+    ['contextPct', 'cwd', 'filesChanged', 'helpers', 'mood', 'phase', 'pose', 'seq', 'session', 'tasks', 'title', 'turnStartedAt', 'v'].sort(),
   )
   expect(p).toMatchObject({ v: 1, session: 'sess-1', cwd: 'C:/work/app', contextPct: 46, phase: 'thinking', tasks: null, helpers: [], filesChanged: 0 })
   expect(w.requests[0]).toEqual({ url: 'http://127.0.0.1:48777/live', method: 'POST', timeoutMs: 1500 })
@@ -652,7 +694,7 @@ test('a failed step shows on line 2 while Claude works on', async ($, on) => {
   await w.clock.advance(300)
   expect((await band($, 'terminal')).text).toMatch(/× That command didn't work/)
   for (const surface of DRAWN) expect((await band($, surface)).alt).toMatch(/That command didn't work/)
-  for (const surface of ALL) expect(JSON.stringify(await band($, surface))).not.toMatch(/Bash|step failed/)
+  for (const surface of ALL) expect(JSON.stringify(await band($, surface))).not.toMatch(/Bash/)
   await w.clock.advance(6100)
   expect((await band($, 'terminal')).text).not.toMatch(/didn't work/)
 })
@@ -823,13 +865,13 @@ test('the Done strip goes still after its hop: one redraw at 1.7 s', async ($, o
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
   const source = async () => String((await ui.find({ type: 'Svg' }))?.props.source)
   const first = await source()
-  expect(first).toMatch(/class="hop/)
+  expect(first).toMatch(/\.jump\{animation/)
   await w.clock.advance(1000)
   expect(await source()).toBe(first) // no redraw yet
   await w.clock.advance(700)
   const still = await source()
   expect(still).not.toBe(first)
-  expect(still).not.toMatch(/class="hop/)
+  expect(still).not.toMatch(/\.jump\{animation/)
   expect(still).not.toMatch(/confetti|class="cf/)
   await w.clock.advance(5000)
   expect(await source()).toBe(still) // and no more
@@ -1267,7 +1309,7 @@ test('a step that fails mid-turn says so in plain words', async ($, on) => {
   const term = await band($, 'terminal')
   expect(term.text).toMatch(/Couldn't change a\.ts/)
   expect((await band($, 'desktop')).alt).toMatch(/Couldn't change a\.ts/)
-  expect(term.text).not.toMatch(/\bEdit\b|step failed/)
+  expect(term.text).not.toMatch(/\bEdit\b/)
   expect(last(w).phase).toBe('working') // a note, not a phase change
 })
 
@@ -1605,4 +1647,374 @@ test("a helper's own to-do list never changes Claude's list", async ($, on) => {
   await call({ tool: 'TaskUpdate', tool_use_id: 'c', taskId: 't-4', status: 'completed', agentId: 'agent-1' })
   await w.clock.advance(300)
   expect(last(w).tasks).toEqual({ done: 0, total: 1 })
+})
+
+// ---- facts, poses, loops, plans, other chats
+
+const poseNow = (w: World) => last(w).pose
+const press = async ($: Engine, key: string) => {
+  const ui = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  await ui.press({ key })
+  await ui.unmount()
+}
+const wake = ($: Engine, noop: boolean, delaySeconds = 120) =>
+  $.tool.call({ tool: 'ScheduleWakeup', delaySeconds, reason: 'check again', prompt: '/loop check', noop })
+const trigger = ($: Engine) => $.prompt.submit({ text: '/loop check', wait: false, origin: { kind: 'scheduled-trigger' } })
+const text = async ($: Engine) => (await band($, 'terminal')).text
+/** One loop round, from its trigger to its end. */
+async function round($: Engine, w: World, noop: boolean, reason: 'answer' | 'error' = 'answer') {
+  await trigger($)
+  await wake($, noop)
+  await finish($, reason)
+  await w.clock.advance(300)
+}
+
+test('facts: distinct files, commands and failed steps of Claude itself, until the next prompt', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  for (const f of ['a.ts', 'a.ts', 'b.ts']) await $.tool.call({ tool: 'Read', file_path: `C:/work/app/${f}` })
+  await $.tool.call({ tool: 'Read', file_path: 'C:/work/app/helper.ts', agentId: 'agent-1' } as never)
+  await $.tool.call({ tool: 'Write', file_path: 'C:/work/app/c.ts', content: 'x' })
+  await $.tool.call({ tool: 'Edit', file_path: 'C:/work/app/d.ts', old_string: 'fail', new_string: 'x' })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.tool.call({ tool: 'Bash', command: 'fail' })
+  expect(await text($)).toMatch(/Read 2 files · changed 1 file · ran 2 commands · 2 steps failed/)
+  await submit($, 'next')
+  expect(await text($)).not.toMatch(/Read 2|failed/)
+})
+
+test('the pose follows the step, moves with its words, and holds 1.5 s', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  const cases = [
+    [{ tool: 'Read', file_path: 'a' }, 'read'],
+    [{ tool: 'Edit', file_path: 'a', old_string: 'x', new_string: 'y' }, 'hammer'],
+    [{ tool: 'Bash', command: 'ls' }, 'type'],
+    [{ tool: 'Grep', pattern: 'x' }, 'search'],
+    [{ tool: 'WebFetch', url: 'https://x.y', prompt: 'p' }, 'search'],
+    [{ tool: 'Agent', description: 'x', prompt: 'x' }, 'think'],
+  ] as const
+  for (const [input, pose] of cases) {
+    await w.clock.advance(1600)
+    await $.tool.call(input as never)
+    await w.clock.advance(300)
+    expect([input.tool, poseNow(w)]).toEqual([input.tool, pose])
+  }
+  await w.clock.advance(1600)
+  await $.tool.call({ tool: 'Read', file_path: 'a' })
+  await w.clock.advance(400)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await w.clock.advance(300)
+  expect(poseNow(w)).toBe('read')
+  await w.clock.advance(1200)
+  expect(poseNow(w)).toBe('type')
+})
+
+test('passed tests cheer and a failed step slumps, for two seconds', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await $.tool.call({ tool: 'Bash', command: 'npm test' })
+  await w.clock.advance(300)
+  expect(poseNow(w)).toBe('cheer')
+  await w.clock.advance(2000)
+  expect(poseNow(w)).toBe('type')
+  await $.tool.call({ tool: 'Bash', command: 'fail' })
+  await w.clock.advance(300)
+  expect(poseNow(w)).toBe('slump')
+})
+
+test('only a command that plainly ran tests, with its own result, counts as tests', () => {
+  for (const command of ['npm test', 'cd app && npx vitest run', 'python -m pytest -q 2>&1', 'cargo test', 'npm run test:queue', 'claude plugin test mods/x'])
+    expect([command, isTestRun({ command })]).toEqual([command, true])
+  expect(isTestRun({ command: 'node checks/all.mjs', description: 'Run the unit tests' })).toBe(true)
+  for (const command of ['npm test | tail -5', 'npm test || true', 'npm test; echo ok', 'npm test &', 'cat test.log', 'npm install', 'git commit -m "npm test"', 'pytest --collect-only', 'npm test && git push'])
+    expect([command, isTestRun({ command })]).toEqual([command, false])
+  expect(isTestRun({ command: 'npm test', run_in_background: true })).toBe(false)
+  expect(isTestRun({ command: 'node x', description: 'Write the tests' })).toBe(false)
+})
+
+test('no news for 3 minutes is said while Claude works, never while it waits on the person', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await w.clock.advance(170_000)
+  expect(await text($)).not.toMatch(/No news/)
+  await w.clock.advance(11_000)
+  expect(await text($)).toMatch(/No news for 3 min/)
+  await w.clock.advance(60_000)
+  expect(await text($)).toMatch(/No news for 4 min/)
+  await $.tool.call({ tool: 'Glob', pattern: 'x', agentId: 'agent-1' } as never) // a helper's step is news too
+  expect(await text($)).not.toMatch(/No news/)
+  await state($, 'waiting', 'permission prompt')
+  await w.clock.advance(10 * 60_000)
+  expect(await text($)).not.toMatch(/No news/)
+})
+
+test('the same step failing three times in a row is said', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  const bad = () => $.tool.call({ tool: 'Bash', command: 'fail' })
+  await bad()
+  await bad()
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await bad()
+  await bad()
+  expect(await text($)).not.toMatch(/Same step/)
+  await bad()
+  expect(await text($)).toMatch(/Same step failed 3 times/)
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  expect(await text($)).not.toMatch(/Same step/)
+})
+
+test('an edit that failed is not counted as a changed file', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await $.tool.call({ tool: 'Edit', file_path: 'C:/work/app/bad.ts', old_string: 'fail', new_string: 'x' })
+  await $.tool.call({ tool: 'Edit', file_path: 'C:/work/app/good.ts', old_string: 'a', new_string: 'b' })
+  await finish($, 'answer')
+  await w.clock.advance(300)
+  expect(w.posts.at(-1)?.filesChanged).toBe(1)
+})
+
+test('a usage limit is gone once its reset time has passed', async () => {
+  const s = { phase: 'idle', mood: 'neutral', turnStartedAt: null, tasks: null, step: null, stepsSeen: [], files: [], contextPct: 1, limit: { pct: 82, resets: '3:00 PM', until: START } }
+  const at = (now: number) => stripModel(s as never, { running: 0, total: 0 }, now).limit
+  expect(at(START - 1)).toEqual({ pct: 82, resets: '3:00 PM' })
+  expect(at(START)).toBeUndefined()
+})
+
+test('the usage limit shows from 75%, the highest window', async ($, on) => {
+  expect(limitFrom([{ percentUsed: 74.9 }], START)).toBeUndefined()
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  const measure = (five: number) =>
+    $.session.measure({
+      context: { window: 200_000, tokens: 1, percent: 1 },
+      rateLimits: [{ kind: 'five_hour', percentUsed: five, resetsAt: new Date(START + 3_600_000).toISOString() }, { kind: 'seven_day', percentUsed: 76 }],
+      changed: ['rateLimits'],
+    })
+  await measure(82.5)
+  expect(await text($)).toMatch(/82% of your usage limit · resets \d/)
+  await measure(20)
+  expect(await text($)).toMatch(/76% of your usage limit$/m)
+})
+
+test('a self-paced loop: rounds are counted by what Claude said of them, and a typed prompt is not a round', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'watch the build')
+  await wake($, false)
+  await finish($, 'answer')
+  await w.clock.advance(300)
+  expect(await text($)).toMatch(/Loop on · next check at \d/)
+  expect(await text($)).toMatch(/1 round: 1 changed/)
+
+  await trigger($)
+  expect(await text($)).toMatch(/Round 2/)
+  await wake($, true, 5) // the engine waits at least a minute
+  const before = w.events().length
+  await finish($, 'answer')
+  await w.clock.advance(300)
+  expect(poseNow(w)).toBe('shrug')
+  expect(w.events().length).toBe(before) // nothing new sets off nothing
+  await w.clock.advance(3000)
+  expect(poseNow(w)).toBe('clock')
+  expect(await text($)).toMatch(/2 rounds: 1 quiet, 1 changed/)
+
+  await submit($, 'how is it going?')
+  await finish($, 'answer')
+  expect(await text($)).toMatch(/2 rounds:/)
+  for (const surface of DRAWN) expect((await band($, surface)).buttons).toEqual([]) // watched, never touched
+
+  // Claude ends it.
+  await trigger($)
+  await $.tool.call({ tool: 'ScheduleWakeup', stop: true })
+  await finish($, 'answer')
+  expect(await text($)).not.toMatch(/Loop on|round/)
+  expect(w.state.loopCalls).toEqual(['ScheduleWakeup', 'ScheduleWakeup', 'ScheduleWakeup']) // Claude's own only
+})
+
+test('a fixed loop: changed when a file changed, else checked; a one-shot reminder is no loop', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'remind me at 3')
+  await $.tool.call({ tool: 'CronCreate', cron: '0 15 1 1 *', prompt: 'x', recurring: false })
+  await finish($, 'answer')
+  expect(await text($)).not.toMatch(/Loop on/)
+
+  w.state.jobs = [{ id: 'job-1', recurring: true, nextFireAt: START + 300_000 }]
+  await submit($, 'check every 5 minutes')
+  await $.tool.call({ tool: 'CronCreate', cron: '*/5 * * * *', prompt: 'x', recurring: true })
+  await finish($, 'answer')
+  await trigger($)
+  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y' })
+  await finish($, 'answer')
+  expect(await text($)).toMatch(/Loop on · next check at \d/)
+  expect(await text($)).toMatch(/2 rounds: 1 checked, 1 changed/)
+  await finish($, 'aborted') // Stop ends the turn, not the job
+  await w.clock.advance(21_000)
+  expect(await text($)).toMatch(/Loop on/)
+  await submit($, 'stop it')
+  await $.tool.call({ tool: 'CronDelete', id: 'job-1' })
+  await finish($, 'answer')
+  expect(await text($)).not.toMatch(/Loop on/)
+})
+
+test('three failed rounds in a row warn once and leave the loop on', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'watch')
+  await wake($, false)
+  await finish($, 'answer')
+  for (let i = 0; i < 4; i++) await round($, w, false, 'error')
+  expect(w.state.toasts.filter(x => /3 loop rounds failed/.test(x))).toHaveLength(1)
+  expect(await text($)).toMatch(/4 rounds failed in a row · 5 rounds: 1 changed, 4 failed/)
+  await round($, w, false)
+  expect(await text($)).not.toMatch(/failed in a row/)
+})
+
+test('Stop drops a self-paced loop only when its wakeup is gone; /clear drops it; a round that never comes ends it', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  const start = async () => {
+    await submit($, 'watch')
+    await wake($, false, 600)
+  }
+  const isOn = async () => /Loop on|Round \d/.test(await text($))
+  await start()
+  await finish($, 'aborted')
+  expect(await isOn()).toBe(false)
+  await start()
+  w.state.jobs = [{ id: 'w', nextFireAt: START + 600_000 }]
+  await finish($, 'aborted')
+  await w.clock.advance(21_000) // "Stopped · as you asked" shows first
+  expect(await isOn()).toBe(true)
+  await ($ as Engine).session.end({ reason: 'clear', sessionId: 'sess-1' })
+  await submit($, 'hello')
+  expect(await isOn()).toBe(false)
+  await start()
+  await finish($, 'answer')
+  await w.clock.advance(14 * 60_000)
+  expect(await isOn()).toBe(true)
+  await w.clock.advance(2 * 60_000)
+  expect(await isOn()).toBe(false)
+})
+
+test('a loop with nothing left scheduled is over', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'watch')
+  await wake($, false)
+  await ($ as Engine).classic.Stop({ stop_hook_active: false, session_crons: [] })
+  await finish($, 'answer')
+  expect(await text($)).not.toMatch(/Loop on/)
+})
+
+test('the loop survives a reload of the mod', async ($, on) => {
+  const w = world(on, { turns: 2 })
+  await begin($, w)
+  await submit($, 'watch')
+  await wake($, true)
+  await finish($, 'answer')
+  await begin($, w) // a reload runs session.start again
+  expect(await text($)).toMatch(/Loop on · next check at/)
+  expect(await text($)).toMatch(/1 round: 1 quiet/)
+})
+
+test('a ready plan holds up the map, and "Read the plan" sends its text to the reader', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'plan it')
+  const gate = { open: () => {} }
+  w.state.gate = new Promise<void>(res => (gate.open = res))
+  const call = $.tool.call({ tool: 'ExitPlanMode', plan: '# The plan' } as never)
+  await w.clock.advance(300)
+  await state($, 'waiting', 'permission prompt')
+  await w.clock.settle()
+  expect(poseNow(w)).toBe('plan')
+  expect((await band($, 'vscode')).buttons).toContain('Read the plan')
+  await press($, 'plan')
+  await w.clock.settle()
+  expect(w.state.spoken).toEqual(['# The plan'])
+  w.state.fetchFails = true // the companion went away
+  await state($, 'waiting', 'permission prompt')
+  await w.clock.advance(11_000)
+  expect((await band($, 'vscode')).buttons).not.toContain('Read the plan')
+  gate.open()
+  w.state.gate = undefined
+  await state($, 'busy')
+  await call
+})
+
+test('"Where was I?" after ten minutes away: asked, changed, next; it survives a reload and goes at the next prompt', async ($, on) => {
+  expect(nextFrom('Done.\n\n**Next:** run `npm test`.')).toBe('run npm test.')
+  expect(nextFrom('## Next steps:\n1. Ship it\n2. Rest')).toBe('Ship it')
+  expect(nextFrom('The next: thing is odd')).toBeUndefined()
+  const w = world(on, { turns: 1 })
+  await begin($, w)
+  await submit($, 'Fix the **login** page so that people can sign in with their phone number again\nmore detail')
+  await $.tool.call({ tool: 'Edit', file_path: 'a.ts', old_string: 'x', new_string: 'y' })
+  await finish($, 'answer', { answer: 'Fixed.\nNext: check it on your phone' })
+  await w.clock.advance(9 * 60_000)
+  expect(await text($)).not.toMatch(/You asked/)
+  await begin($, w)
+  await w.clock.advance(61_000)
+  const line = /You asked: Fix the login page so that people can sign in with their… · 1 file changed · Next: check it on your phone/
+  expect(await text($)).toMatch(line)
+  await ($ as Engine).session.attach({ surface: 'vscode', clientId: 'vscode:default' })
+  expect(await text($)).toMatch(line)
+  await submit($, 'go on')
+  await finish($, 'answer')
+  await w.clock.advance(21_000)
+  expect(await text($)).not.toMatch(/You asked/)
+})
+
+test('other chats: asked for every 5 s at most and only while drawn; only the ones that wait get a button', async ($, on) => {
+  const w = world(on)
+  const chat = (session: string, pose: string, phase = 'working') => ({ session, title: `Chat ${session}`, pose, phase, at: START })
+  w.state.chats = [chat('sess-1', 'wave', 'waiting'), chat('b', 'ready', 'idle'), chat('c', 'asleep', 'idle'), chat('d', 'type'), chat('e', 'wave', 'waiting'), chat('f', 'plan', 'waiting')]
+  await begin($, w)
+  await w.clock.advance(20_000)
+  expect(w.state.sessionAsks).toBe(0) // nothing drawn yet
+  await submit($, 'go')
+  await band($, 'vscode')
+  await w.clock.advance(5000)
+  expect(w.state.sessionAsks).toBe(1)
+  expect((await band($, 'vscode')).buttons).toEqual(['Open: Chat e', 'Open: Chat f'])
+  expect(await text($)).toMatch(/2 other chats need you/)
+  await press($, 'open-e')
+  await w.clock.settle()
+  expect(w.state.opened).toEqual([JSON.stringify({ session: 'e' })])
+
+  // Nothing changed: the drawing stays as it is.
+  await finish($, 'answer')
+  await w.clock.advance(21_000)
+  const before = (await band($, 'vscode')).svg
+  await w.clock.advance(10_000)
+  expect((await band($, 'vscode')).svg).toBe(before)
+
+  w.state.fetchFails = true
+  await w.clock.advance(5000)
+  expect((await band($, 'vscode')).buttons).toEqual([])
+  const asks = w.state.sessionAsks
+  await w.clock.advance(20_000)
+  expect(w.state.sessionAsks).toBe(asks) // away: asked again only after 30 s
+})
+
+test('the post names the chat and its pose for the other chats\' row', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'Tidy the docs')
+  await w.clock.advance(300)
+  expect(last(w)).toMatchObject({ title: 'Tidy the docs', pose: 'think' })
+  await state($, 'waiting', 'permission prompt')
+  await w.clock.settle()
+  expect(poseNow(w)).toBe('wave')
 })

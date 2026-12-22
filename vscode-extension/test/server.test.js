@@ -1125,8 +1125,8 @@ function partUninstall() {
   ok(!/michaelpgifford/i.test(links) && /parikshit10000\/Stargaze/.test(pkg.repository.url) &&
      /issues$/.test(pkg.bugs.url) && pkg.homepage === 'https://github.com/parikshit10000/Stargaze',
     'repository, bugs and homepage point at parikshit10000/Stargaze: ' + links);
-  ok(pkg.version === '0.5.0' && pkg.name === 'claude-read-aloud-button' && pkg.publisher === 'MichaelGifford',
-    'version 0.5.0; name and publisher (the extension ID) unchanged');
+  ok(pkg.version === '0.6.0' && pkg.name === 'claude-read-aloud-button' && pkg.publisher === 'MichaelGifford',
+    'version 0.6.0; name and publisher (the extension ID) unchanged');
   const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cra-vsix-')), 'x.vsix');
   const py = process.platform === 'win32' ? 'python' : 'python3';
   const b = spawnSync(py, [path.join(__dirname, '..', 'tools', 'build_vsix.py'), '--out', out], { encoding: 'utf8' });

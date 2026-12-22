@@ -9,8 +9,9 @@
 // - `prefers-reduced-motion: reduce` stops every animation and leaves a
 //   correct still picture (each moving part has a still position that is
 //   right for the moment it was drawn).
-// The crab is our own 12 x 8 pixel design.
-import type { Helper, HelperStatus, Phase, Role, Step, StripModel, Task } from './model'
+// - only the crab moves, one motion per pose; idle poses are still pictures.
+// The crab is our own pixel design.
+import type { Facts, Helper, HelperStatus, Loop, OtherChat, Phase, Pose, Role, Round, Step, StripModel, Task } from './model'
 
 export const STATE_COLOURS: Record<Phase | 'bad', string> = {
   idle: '#8A8F98', thinking: '#B7A4F5', working: '#D97757', waiting: '#E0A23A',
@@ -23,17 +24,13 @@ export const ROLE_COLOURS: Record<Role, string> = {
   designer: '#EF7FB1', planner: '#6FA8F2', general: '#D6A77A',
 }
 
-const CRAB_ORANGE = '#E07650'
 const INK = '#F3F4F6'      // main text
 const INK2 = '#C9CDD5'     // second text
 const INK3 = '#A6ACB8'     // quiet text (at least 4.5:1 on the brightest glass)
-const INK4 = '#9AA0AC'     // not reached yet (at least 4.5:1 too)
 const GLASS = '#14161E'
 const NIGHT = '#6A63E8'    // the night-sky corner of the glass
-const EMPTY = '.14'        // white over glass: a bar piece not reached yet
 
 type Out = { svg: string; alt: string; height: number }
-export type Pose = 'asleep' | 'listening' | 'thinking' | 'working' | 'waiting' | 'done' | 'error' | 'sad' | 'stopped'
 
 // ---------------------------------------------------------------- numbers
 
@@ -170,90 +167,21 @@ const darken = (c: string, t: number): string => mix(c, '#000000', t)
 
 // ---------------------------------------------------------------- crab
 
-// 12 x 8 grid, row 0 at the top. Letters: C claw, B body, H shine, S shade,
-// L leg, K eye, W eye glint, M mouth, '.' empty.
-const ROWS: Record<string, string[]> = {
-  stand: [
-    'C.C......C.C',
-    'CCC......CCC',
-    '.C.HHBBBB.C.',
-    '.CBBKBBKBBC.',
-    '..BBKBBKBB..',
-    '.SBBBMMBBBS.',
-    '..LSSSSSSL..',
-    '.L.L....L.L.',
-  ],
-  walkB: [
-    '.C........C.',
-    'CCC......CCC',
-    '.C.HHBBBB.C.',
-    '.CBBKBBKBBC.',
-    '..BBKBBKBB..',
-    '.SBBBMMBBBS.',
-    '.LSSSSSSSSL.',
-    '..L.L..L.L..',
-  ],
-  think: [
-    'C.C......C.C',
-    'CCC......CCC',
-    '.C.HHBBBB.C.',
-    '.CBBKBBKBBC.',
-    '..BBBBBBBB..',
-    '.SBBBBBBBBS.',
-    '..LSSSSSSL..',
-    '.L.L....L.L.',
-  ],
-  listen: [
-    'C.C......C.C',
-    'CCC......CCC',
-    '.C.HHBBBB.C.',
-    '.CBWKBBWKBC.',
-    '..BKKBBKKB..',
-    '.SBBBBBBBBS.',
-    '..LSSSSSSL..',
-    '.L.L....L.L.',
-  ],
-  asleep: [
-    '............',
-    '............',
-    '............',
-    '...HHBBBB...',
-    '..BKKBBKKB..',
-    'CCBBBBBBBBCC',
-    'CSBBBBBBBBSC',
-    '..LSSSSSSL..',
-  ],
-  sad: [
-    '............',
-    '............',
-    '...HHBBBB...',
-    '..BBBBBBBB..',
-    '..BBKBBKBB..',
-    '.SBTKBBKBBS.',
-    'CCLSSSSSSLCC',
-    'C..L....L..C',
-  ],
-}
+// One unit is one crab pixel: the body stands on x 1..11, y 2..8. Props reach
+// from x -5.6 to 20.6 and y -5.6 to 9.7, so every pose fits one fixed spot.
+const REACH = { left: 5.6, right: 20.6, top: 5.6, bottom: 9.8 }
 
-type Overlay = { top: number; rows: string[]; pal: Record<string, string> }
-// Costume and crown overlays; `top` is the grid row of the first line (may be above 0).
-const COSTUMES: Record<Role, Overlay | null> = {
-  explorer: { top: -2, rows: ['....TTTT....', '...TTTTTT...', '...DDDDDD...', '..TTTTTTTT..'], pal: { T: '#D2AE72', D: '#6F5130' } },
-  reviewer: { top: 3, rows: ['..GNNGGNNG..', '...NK..KN...'], pal: { G: '#2A2140', N: '#EEF6FF', K: '#1E1411' } },
-  tester: { top: -3, rows: ['....WWWW....', '...WWWWWW...', '...WWWWWW...', '....wwww....', '....wwww....'], pal: { W: '#FAFAF5', w: '#D6D6CC' } },
-  developer: { top: -1, rows: ['.....y......', '....UUUU....', '...UUUUUU...', '...uuuuuuuu.'], pal: { U: '#3F72DB', u: '#28499A', y: '#F4C542' } },
-  designer: { top: -2, rows: ['......R.....', '....rRRRR...', '...RRRRRR...', '....RRRR....'], pal: { R: '#7A2E68', r: '#A2468E' } },
-  planner: { top: -2, rows: ['.MMMMMMMMMM.', '...mmmmmm.Y.', '...mmmmmm.Y.'], pal: { M: '#66728E', m: '#46506A', Y: '#F4C542' } },
-  general: null,
-}
-const CROWN: Overlay = { top: -1, rows: ['....Y.Y.Y...', '....YYrYY...', '....yyyyy...'], pal: { Y: '#F6CB4C', y: '#C9962A', r: '#E5484D' } }
+/** C claw, B body, H shine, S shade, L leg, K eye, W eye glint, M mouth. */
+type Palette = { C: string; B: string; H: string; S: string; L: string; K: string; W: string; M: string }
+const EYES = { K: '#1E1411', W: '#FFF6EC', M: '#5A2416' }
+const CRAB: Palette = { C: '#EE8262', B: '#E8704C', H: '#F2AD96', S: '#A24E35', L: '#BE5C3E', ...EYES }
+const crabPalette = (c: string): Palette => ({ C: lighten(c, 0.14), B: c, H: lighten(c, 0.42), S: darken(c, 0.3), L: darken(c, 0.18), ...EYES })
 
-function crabPalette(c: string): Record<string, string> {
-  return { C: lighten(c, 0.1), B: c, H: lighten(c, 0.42), S: darken(c, 0.3), L: darken(c, 0.18), K: '#1E1411', W: '#FFF6EC', M: '#5A2416', T: '#9FD8FF' }
-}
+const box = (x: number, y: number, w: number, h: number, fill: string): string =>
+  `<rect x="${n2(x)}" y="${n2(y)}" width="${n2(w)}" height="${n2(h)}" fill="${fill}"/>`
 
-/** Pixels as merged horizontal runs. (0,0) is grid row 0, col 0. */
-function pixels(rows: string[], top: number, pal: Record<string, string>, p: number): string {
+/** Pixel rows as merged horizontal runs, each cell `p` wide, from (x, y). */
+function pixels(rows: string[], pal: Record<string, string>, p: number, x = 0, y = 0): string {
   let out = ''
   rows.forEach((row, r) => {
     let c = 0
@@ -262,133 +190,184 @@ function pixels(rows: string[], top: number, pal: Record<string, string>, p: num
       let e = c + 1
       while (e < row.length && row.charAt(e) === ch) e++
       const fill = pal[ch]
-      if (ch !== '.' && fill) {
-        out += `<rect x="${n2(c * p)}" y="${n2((r + top) * p)}" width="${n2((e - c) * p)}" height="${n2(p)}" fill="${fill}"/>`
-      }
+      if (fill) out += box(x + c * p, y + r * p, (e - c) * p, p, fill)
       c = e
     }
   })
   return out
 }
 
-/** A small sign held up beside the crab: "!" (waiting), "x" (error) or a pause sign (stopped). */
-function sign(kind: '!' | 'x' | 'pause', p: number): string {
-  const x = 12 * p - 1
-  const w = 12
-  const h = 13
-  const y = 2 * p - h
-  const pole = `<rect x="${n2(x + 1)}" y="${n2(y + h - 1)}" width="1.6" height="${n2(p * 1.5 + 2)}" fill="${kind === 'pause' ? '#A9AEB7' : '#C8B9A6'}"/>`
-  if (kind === 'pause') {
-    // two bars, the same frame and size as the "!" sign, all in calm grey
-    return pole +
-      `<rect x="${n2(x)}" y="${n2(y)}" width="${w}" height="${h}" rx="2" fill="#EEF0F3" stroke="#8A8F98" stroke-width="1.2"/>` +
-      `<rect x="${n2(x + 3.3)}" y="${n2(y + 3)}" width="2.2" height="7" rx=".6" fill="#4E5461"/>` +
-      `<rect x="${n2(x + 6.5)}" y="${n2(y + 3)}" width="2.2" height="7" rx=".6" fill="#4E5461"/>`
-  }
-  if (kind === '!') {
-    return pole +
-      `<rect x="${n2(x)}" y="${n2(y)}" width="${w}" height="${h}" rx="2" fill="#FFF7E8" stroke="#E0A23A" stroke-width="1.2"/>` +
-      `<rect x="${n2(x + 4.9)}" y="${n2(y + 2.5)}" width="2.2" height="5.2" rx=".6" fill="#B86E0E"/>` +
-      `<rect x="${n2(x + 4.9)}" y="${n2(y + 9)}" width="2.2" height="2.2" rx=".6" fill="#B86E0E"/>`
-  }
-  return pole +
-    `<rect x="${n2(x)}" y="${n2(y)}" width="${w}" height="${h}" rx="2" fill="#E5484D" stroke="#FFD6D6" stroke-width="1"/>` +
-    `<path d="M${n2(x + 3.5)} ${n2(y + 3.5)}l5 6M${n2(x + 8.5)} ${n2(y + 3.5)}l-5 6" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" fill="none"/>`
-}
+// ---- body parts (P is the crab's palette)
+const torso = (P: Palette, dy = 0, legs = true): string =>
+  box(3, 2 + dy, 6, 1, P.B) + box(2, 3 + dy, 8, 3, P.B) + box(3, 2 + dy, 2, 1, P.H) + box(1, 5 + dy, 1, 1, P.S) + box(10, 5 + dy, 1, 1, P.S) + box(2, 6 + dy, 8, 1, P.S) +
+  (legs ? [1, 3, 8, 10].map((x) => box(x, 7 + dy, 1, 1, P.L)).join('') : '')
+const eye = (P: Palette, x: number, y: number): string => box(x, y, 1, 2, P.K) + box(x, y, 0.5, 0.5, P.W)
+const eyes = (P: Palette, dx = 0, dy = 0): string => eye(P, 4 + dx, 3 + dy) + eye(P, 7 + dx, 3 + dy)
+const wideEyes = (P: Palette, dy = 0): string => [3.5, 6.5].map((x) => box(x, 2.5, 2, 2.2, P.W) + box(x + 0.5, 3 + dy, 1, 1.2, P.K)).join('')
+const shutEyes = (P: Palette): string => [3.5, 6.5].map((x) => box(x, 5.2, 2, 0.5, P.K)).join('')
+const flatMouth = (P: Palette): string => box(5, 5.2, 2, 0.45, P.M)
+const smile = (P: Palette): string => box(5, 5, 2, 0.6, P.M)
+const oMouth = (P: Palette): string => box(5.5, 5, 1, 0.9, P.M)
+const claw = (P: Palette, x: number, y: number): string => box(x, y, 1, 1, P.C) + box(x + 2, y, 1, 1, P.C) + box(x, y + 1, 3, 1, P.C)
+const fist = (P: Palette, x: number, y: number): string => box(x, y, 2, 2, P.C)
+const leftUp = (P: Palette): string => claw(P, 0, 0) + box(1, 3, 1, 1, P.C) + box(1, 2, 1, 1, P.C)
+const rightUp = (P: Palette): string => claw(P, 9, 0) + box(10, 3, 1, 1, P.C) + box(10, 2, 1, 1, P.C)
+const armsLow = (P: Palette): string => box(1, 4, 1, 1, P.C) + box(10, 4, 1, 1, P.C)
+const armsFlat = (P: Palette): string => box(-0.6, 7, 2.4, 1, P.C) + box(10.2, 7, 2.4, 1, P.C)
+/** Two pictures shown in turn. The first is the still one. */
+const flip = (a: string, b: string): string => `<g class="f1">${a}</g><g class="f2" opacity="0">${b}</g>`
 
-const CONFETTI: number[][] = [
-  [-17, -15, -40, 0], [-10, -21, 25, 1], [-3, -24, -15, 2], [6, -23, 35, 3], [13, -18, -30, 4],
-  [19, -11, 20, 0], [-20, -5, 30, 3], [21, -3, -25, 1], [-13, -9, 15, 4], [15, -8, -20, 2],
+// ---- props
+const zzz = (x: number, y: number): string => [[0, 0, 0.33], [1.6, -1.7, 0.415], [3.6, -3.6, 0.52]]
+  .map(([a = 0, b = 0, s = 0]) => pixels(['ZZZZ', '..Z.', '.Z..', 'ZZZZ'], { Z: '#C9D3F5' }, s, x + a, y + b)).join('')
+const LINES_Y = [5.4, 6.2, 7, 7.8]
+const book = (): string => box(1.5, 5, 9, 4, '#3F6FD0') + box(2, 4.6, 3.8, 3.9, '#FFFDF4') + box(6.2, 4.6, 3.8, 3.9, '#FFFDF4') + box(5.8, 4.9, 0.4, 4, '#27488F') +
+  LINES_Y.map((y, i) => box(2.5, y, i === 3 ? 1.6 : 2.7, 0.32, '#8D97AE')).join('') +
+  `<g class="page">${LINES_Y.map((y, i) => box(6.7, y, i === 2 ? 1.6 : 2.7, 0.32, '#8D97AE')).join('')}</g>`
+const hammerAt = (P: Palette, turn: number): string => `<g transform="rotate(${turn} 12 4)">` +
+  box(11.6, -2.6, 0.9, 6.8, '#C58B4C') + box(9.9, -4.2, 4.3, 2.1, '#AEB9CB') + box(9.9, -2.5, 4.3, 0.4, '#7F8BA0') + box(14.2, -3.8, 0.6, 1.3, '#7F8BA0') + fist(P, 11.1, 2.6) + '</g>'
+const nail = (d: number): string => box(14.6, 7, 5.4, 1.9, '#A87443') + box(14.6, 7, 5.4, 0.5, '#C58B4C') + box(16.8, 5.2 + d, 0.6, 1.9 - d, '#D5DCE8') + box(16.3, 4.9 + d, 1.6, 0.45, '#EEF2F8')
+const laptop = (): string => box(2, 4.4, 8, 3.7, '#39435C') + box(2.35, 4.75, 7.3, 3, '#4A5778') + box(5.4, 5.7, 1.2, 1.1, '#8FE3B4') + box(1.1, 8.1, 9.8, 0.8, '#97A3BD')
+const TRACK = [[0.4, 8.2], [1.7, 7.7], [2.8, 6.9], [4.3, 6.3], [5.6, 6.5], [6.8, 7.1]]
+const planMap = (): string => box(-1, 4.4, 14, 5, '#EBD6A4') + box(3.6, 4.4, 0.35, 5, '#CDB279') + box(8.2, 4.4, 0.35, 5, '#CDB279') + box(-1.4, 4.1, 0.8, 5.6, '#C79B57') + box(12.6, 4.1, 0.8, 5.6, '#C79B57') +
+  TRACK.map(([x = 0, y = 0]) => box(x, y, 0.7, 0.5, '#8A5A2B')).join('') + pixels(['X...X', '.X.X.', '..X..', '.X.X.', 'X...X'], { X: '#D9363E' }, 0.52, 9.3, 5.4)
+const alarmClock = (x: number, y: number): string => box(x + 0.3, y - 0.9, 1.5, 1, '#D7A335') + box(x + 3.2, y - 0.9, 1.5, 1, '#D7A335') +
+  `<g shape-rendering="auto"><circle cx="${n2(x + 2.5)}" cy="${n2(y + 2.7)}" r="2.75" fill="#F2BE4A"/><circle cx="${n2(x + 2.5)}" cy="${n2(y + 2.7)}" r="2.05" fill="#FFFDF4"/></g>` +
+  box(x + 2.3, y + 1.3, 0.42, 1.6, '#2B3246') + box(x + 2.3, y + 2.5, 1.4, 0.42, '#2B3246') + box(x + 0.6, y + 5, 0.7, 0.7, '#D7A335') + box(x + 3.7, y + 5, 0.7, 0.7, '#D7A335')
+const CONFETTI: [number, number, string][] = [
+  [-1, -3, '#F6CB4C'], [2, -5, '#5CC98A'], [6, -5.6, '#6FA8F2'], [10, -5, '#EF7FB1'], [13, -3, '#B7A4F5'],
+  [-2, 1, '#6FA8F2'], [14, 1, '#F6CB4C'], [4, -3.4, '#EF7FB1'], [8.4, -3.4, '#F6CB4C'],
 ]
-const CONFETTI_COLOURS = ['#F6CB4C', '#5CC98A', '#6FA8F2', '#EF7FB1', '#B7A4F5']
+const star = (x: number, y: number): string => pixels(['..Y..', '..Y..', 'YYYYY', '.YYY.', '.Y.Y.'], { Y: '#F6CB4C' }, 0.42, x, y)
+const openArms = (P: Palette): string => '<g class="lift">' +
+  box(-1.2, 4.4, 2.4, 1, P.C) + box(-2, 3.6, 1, 1.4, P.C) + box(-5, 2.9, 3.6, 0.9, P.C) + box(-5, 2.1, 0.8, 0.9, P.C) +
+  box(10.8, 4.4, 2.4, 1, P.C) + box(13, 3.6, 1, 1.4, P.C) + box(13.4, 2.9, 3.6, 0.9, P.C) + box(16.2, 2.1, 0.8, 0.9, P.C) + '</g>'
+const wavingArm = (P: Palette, turn: number): string => `<g transform="rotate(${turn} 10.5 4)">${box(10.2, -1, 1, 5, P.C)}${claw(P, 9.2, -3.4)}${box(9.2, -1.6, 3, 0.7, P.C)}</g>`
 
-/** `age`: seconds since the turn ended, so a redraw mid-party does not start it over. */
-function confettiCss(age: number): string {
-  const d = `${n2(0.2 - age)}s`
-  return CONFETTI.map((c, i) =>
-    `@keyframes cf${i}{0%{opacity:0;transform:translate(0,0) rotate(0deg)}15%{opacity:1}100%{opacity:0;transform:translate(${c[0]}px,${c[1]}px) rotate(${c[2]}deg)}}` +
-    `.cf${i}{animation:cf${i} 1.4s cubic-bezier(.2,.7,.3,1) ${d} 1 both}`).join('')
+/** One loop, `t` seconds into it: "name 3s ease-in-out -1.2s infinite". */
+const loopCss = (name: string, period: number, ease: string, t: number, plus = 0): string => `animation:${name} ${period}s ${ease} ${phaseAt(t, period, plus)} infinite`
+const flipCss = (period: number) => (t: number): string =>
+  `.f1{${loopCss('fa', period, 'steps(1)', t)}}.f2{${loopCss('fb', period, 'steps(1)', t)}}@keyframes fa{0%{opacity:1}50%,100%{opacity:0}}@keyframes fb{0%{opacity:0}50%,100%{opacity:1}}`
+const FADE = '@keyframes fade{0%,100%{opacity:.35}50%{opacity:1}}'
+
+type PoseArt = {
+  /** What the pose means, in one to three words. */
+  says: string
+  draw: (P: Palette) => string
+  /** The pose's one motion, `t` seconds in; none means it always holds still. */
+  move?: (t: number) => string
 }
 
-/**
- * The crab in its own coordinates: grid row 0 at y = 0, legs end at y = 8p.
- * `motion` turns on the moving parts for that pose; `sway` lets a walking
- * crab drift a little along the bar.
- */
-function crab(pose: Pose, colour: string, p: number, costume: Role | null, motion: boolean, sway = true): string {
-  const pal = crabPalette(colour)
-  const dress = costume ? COSTUMES[costume] : null
-  // the asleep body sits one row lower: its hat goes down with the head
-  const drop = pose === 'asleep' ? 1 : 0
-  const over = dress ? pixels(dress.rows, dress.top + drop, dress.pal, p) : ''
-  const body = (name: string): string => pixels(ROWS[name] ?? [], 0, pal, p) + over
-  let inner = ''
-  let extra = ''
-  let wrapCls = ''
-  if (pose === 'working') {
-    inner = motion
-      ? `<g class="fa">${body('stand')}</g><g class="fb" opacity="0">${body('walkB')}</g>`
-      : body('stand')
-    if (motion && sway) wrapCls = 'sway'
-  } else if (pose === 'asleep') {
-    inner = body('asleep')
-    // Rest is still: the two z's float only when asked (motion), else they stand.
-    extra = `<text${motion ? ' class="z z1"' : ''} x="${n2(12 * p - 1)}" y="${n2(3.6 * p)}" font-size="10" font-weight="700" fill="${INK2}" opacity=".55">z</text>` +
-      `<text${motion ? ' class="z z2"' : ''} x="${n2(12 * p + 5)}" y="${n2(1.4 * p)}" font-size="12" font-weight="700" fill="${INK2}" opacity=".35">z</text>`
-  } else if (pose === 'sad') {
-    inner = body('sad')
-  } else if (pose === 'thinking') {
-    inner = body('think')
-    const cx = 12 * p
-    extra = `<circle class="td td1" cx="${n2(cx + 2)}" cy="${n2(2 * p)}" r="1.6" fill="${INK2}" opacity=".7"/>` +
-      `<circle class="td td2" cx="${n2(cx + 7)}" cy="${n2(0.3 * p)}" r="2.1" fill="${INK2}" opacity=".7"/>` +
-      `<circle class="td td3" cx="${n2(cx + 13)}" cy="${n2(-1.8 * p)}" r="2.7" fill="${INK2}" opacity=".7"/>`
-  } else if (pose === 'listening') {
-    inner = body('listen')
-  } else if (pose === 'waiting') {
-    inner = body('stand')
-    extra = sign('!', p)
-  } else if (pose === 'error') {
-    inner = body('think')
-    extra = sign('x', p)
-  } else if (pose === 'stopped') {
-    inner = body('stand')
-    extra = sign('pause', p)
-  } else if (pose === 'done') {
-    inner = body('stand') + (costume ? '' : pixels(CROWN.rows, CROWN.top, CROWN.pal, p))
-    if (motion) {
-      wrapCls = 'hop'
-      const ox = 6 * p
-      const oy = 1 * p
-      extra = CONFETTI.map((c, i) =>
-        `<rect class="cf${i}" x="${n2(ox - 1)}" y="${n2(oy - 1.5)}" width="2.4" height="3.4" rx=".6" fill="${CONFETTI_COLOURS[c[3] ?? 0]}" opacity="0"/>`).join('')
-    }
-  }
-  const g = `<g shape-rendering="crispEdges">${inner}</g>`
-  return wrapCls ? `<g class="${wrapCls}">${g}${extra}</g>` : g + extra
+/** Every pose, once. The strip, the helper cards and the chat row all draw from here. */
+export const POSES: Record<Pose, PoseArt> = {
+  think: {
+    says: 'thinking',
+    draw: (P) => leftUp(P) + torso(P) + eyes(P, 0.5, -0.6) + flatMouth(P) + box(10, 4.6, 1, 1, P.C) + box(8.6, 5.2, 1.6, 1.6, P.C) + box(8.6, 4.7, 0.5, 0.6, P.C) +
+      box(11.4, 1.2, 0.7, 0.7, '#F4F6FF') + box(12.4, -0.2, 1, 1, '#F4F6FF') + '<rect x="13.2" y="-4.6" width="6.6" height="3.9" rx=".9" fill="#F4F6FF"/>' +
+      [14.5, 16.1, 17.7].map((x, i) => `<g class="d${i}">${box(x, -3, 0.8, 0.8, '#4A5778')}</g>`).join(''),
+    move: (t) => [1, 0.5, 0].map((plus, i) => `.d${i}{${loopCss('fade', 1.5, 'ease-in-out', t, plus)}}`).join('') + FADE,
+  },
+  read: {
+    says: 'reading',
+    draw: (P) => armsLow(P) + torso(P) + box(3.9, 3.6, 1.2, 1, P.K) + box(6.9, 3.6, 1.2, 1, P.K) + box(3.7, 3.1, 1.6, 0.4, P.S) + box(6.7, 3.1, 1.6, 0.4, P.S) + book() + fist(P, 0.3, 5.6) + fist(P, 9.7, 5.6),
+    move: (t) => `.page{${loopCss('fade', 3, 'ease-in-out', t)}}${FADE}`,
+  },
+  hammer: {
+    says: 'changing files',
+    draw: (P) => box(10, 3.4, 1.6, 1, P.C) + leftUp(P) + torso(P) + eyes(P, 0.6, 0.3) + flatMouth(P) +
+      flip(hammerAt(P, -14) + nail(0), hammerAt(P, 62) + nail(0.8) + box(15.2, 3.4, 0.5, 1, '#FFE08A') + box(18.6, 3.6, 0.5, 1, '#FFE08A') + box(19.3, 5, 1, 0.5, '#FFE08A')),
+    move: flipCss(0.8),
+  },
+  type: {
+    says: 'running a command',
+    draw: (P) => armsLow(P) + torso(P) + box(4, 3, 1, 1.3, P.K) + box(7, 3, 1, 1.3, P.K) + laptop() +
+      flip(fist(P, -0.2, 5.6) + fist(P, 10.2, 6.8) + box(-1.6, 4.6, 0.6, 0.6, '#8FE3B4'), fist(P, -0.2, 6.8) + fist(P, 10.2, 5.6) + box(13, 4.6, 0.6, 0.6, '#8FE3B4')),
+    move: flipCss(0.6),
+  },
+  search: {
+    says: 'searching',
+    draw: (P) => leftUp(P) + torso(P) + eye(P, 3.6, 3) + flatMouth(P) +
+      '<g class="scan"><g shape-rendering="auto"><circle cx="8" cy="3.7" r="3.3" fill="#A9DDF8" stroke="#D7A335" stroke-width=".9"/></g>' +
+      box(6.7, 2.3, 2.7, 2.9, '#FFFFFF') + box(7.5, 2.8, 1.5, 1.9, P.K) + box(7.6, 2.9, 0.6, 0.6, '#FFFFFF') +
+      `<path d="M10.4 6.2l3 3" stroke="#A87443" stroke-width="1.5"/>${fist(P, 11, 6.3)}</g>`,
+    move: (t) => `.scan{${loopCss('scan', 3, 'ease-in-out', t)}}@keyframes scan{0%,100%{transform:translateX(-.6px)}50%{transform:translateX(.6px)}}`,
+  },
+  cheer: {
+    says: 'done',
+    draw: (P) => CONFETTI.map(([x, y, c]) => box(x, y, 0.8, 0.8, c)).join('') + '<g class="jump">' +
+      claw(P, -1.2, -3.4) + box(0, -1.4, 1, 3.2, P.C) + box(0.6, 1.6, 1, 1.8, P.C) + claw(P, 10.2, -3.4) + box(11, -1.4, 1, 3.2, P.C) + box(10.4, 1.6, 1, 1.8, P.C) + torso(P) +
+      [3.2, 6.8].map((x) => box(x, 3.9, 0.6, 0.9, P.K) + box(x + 0.4, 3.2, 1.2, 0.75, P.K) + box(x + 1.4, 3.9, 0.6, 0.9, P.K)).join('') + box(4.6, 5, 2.8, 0.5, P.M) + box(5, 5.45, 2, 0.75, '#EF8E8E') + '</g>',
+    // two jumps, then still: the panel redraws a finished turn soon after
+    move: (t) => `.jump{animation:jump .8s cubic-bezier(.3,.7,.4,1) -${n2(t)}s 2 both}@keyframes jump{0%,100%{transform:translateY(0)}45%{transform:translateY(-1.6px)}}`,
+  },
+  slump: {
+    says: 'something failed',
+    draw: (P) => box(0, 6, 1, 1, P.C) + box(-1.6, 7, 3, 1, P.C) + box(11, 6, 1, 1, P.C) + box(10.6, 7, 3, 1, P.C) + torso(P, 1, false) +
+      box(3.8, 5.1, 1.3, 0.9, P.K) + box(6.9, 5.1, 1.3, 0.9, P.K) + box(3.4, 4.3, 1.6, 0.45, P.S) + box(7, 4.3, 1.6, 0.45, P.S) +
+      box(5, 6.4, 2, 0.4, P.M) + box(4.6, 6.75, 0.5, 0.5, P.M) + box(6.9, 6.75, 0.5, 0.5, P.M) + `<g class="tear">${box(3.9, 6.2, 0.7, 1.1, '#8FD0FF')}</g>` +
+      pixels(['..GGGG....', '.GGGGGGGG.', 'GGGGGGGGGG', 'GGGGGGGGGG'], { G: '#7D88A6' }, 0.66, 2.6, -1.8) + box(4.3, 1.2, 0.4, 0.9, '#8FD0FF') + box(6.2, 1.5, 0.4, 0.9, '#8FD0FF') + box(8, 1.2, 0.4, 0.9, '#8FD0FF'),
+    move: (t) => `.tear{${loopCss('tear', 2.4, 'ease-in', t)}}@keyframes tear{0%{opacity:0}20%{opacity:1}100%{opacity:0;transform:translateY(1.6px)}}`,
+  },
+  wave: {
+    says: 'needs you',
+    draw: (P) => claw(P, -1.2, 2.2) + box(0.6, 4, 1.4, 1, P.C) + torso(P) + wideEyes(P) + box(4.75, 4.9, 2.5, 1.2, P.M) + box(5.25, 5.6, 1.5, 0.5, '#EF8E8E') +
+      flip(wavingArm(P, -16), wavingArm(P, 24)) + '<rect x="-5.6" y="-4.4" width="3.6" height="4.8" rx=".9" fill="#F4B740"/>' + box(-3.3, 0.2, 1, 1, '#F4B740') + box(-4.25, -3.6, 0.9, 2, '#3A2503') + box(-4.25, -1, 0.9, 0.8, '#3A2503'),
+    move: flipCss(0.8),
+  },
+  plan: {
+    says: 'plan ready',
+    draw: (P) => torso(P) + wideEyes(P, 0.1) + planMap() + fist(P, -1.9, 5.4) + fist(P, 11.9, 5.4),
+  },
+  clock: {
+    says: 'waiting for the next check',
+    draw: (P) => armsFlat(P) + torso(P, 1, false) + shutEyes(P) + zzz(8.6, 1.6) + alarmClock(14, 2.4),
+  },
+  shrug: {
+    says: 'nothing new',
+    draw: (P) => openArms(P) + torso(P) + eyes(P, 0, -0.6) + flatMouth(P) + pixels(['.QQQ.', 'Q...Q', '...Q.', '..Q..', '.....', '..Q..'], { Q: '#C9D3F5' }, 0.85, 4.7, -3.6),
+    move: (t) => `.lift{${loopCss('lift', 2.4, 'ease-in-out', t)}}@keyframes lift{0%,55%,100%{transform:translateY(0)}20%,40%{transform:translateY(-.9px)}}`,
+  },
+  dizzy: {
+    says: 'going in circles',
+    draw: (P) => box(0, 4.4, 2, 1, P.C) + claw(P, -1.6, 3.4) + box(10, 4.4, 2, 1, P.C) + claw(P, 10.6, 3.4) + `<g class="wob">${torso(P)}` +
+      [3.4, 6.6].map((x) => pixels(['K...K', '.K.K.', '..K..', '.K.K.', 'K...K'], { K: P.K }, 0.4, x, 2.7)).join('') + `${oMouth(P)}</g>` + star(-0.6, -1.6) + star(4.9, -3.2) + star(10.4, -1.6),
+    move: (t) => `.wob{transform-origin:6px 8px;${loopCss('wob', 1.6, 'ease-in-out', t)}}@keyframes wob{0%,100%{transform:rotate(-5deg)}50%{transform:rotate(5deg)}}`,
+  },
+  ready: { says: 'your turn', draw: (P) => leftUp(P) + rightUp(P) + torso(P) + eyes(P) + smile(P) },
+  asleep: {
+    says: 'resting',
+    draw: (P) => armsFlat(P) + torso(P, 1, false) + shutEyes(P) + zzz(10.4, 1.6) + pixels(['...NNNN...', '..NNNNNN..', '.NNNNNNNNW', '.WWWWWWWWW'], { N: '#4C62B8', W: '#EEF2FF' }, 0.62, 2.6, 0.9),
+  },
+  stopped: {
+    says: 'stopped by you',
+    draw: (P) => leftUp(P) + torso(P) + eyes(P) + flatMouth(P) + box(11, 2, 0.6, 5, '#C8B9A6') + fist(P, 10.2, 4) +
+      '<path d="M9.2-3.8h4.2l2 2v3.4l-2 2H9.2l-2-2v-3.4z" fill="#8E97A8" stroke="#EEF0F3" stroke-width=".5" shape-rendering="auto"/>' + box(9.7, -1.7, 1.1, 3, '#FFFFFF') + box(11.8, -1.7, 1.1, 3, '#FFFFFF'),
+  },
 }
+
+const has = (k: unknown): k is Pose => typeof k === 'string' && Object.prototype.hasOwnProperty.call(POSES, k)
+
+/** What the crab's body says for this strip. Pure; the first rule that fits wins. */
+export function poseOf(m: StripModel): Pose {
+  // a finished round is not a finished job, so a loop never cheers between rounds
+  const loopWaits = !!m.loop && (m.phase === 'done' || (m.phase === 'idle' && m.loop.nextAt != null))
+  if (m.phase === 'waiting') return m.planReady ? 'plan' : 'wave'
+  if (m.phase === 'error') return 'slump'
+  if ((m.repeats ?? 0) >= 3 || (m.loop?.failedInRow ?? 0) >= 3) return 'dizzy'
+  if (m.reaction && !(loopWaits && m.reaction === 'cheer')) return m.reaction
+  if (m.phase === 'thinking' || m.phase === 'working') return m.doing ?? 'think'
+  if (m.stopped && m.phase === 'idle') return 'stopped'
+  if (loopWaits) return 'clock'
+  if (m.phase === 'done') return 'cheer'
+  return m.dozing ? 'asleep' : 'ready'
+}
+
+/** The crab with (0,0) of its grid at (x, y), `u` px per crab pixel. */
+const crab = (pose: Pose, P: Palette, x: number, y: number, u: number): string =>
+  `<g transform="translate(${n2(x)},${n2(y)}) scale(${n2(u)})" shape-rendering="crispEdges">${POSES[pose].draw(P)}</g>`
 
 /** Negative delay that puts a loop of `period` s at `t` s into its cycle. */
 const phaseAt = (t: number, period: number, plus = 0): string => `-${n2(((t % period) + period) % period + plus)}s`
-
-/**
- * CSS used by crabs; `walk` is the leg-swap period in seconds. `t` (seconds
- * since the turn or helper started) sets every loop's phase, so a redraw
- * (the SVG text changes with the clock) carries on where it was instead of
- * jumping back to frame 0.
- */
-function crabCss(walk: number, t: number): string {
-  return `.fa{animation:fa ${walk}s steps(2,jump-none) ${phaseAt(t, walk)} infinite}.fb{animation:fb ${walk}s steps(2,jump-none) ${phaseAt(t, walk)} infinite}` +
-    '@keyframes fa{from{opacity:1}to{opacity:0}}@keyframes fb{from{opacity:0}to{opacity:1}}' +
-    `.sway{animation:sway 2.4s ease-in-out ${phaseAt(t, 4.8)} infinite alternate}@keyframes sway{from{transform:translateX(-2px)}to{transform:translateX(2px)}}` +
-    `.bob{animation:bob 3.6s ease-in-out ${phaseAt(t, 7.2)} infinite alternate}@keyframes bob{from{transform:translateY(0)}to{transform:translateY(-1.5px)}}` +
-    '.hop{animation:hop .8s cubic-bezier(.3,.7,.4,1) 1 both}' +
-    '@keyframes hop{0%{transform:translateY(0)}35%{transform:translateY(-7px)}70%{transform:translateY(.7px)}100%{transform:translateY(0)}}' +
-    '.z{animation:zf 4s ease-in-out infinite}.z2{animation-delay:-2s}' +
-    '@keyframes zf{0%{opacity:0;transform:translate(0,2px)}35%{opacity:.85}100%{opacity:0;transform:translate(3px,-5px)}}' +
-    `.td{animation:td 1.8s ease-in-out ${phaseAt(t, 1.8)} infinite}.td1{animation-delay:${phaseAt(t, 1.8, 1.2)}}.td2{animation-delay:${phaseAt(t, 1.8, 0.6)}}` +
-    '@keyframes td{0%,100%{opacity:.25}45%{opacity:1}}'
-}
 
 // ---------------------------------------------------------------- shared parts
 
@@ -476,10 +455,10 @@ function glassDefs(col: string): string {
     `<linearGradient id="rim" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ffffff" stop-opacity="0"/><stop offset=".1" stop-color="#ffffff" stop-opacity=".34"/><stop offset=".55" stop-color="#ffffff" stop-opacity=".12"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>`
 }
 /** Glass card: glow, dark translucent fill, colour wash, night corner, top sheen, 1 px border at 60%, 1 px lit rim inside the top edge. */
-function glass(x: number, y: number, w: number, h: number, col: string, glowCls: string, glowOpacity: number, id = ''): string {
+function glass(x: number, y: number, w: number, h: number, col: string, glowOpacity: number, id = ''): string {
   const r = 12
   const box = `x="${n2(x)}" y="${n2(y)}" width="${n2(w)}" height="${n2(h)}" rx="${r}"`
-  return `<g${id ? ` id="${id}"` : ''} class="${glowCls}" opacity="${n2(glowOpacity)}"><rect ${box} fill="none" stroke="${col}" stroke-width="3" filter="url(#blur)"/></g>` +
+  return `<g${id ? ` id="${id}"` : ''} opacity="${n2(glowOpacity)}"><rect ${box} fill="none" stroke="${col}" stroke-width="3" filter="url(#blur)"/></g>` +
     `<rect ${box} fill="${GLASS}" fill-opacity=".72"/>` +
     `<rect ${box} fill="url(#tint)"/>` +
     `<rect ${box} fill="url(#night)"/>` +
@@ -488,89 +467,18 @@ function glass(x: number, y: number, w: number, h: number, col: string, glowCls:
     `<rect x="${n2(x + r)}" y="${n2(y + 1)}" width="${n2(w - 2 * r)}" height="1" fill="url(#rim)"/>`
 }
 
-/**
- * Thinking and working only: a soft light that travels once round the card's
- * border. A mask keeps it on the border line, so it can never reach a word.
- * One lap is two or three 4 s breaths. Only `transform` moves; the still
- * picture (reduced motion) has no light at all.
- */
-function borderLight(x: number, y: number, w: number, h: number, col: string, t: number): { defs: string; css: string; svg: string } {
-  const lap = w >= 550 ? 12 : 8
-  const rx = clamp(w * 0.16, 56, 130)
-  const c = lighten(col, 0.55)
-  const ring = `x="${n2(x + 0.5)}" y="${n2(y + 0.5)}" width="${n2(w - 1)}" height="${n2(h - 1)}" rx="11.5" fill="none" stroke="#ffffff"`
-  // the corners, as shares of the way round, so the speed stays the same on every side
-  const a = n2((50 * w) / (w + h))
-  const b = n2(50 + (50 * w) / (w + h))
-  const at = (dx: number, dy: number): string => `{opacity:1;transform:translate(${n2(dx)}px,${n2(dy)}px)}`
-  return {
-    defs: `<radialGradient id="beam"><stop offset="0" stop-color="${lighten(col, 0.8)}"/><stop offset=".35" stop-color="${c}" stop-opacity=".75"/><stop offset="1" stop-color="${c}" stop-opacity="0"/></radialGradient>` +
-      `<mask id="ring" maskUnits="userSpaceOnUse" x="0" y="0" width="${n2(w + 2 * x)}" height="${n2(h + 2 * y)}"><rect ${ring} stroke-width="7" stroke-opacity=".2"/><rect ${ring} stroke-width="1.6"/></mask>`,
-    css: `.beam{animation:beam ${lap}s linear ${phaseAt(t, lap)} infinite}@keyframes beam{0%${at(0, 0)}${a}%${at(w, 0)}50%${at(w, h)}${b}%${at(0, h)}100%${at(0, 0)}}`,
-    svg: `<g mask="url(#ring)"><ellipse class="beam" cx="${n2(x)}" cy="${n2(y)}" rx="${n2(rx)}" ry="30" fill="url(#beam)" opacity="0"/></g>`,
-  }
-}
-
-// Tiny star groups inside a filled bar: how far along, how high (0..1), big or
-// small, and whether a hairline joins it to the star before.
-const STARS: [number, number, boolean, boolean][] = [
-  [0, 0.62, false, false], [17, 0.3, true, true], [35, 0.58, false, true], [49, 0.34, false, true],
-  [84, 0.7, false, false], [112, 0.36, false, false], [127, 0.68, true, true], [146, 0.42, false, true],
-]
-const STARS_STEP = 178
-/** Very faint constellations on the filled parts of the bar (`spans`: [from, to] in px), still. */
-function barStars(spans: [number, number][], from: number, y: number, h: number): string {
-  let small = ''
-  let big = ''
-  let lines = ''
-  for (const [a, b] of spans) {
-    let prev: [number, number] | null = null
-    for (let k = Math.max(0, Math.floor((a - from) / STARS_STEP)); from + k * STARS_STEP < b; k++) {
-      for (const [dx, dy, isBig, joined] of STARS) {
-        const sx = from + 12 + k * STARS_STEP + dx
-        if (sx < a + 5 || sx > b - 5) { prev = null; continue }
-        const sy = y + h * dy
-        if (joined && prev) lines += `M${n2(prev[0])} ${n2(prev[1])}L${n2(sx)} ${n2(sy)}`
-        if (isBig) big += `M${n2(sx)} ${n2(sy)}h0`
-        else small += `M${n2(sx)} ${n2(sy)}h0`
-        prev = [sx, sy]
-      }
-    }
-  }
-  const path = (d: string, w: number, o: string): string => (d ? `<path d="${d}" stroke="#ffffff" stroke-width="${w}" stroke-opacity="${o}" stroke-linecap="round" fill="none"/>` : '')
-  return path(lines, 0.6, '.26') + path(small, 1.5, '.55') + path(big, 2.3, '.7')
-}
-
-/** A tiny four-point star, centred on (0,0). */
-const sparkStar = (r: number): string => {
-  const q = n2(r * 0.24)
-  return `M0 ${n2(-r)}L${q} -${q}L${n2(r)} 0L${q} ${q}L0 ${n2(r)}L-${q} ${q}L${n2(-r)} 0L-${q} -${q}Z`
-}
-/** A full breath every `period` s (the sky's floor light uses the same: 4 s thinking, 3.6 s waiting). */
-const glowCss = (period: number, t: number): string =>
-  `.breathe{animation:breathe ${period}s ease-in-out ${phaseAt(t, period)} infinite}@keyframes breathe{0%,100%{opacity:.35}50%{opacity:1}}`
-
-/** A pill-shaped chip; returns markup and width. Right edge at `right`. */
-function chip(right: number, cy: number, label: string, size: number, icon: string, iconW: number): { svg: string; w: number } {
-  const tw = textWidth(label, size)
-  const w = 10 + (iconW ? iconW + 6 : 0) + tw + 10
+const chipWidth = (label: string, iconW: number, size = 13.5): number => 20 + (iconW ? iconW + 6 : 0) + textWidth(label, size)
+/** A pill-shaped chip with its right edge at `right`. */
+function chip(right: number, cy: number, label: string, size: number, icon: string, iconW: number): string {
+  const w = chipWidth(label, iconW, size)
   const x = right - w
-  const h = 24
-  return {
-    w,
-    svg: `<rect x="${n2(x)}" y="${n2(cy - h / 2)}" width="${n2(w)}" height="${h}" rx="12" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".16"/>` +
-      (iconW ? `<g transform="translate(${n2(x + 10)},${n2(cy - 6)})">${icon}</g>` : '') +
-      `<text x="${n2(x + 10 + (iconW ? iconW + 6 : 0))}" y="${n2(cy + size * 0.35)}" font-size="${size}" fill="${INK2}">${esc(label)}</text>`,
-  }
+  return `<rect x="${n2(x)}" y="${n2(cy - 12)}" width="${n2(w)}" height="24" rx="12" fill="#ffffff" fill-opacity=".06" stroke="#ffffff" stroke-opacity=".16"/>` +
+    (iconW ? `<g transform="translate(${n2(x + 10)},${n2(cy - 6)})">${icon}</g>` : '') +
+    `<text x="${n2(x + 10 + (iconW ? iconW + 6 : 0))}" y="${n2(cy + size * 0.35)}" font-size="${size}" fill="${INK2}">${esc(label)}</text>`
 }
 
 // ---------------------------------------------------------------- timer
 
-/**
- * A clock that runs inside the SVG with no redraws: one column per digit,
- * each a strip of glyphs moved by a steps() animation, started in the past
- * with a negative delay. The still position is the time at render.
- */
 /** Width of the in-SVG clock at `elapsed` s: "0:45", "12:34", "1:02:03". */
 function timerWidth(elapsed: number, size: number): number {
   const S = Math.floor(Math.max(0, elapsed))
@@ -590,21 +498,30 @@ function timerWidth(elapsed: number, size: number): number {
  * hours and minutes tens are out of view, under an hour the hours are.
  * The slide (`tsh`) is a step-end keyframe over a 36000 s (10 hour) cycle,
  * so "59:59" turns into "1:00:00" with no redraw.
+ *
+ * `down` counts to 0:00 and stops there: the same columns played in reverse,
+ * each for just enough turns to end on its 0.
  */
-function timer(x: number, y: number, size: number, elapsed: number, fill: string): { svg: string; css: string; width: number } {
+function timer(x: number, y: number, size: number, elapsed: number, fill: string, down = false): { svg: string; css: string; width: number } {
   const dw = 0.539 * size
   const cw = 0.217 * size
   const L = Math.round(size * 1.25 * 100) / 100
   const S = Math.floor(elapsed)
   // +0.05 s keeps each step boundary off a float edge (12 s must read 12, not 11)
-  const d = `-${n2(Math.floor(elapsed * 10) / 10 + 0.05)}s`
+  const at = Math.floor(elapsed * 10) / 10 + (down ? 0.043 : 0.05)
+  const run = (period: number): string => {
+    if (!down) return `-${n2(at)}s infinite`
+    const turns = Math.ceil(at / period)
+    return `-${n2(turns * period - at)}s ${turns} reverse both`
+  }
   const col = (cx: number, glyphs: string[], cur: number, cls: string, clip = 'tclip', colon = false): string =>
     `<g transform="translate(${n2(cx)},0)" clip-path="url(#${clip})"><g class="${cls}" transform="translate(0,${n2(-cur * L)})">` +
     glyphs.map((g, i) => `<text x="${n2(dw / 2)}" y="${n2(i * L)}" text-anchor="middle">${g}</text>` +
       (colon ? `<text x="${n2(dw + cw / 2)}" y="${n2(i * L)}" text-anchor="middle">:</text>` : '')).join('') +
     '</g></g>'
-  const ten = '0123456789'.split('')
-  const six = '012345'.split('')
+  // played in reverse, a column can start a turn just past its last digit: that digit is there twice
+  const ten = (down ? '01234567899' : '0123456789').split('')
+  const six = (down ? '0123455' : '012345').split('')
   const hw = dw + cw // hours digit and its colon
   // how far the row is slid left at render: hours and minutes tens out of view under 10 minutes
   const shift = S < 600 ? hw + dw : S < 3600 ? hw : 0
@@ -626,21 +543,21 @@ function timer(x: number, y: number, size: number, elapsed: number, fill: string
     `@keyframes tb{from{transform:translateY(0)}to{transform:translateY(${n2(-6 * L)}px)}}` +
     // 600 s and 3600 s of a 36000 s cycle
     `@keyframes tsh{0%{transform:translateX(${n2(-(hw + dw))}px)}1.6667%{transform:translateX(${n2(-hw)}px)}10%{transform:translateX(0)}100%{transform:translateX(0)}}` +
-    `.tso{animation:ta 10s steps(10) ${d} infinite}.tst{animation:tb 60s steps(6) ${d} infinite}` +
-    `.tmo{animation:ta 600s steps(10) ${d} infinite}.tmt{animation:tb 3600s steps(6) ${d} infinite}` +
+    `.tso{animation:ta 10s steps(10) ${run(10)}}.tst{animation:tb 60s steps(6) ${run(60)}}` +
+    `.tmo{animation:ta 600s steps(10) ${run(600)}}.tmt{animation:tb 3600s steps(6) ${run(3600)}}` +
     // the hours column is spared by the reduced-motion rule as a .tmt (see RM); this rule wins by weight
-    `.tmt.thr{animation:ta 36000s steps(10) ${d} infinite}` +
-    `.tsh{animation:tsh 36000s step-end ${d} infinite}`
+    `.tmt.thr{animation:ta 36000s steps(10) ${run(36000)}}` +
+    `.tsh{animation:tsh 36000s step-end ${run(36000)}}`
   return { svg, css, width }
 }
 
 // ---------------------------------------------------------------- strip
 
 const PHASES: Phase[] = ['idle', 'thinking', 'working', 'waiting', 'done', 'error']
-const STEPS: Step[] = ['think', 'read', 'edit', 'run', 'reply']
-const STEP_LABEL: Record<Step, string> = { think: 'Think', read: 'Read', edit: 'Edit', run: 'Run', reply: 'Reply' }
-
-type Seg = { x: number; w: number; s: 'done' | 'active' | 'todo' }
+/** What Claude does now, when nobody gave better words. */
+const STEP_WORDS: Record<Step, string> = { think: 'Thinking it through', read: 'Reading', edit: 'Changing files', run: 'Running a command', reply: 'Writing the answer' }
+const SEP = ' · '
+const WARM = '#F2B061'     // a step failed, or bad news that needs no action yet
 
 function cleanTasks(t: unknown): Task[] | null {
   if (!Array.isArray(t) || t.length === 0) return null
@@ -662,34 +579,134 @@ function taskLine(tasks: Task[], phase: Phase): [string, string] {
   return [`${done} of ${n} done`, next && phase !== 'done' ? `Next: ${next.label}` : '']
 }
 
-/**
- * Done, no task list: "Changed extension.js, speak.py +1" (as many names as
- * fit in `max` px, "+N" for the rest), or "No files changed". `tail` (quiet
- * words such as "chat nearly full") goes on the end; room is kept for it
- * first, so a name gives way to "+N" before the tail does.
- */
-function receiptLine(names: string[], total: number, x: number, y: number, size: number, max: number, tail = ''): string {
-  const at = `x="${n2(x)}" y="${n2(y)}" font-size="${size}"`
-  const tailW = tail ? textWidth(` · ${tail}`, size) : 0
-  const tailSvg = tail ? `<tspan fill="${INK3}">${esc(` · ${tail}`)}</tspan>` : ''
-  if (total <= 0) return `<text ${at} fill="${INK3}">No files changed${tail && textWidth('No files changed', size) + tailW <= max ? tailSvg : ''}</text>`
-  const headW = textWidth('Changed', size, true) + textWidth(' ', size)
-  const more = (k: number): string => (total > k ? ` +${total - k}` : '')
-  const pick = (room: number): [string, number] | null => {
-    for (let k = names.length; k >= 1; k--) {
-      const s = names.slice(0, k).join(', ')
-      if (headW + textWidth(s, size) + textWidth(more(k), size) <= room) return [s, k]
-    }
-    return null
+/** One segment per task: solid when done, outlined and half lit now, faint later. */
+function taskBar(tasks: Task[], phase: Phase, x: number, y: number, w: number, h: number, col: string): string {
+  const n = tasks.length
+  const gap = w / n >= 8 ? 3 : w / n >= 4 ? 1 : 0
+  const sw = (w - gap * (n - 1)) / n
+  return `<g class="tasks">${tasks.map((t, i) => {
+    const at = `x="${n2(x + i * (sw + gap))}" y="${n2(y)}" width="${n2(sw)}" height="${n2(h)}" rx="${n2(Math.min(h / 2, sw / 2))}"`
+    if (t.status === 'completed') return `<rect ${at} fill="${lighten(col, 0.1)}"/>`
+    if (t.status === 'in_progress' && phase !== 'done') return `<rect ${at} fill="${lighten(col, 0.55)}" fill-opacity=".45" stroke="${lighten(col, 0.6)}"/>`
+    return `<rect ${at} fill="#ffffff" fill-opacity=".16"/>`
+  }).join('')}</g>`
+}
+
+type Counted = [string, boolean] // words, and whether it is bad news
+
+/** "Read 4 files", "changed 2", "ran 3 commands", "1 step failed": zeros left out, first word capital. */
+function factWords(f: Facts): Counted[] {
+  const out: Counted[] = []
+  if (f.read) out.push([`read ${plural(f.read, 'file', 'files')}`, false])
+  if (f.changed) out.push([f.read ? `changed ${f.changed}` : `changed ${plural(f.changed, 'file', 'files')}`, false])
+  if (f.ran) out.push([`ran ${plural(f.ran, 'command', 'commands')}`, false])
+  if (f.failed) out.push([`${plural(f.failed, 'step', 'steps')} failed`, true])
+  const first = out[0]
+  if (first) first[0] = first[0].charAt(0).toUpperCase() + first[0].slice(1)
+  return out
+}
+
+/** The facts that fit in `max` px. Commands go first, then files read: changes and failures stay longest. */
+function factsThatFit(f: Facts, size: number, max: number): Counted[] {
+  for (const g of [f, { ...f, ran: 0 }, { ...f, ran: 0, read: 0 }, { ...f, ran: 0, read: 0, changed: 0 }]) {
+    const w = factWords(g)
+    if (w.length && partsWidth(factParts(w), size) <= max) return w
   }
-  let got = tail ? pick(max - tailW) : null
-  const withTail = !!got
-  if (!got) got = pick(max)
-  if (!got && names.length) got = [fit(names[0] ?? '', size, false, max - headW - textWidth(more(1), size)), 1]
-  const [shown, k] = got ?? ['', 0]
-  if (!shown) return `<text ${at} fill="${INK2}">${esc(fit(`${plural(total, 'file', 'files')} changed`, size, false, max))}</text>`
-  return `<text ${at}><tspan class="s6" fill="${INK}">Changed</tspan><tspan fill="${INK2}"> ${esc(shown)}</tspan>` +
-    (more(k) ? `<tspan fill="${INK3}">${esc(more(k))}</tspan>` : '') + (withTail ? tailSvg : '') + '</text>'
+  return []
+}
+
+// ---- a line of words, made of parts
+
+type Part = { t: string; fill: string; b?: 'b' | 's6'; mark?: 'x' | 'snag' | '→' }
+const markW = (p: Part, size: number): number => (p.mark === 'x' ? size * 0.62 + 5 : p.mark === 'snag' ? size * 0.95 + 6 : 0)
+const partW = (p: Part, size: number): number => markW(p, size) + textWidth(p.t, size, !!p.b)
+const partsWidth = (parts: Part[], size: number): number => parts.reduce((a, p) => a + partW(p, size), 0)
+const joined = (parts: Part[], sep = SEP): Part[] => parts.flatMap((p, i) => (i ? [{ t: sep, fill: INK3 }, p] : [p]))
+const factParts = (f: Counted[]): Part[] => joined(f.map(([t, bad]) => (bad ? { t, fill: WARM, b: 's6', mark: 'x' } : { t, fill: INK2 })))
+
+/** A small x, for a failure: the shape that goes with the warm colour. */
+function crossMark(cx: number, cy: number, r: number, fill = WARM): string {
+  return `<path class="fail" d="M${n2(cx - r)} ${n2(cy - r)}l${n2(2 * r)} ${n2(2 * r)}m0 ${n2(-2 * r)}l${n2(-2 * r)} ${n2(2 * r)}" stroke="${fill}" stroke-width="2.2" stroke-linecap="round" fill="none"/>`
+}
+
+/** Draws the parts from `x`, cut with an ellipsis at `max` px. */
+function runs(parts: Part[], x: number, y: number, size: number, max: number): { svg: string; w: number } {
+  let svg = ''
+  let open = false
+  let at = 0
+  for (const p of parts) {
+    const mw = markW(p, size)
+    const t = fit(p.t, size, !!p.b, max - at - mw)
+    if (!t) break
+    if (mw) {
+      if (open) svg += '</text>'
+      open = false
+      const my = y - size * 0.34
+      svg += p.mark === 'x' ? crossMark(x + at + size * 0.31, my, size * 0.25) : snagMark(x + at, my - size * 0.38, size * 0.095)
+      at += mw
+    }
+    if (!open) svg += `<text x="${n2(x + at)}" y="${n2(y)}" font-size="${size}">`
+    open = true
+    svg += `<tspan${p.b ? ` class="${p.b}"` : ''} fill="${p.fill}">${esc(t)}</tspan>`
+    at += textWidth(t, size, !!p.b)
+    if (t !== p.t) break
+  }
+  return { svg: svg + (open ? '</text>' : ''), w: at }
+}
+
+// ---- loops
+
+const ROUNDS: Round[] = ['quiet', 'checked', 'changed', 'failed']
+const ROUND_STEP = 14
+
+type LoopView = { fixed: boolean; round: number; nextAt: number | null; rounds: Round[]; failedInRow: number }
+
+function cleanLoop(l: unknown): LoopView | null {
+  if (!l || typeof l !== 'object') return null
+  const o = l as Partial<Loop>
+  const fixed = o.kind === 'fixed'
+  return {
+    fixed,
+    round: Math.max(1, Math.round(num(o.round, 1))),
+    nextAt: typeof o.nextAt === 'number' && Number.isFinite(o.nextAt) ? o.nextAt : null,
+    // a fixed-time loop does not say whether anything was new, so it never reads "quiet"
+    rounds: (Array.isArray(o.rounds) ? o.rounds : []).filter((r) => ROUNDS.includes(r)).slice(-24).map((r) => (fixed && r === 'quiet' ? 'checked' : r)),
+    failedInRow: Math.max(0, Math.round(num(o.failedInRow))),
+  }
+}
+
+/** "8 rounds: 6 quiet, 2 changed". */
+function roundWords(l: LoopView): [string, string] {
+  const n = l.rounds.length
+  const head = `${l.round > 24 && n === 24 ? 'last ' : ''}${plural(n, 'round', 'rounds')}`
+  const counts = ROUNDS.map((k) => [l.rounds.filter((r) => r === k).length, k] as const).filter(([c]) => c > 0)
+  return [head, counts.map(([c, k]) => `${c} ${k}`).join(', ')]
+}
+
+/** One mark per round, told apart by shape: small dot quiet, ring checked, big dot changed, cross failed. */
+function roundMark(r: Round, cx: number, cy: number): string {
+  if (r === 'failed') return crossMark(cx, cy, 3.4)
+  if (r === 'changed') return `<circle class="r-changed" cx="${n2(cx)}" cy="${n2(cy)}" r="5" fill="#8FE3B4"/>`
+  if (r === 'checked') return `<circle class="r-checked" cx="${n2(cx)}" cy="${n2(cy)}" r="3.6" fill="none" stroke="${INK2}" stroke-width="1.6"/>`
+  return `<circle class="r-quiet" cx="${n2(cx)}" cy="${n2(cy)}" r="2.2" fill="${INK3}"/>`
+}
+
+/** The row of round marks and its summary, newest at the right, as many as fit. */
+function loopRow(l: LoopView, x: number, y: number, size: number, max: number): string {
+  const [head, counts] = roundWords(l)
+  const bad: Part[] = l.failedInRow >= 3 ? [{ t: `${l.failedInRow} rounds failed in a row`, fill: WARM, b: 's6' }] : []
+  const badShort: Part[] = bad.map((p) => ({ ...p, t: `${l.failedInRow} failed in a row` }))
+  const options: Part[][] = [
+    ...(bad.length ? [bad, badShort] : [[{ t: `${head}: `, fill: INK, b: 's6' } as Part, { t: counts, fill: INK2 }], [{ t: counts, fill: INK2 }]]),
+    [{ t: head, fill: INK2 }],
+  ]
+  // the words come first; the marks take what is left, at least five of them
+  const least = Math.min(5, l.rounds.length) * ROUND_STEP + 8
+  const words = options.find((o) => partsWidth(o, size) + least <= max) ?? []
+  const n = Math.min(l.rounds.length, Math.max(0, Math.floor((max - partsWidth(words, size) - 8) / ROUND_STEP)))
+  const shown = l.rounds.slice(l.rounds.length - n)
+  const marks = shown.map((r, i) => roundMark(r, x + 5 + i * ROUND_STEP, y - size * 0.34)).join('')
+  return `<g class="rounds">${marks}</g>` + runs(words, x + n * ROUND_STEP + 8, y, size, max - n * ROUND_STEP - 8).svg
 }
 
 // ---------------------------------------------------------------- chat fill (pixel weather)
@@ -715,7 +732,7 @@ export function weatherOf(pct: number): Weather {
 }
 function weatherIcon(pct: number): string {
   const w = weatherOf(pct)
-  return `<g class="wx-${w}" shape-rendering="crispEdges">${pixels(WEATHER[w], 0, WEATHER_PAL, 1)}</g>`
+  return `<g class="wx-${w}" shape-rendering="crispEdges">${pixels(WEATHER[w], WEATHER_PAL, 1)}</g>`
 }
 
 /**
@@ -725,7 +742,7 @@ function weatherIcon(pct: number): string {
 const SNAG_ROWS = ['AA........', 'AA........', 'AA....A...', 'AA....AA..', 'AAAAAAAAA.', 'AAAAAAAAAA', '......AA..', '......A...']
 const SNAG_COLOUR = '#E8A945'
 function snagMark(x: number, y: number, p: number): string {
-  return `<g class="snag" transform="translate(${n2(x)},${n2(y)})" shape-rendering="crispEdges">${pixels(SNAG_ROWS, 0, { A: SNAG_COLOUR }, p)}</g>`
+  return `<g class="snag" transform="translate(${n2(x)},${n2(y)})" shape-rendering="crispEdges">${pixels(SNAG_ROWS, { A: SNAG_COLOUR }, p)}</g>`
 }
 
 /** The session id as the strip carries it: letters, digits and dashes, at most 40 (live-server.js uses the same rule). */
@@ -734,547 +751,365 @@ function sidOf(session: unknown): string {
 }
 
 /** A drawn part's box in strip pixels (for the overlap tests; the mod does not need it). */
-export type Box = { kind: 'text' | 'chip' | 'crab' | 'bar' | 'flag'; x0: number; y0: number; x1: number; y1: number }
-/** Clear space kept between the crab (with its sign or dots) and any words or chip. */
-const CLEAR = 12
+export type Box = { kind: 'text' | 'chip' | 'crab' | 'bar' | 'chats'; x0: number; y0: number; x1: number; y1: number }
 
-/** How far the crab's picture reaches past its 12 x 8 grid, per pose (sign, dots, crown, sway). */
-function crabBox(pose: Pose, cx: number, cy: number, p: number, swaying: boolean): Box {
-  const s = swaying ? 2 : 0
-  let top = cy
-  let right = cx + 12 * p
-  if (pose === 'waiting' || pose === 'error' || pose === 'stopped') { top = cy + 2 * p - 13.6; right = cx + 12 * p + 11.6 }
-  if (pose === 'thinking') { top = cy - 1.8 * p - 2.7; right = cx + 12 * p + 15.7 }
-  if (pose === 'asleep') { top = cy + 1.4 * p - 10; right = cx + 12 * p + 12 }
-  if (pose === 'done') top = cy - p
-  return { kind: 'crab', x0: cx - s, y0: top, x1: right + s, y1: cy + 8 * p }
+/** Sizes by strip width. `u` is one crab pixel; the crab's body is 10 of them wide. */
+type Sizes = { u: number; uIdle: number; busyH: number; idleH: number; fs: [number, number, number]; pad: number }
+const sizesFor = (W: number): Sizes =>
+  W >= 560 ? { u: 6, uIdle: 4.6, busyH: 108, idleH: 76, fs: [19, 16, 14.5], pad: 13 }
+    : W >= 400 ? { u: 4.4, uIdle: 4.2, busyH: 98, idleH: 70, fs: [16.5, 14.5, 13.5], pad: 9 }
+      : { u: 3.4, uIdle: 3.4, busyH: 94, idleH: 66, fs: [15.5, 14, 13], pad: 7 }
+
+/** The other open chats, as small still crabs at the right end, drawn around y = 0. Waving ones come first and get an amber frame. */
+function chatRow(list: OtherChat[], more: number, right: number, room: number, tall: boolean): { svg: string; w: number; h: number } {
+  const chats = [...list].sort((a, b) => Number(needsYou(b.pose)) - Number(needsYou(a.pose)))
+  const total = chats.length + more
+  const u = tall ? 2.2 : 1.5
+  const restW = tall ? 30 : 24
+  const cellOf = (titled: boolean): number => (titled ? 88 : Math.ceil(26.2 * u) + 4)
+  const fits = (n: number, titled: boolean): boolean => n * cellOf(titled) + (total > n ? restW : 0) <= room
+  let n = Math.min(6, chats.length)
+  const titled = tall && fits(n, true)
+  while (n > 0 && !fits(n, titled)) n--
+  if (!n) return { svg: '', w: 0, h: 0 }
+  const cell = cellOf(titled)
+  const rest = total - n
+  const w = n * cell + (rest ? restW : 0)
+  const art = 15.4 * u
+  const h = art + (titled ? 20 : 0) + 6
+  const top = -h / 2
+  const x0 = right - w
+  let svg = ''
+  chats.slice(0, n).forEach((c, i) => {
+    const x = x0 + i * cell
+    if (needsYou(c.pose)) svg += `<rect class="calls" x="${n2(x + 1)}" y="${n2(top)}" width="${n2(cell - 2)}" height="${n2(h)}" rx="8" fill="${NEEDS_YOU}" fill-opacity=".18" stroke="${NEEDS_YOU}" stroke-width="1.5"/>`
+    svg += crab(c.pose, CRAB, x + cell / 2 - 7.5 * u, top + 3 + REACH.top * u, u)
+    if (titled) {
+      svg += `<text x="${n2(x + cell / 2)}" y="${n2(top + art + 17)}" font-size="13" text-anchor="middle" fill="${needsYou(c.pose) ? INK : INK2}">${esc(fit(c.title, 13, false, cell - 8))}</text>`
+    }
+  })
+  if (rest) svg += `<text x="${n2(right)}" y="5" font-size="14" text-anchor="end" class="s6" fill="${INK2}">+${rest}</text>`
+  return { svg, w, h }
 }
+const needsYou = (p: Pose): boolean => p === 'wave' || p === 'plan'
+
+function cleanChats(o: unknown): { chats: OtherChat[]; more: number } {
+  const v = (o ?? {}) as Partial<NonNullable<StripModel['others']>>
+  const chats = (Array.isArray(v.chats) ? v.chats : []).filter((c) => c && has(c.pose)).map((c) => ({ session: '', title: clean(c.title, 60) || 'Chat', pose: c.pose }))
+  return { chats, more: Math.max(0, Math.round(num(v.more))) }
+}
+
+/** One line under the first: how to draw it, and at what size. */
+type Row = { size: number; draw: (x: number, y: number, max: number) => string }
 
 export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Out {
   const boxes: Box[] = Array.isArray(o?.boxes) ? o.boxes : []
   const W = clampW(o?.width)
   const mm = (m ?? {}) as Partial<StripModel>
   const phase: Phase = PHASES.includes(mm.phase as Phase) ? (mm.phase as Phase) : 'idle'
-  // Stopped (the person pressed Stop): calm grey, never red, whatever the mood.
-  const stopped = phase === 'idle' && mm.stopped === true
-  const bad = !stopped && mm.mood === 'bad' && (phase === 'idle' || phase === 'thinking' || phase === 'working')
-  const col = STATE_COLOURS[bad ? 'bad' : phase]
-  const wide = W >= 560
-  const p = wide ? 4 : W >= 400 ? 3 : 2.5
-  const fs1 = wide ? 19 : 15.5
-  const fs2 = wide ? 16 : 14
+  const idle = phase === 'idle'
+  const busy = phase === 'thinking' || phase === 'working'
+  const picked = poseOf({ ...mm, phase } as StripModel)
+  const pose: Pose = has(picked) ? picked : 'ready'
+  const stopped = idle && mm.stopped === true
+  const now = num(mm.now)
+  const start = typeof mm.turnStartedAt === 'number' && Number.isFinite(mm.turnStartedAt) ? mm.turnStartedAt : null
+  const elapsed = start != null ? Math.max(0, (now - start) / 1000) : 0
+  const lastTook = typeof mm.lastTurnMs === 'number' && Number.isFinite(mm.lastTurnMs) ? Math.max(0, mm.lastTurnMs) : null
+  const tasks = cleanTasks(mm.tasks)
   const running = Math.max(0, Math.round(num(mm.helpers?.running)))
-  const total = Math.max(running, Math.round(num(mm.helpers?.total)))
-  const start = mm.turnStartedAt
-  const elapsed = typeof start === 'number' && Number.isFinite(start) ? Math.max(0, (num(mm.now) - start) / 1000) : 0
-  // Changed files by name (basenames, each once), when the model gives the list.
+  const helpersTotal = Math.max(running, Math.round(num(mm.helpers?.total)))
+  const loop = cleanLoop(mm.loop)
+  const loopWaits = !!loop && !stopped && (phase === 'done' || (idle && loop.nextAt != null))
+  const col = STATE_COLOURS[loopWaits ? 'idle' : phase]
+  const sid = sidOf(mm.session)
+
+  // ---- facts
   const fileList = Array.isArray(mm.changedFiles)
     ? Array.from(new Set(mm.changedFiles.map((f) => clean(f, 200).split('/').pop() ?? '').filter(Boolean)))
     : null
-  const files = Math.max(0, Math.round(num(mm.filesChanged)), fileList ? fileList.length : 0)
-  const tasks = cleanTasks(mm.tasks)
-  const steps = (Array.isArray(mm.stepsSeen) ? mm.stepsSeen : []).filter((s) => STEPS.includes(s))
-  const step: Step | null = STEPS.includes(mm.step as Step) ? (mm.step as Step) : null
-  const lastTook = typeof mm.lastTurnMs === 'number' && Number.isFinite(mm.lastTurnMs) ? Math.max(0, mm.lastTurnMs) : null
-  // After a reply, the quiet strip keeps a short receipt until the next prompt.
-  const receipt = phase === 'idle' && !stopped && lastTook != null
-  // What Claude is doing, in plain words (line 2 when there is no task list).
-  const nowText = phase === 'thinking' || phase === 'working' ? clean(mm.nowText, 200) : ''
-  const narr = tasks ? '' : nowText || (phase === 'thinking' ? 'Reading your message' : '')
-  // What the wait is about, and where to answer.
-  const waitingText = phase === 'waiting' ? clean(mm.waitingText, 200) : ''
-  const askLine = waitingText
-    ? mm.waitingFor === 'permission' ? 'Choose Yes or No in the chat' : mm.waitingFor === 'question' ? 'Pick an answer in the chat' : ''
-    : ''
-  // the short form for line 1 when the question itself takes line 2
-  const askShort = mm.waitingFor === 'permission' ? 'Yes or No?' : mm.waitingFor === 'question' ? 'pick an answer' : ''
-  const question = waitingText.replace(/^Claude asks:\s*/i, '') || waitingText
-  // The wait's own clock: counts the wait, then goes still after a minute.
-  const waitStart = phase === 'waiting' && typeof mm.waitingSince === 'number' && Number.isFinite(mm.waitingSince) ? mm.waitingSince : null
-  const waitS = waitStart != null ? Math.max(0, (num(mm.now) - waitStart) / 1000) : 0
-  const waitLong = waitStart != null && waitS >= 60
-  const sinceText = clean(mm.waitingSinceText, 24)
-  const waitWords = waitLong ? (sinceText ? `waiting since ${sinceText}` : 'still waiting') : ''
-  // Done with no task list: which files changed, in place of the step labels.
-  const filesLine = phase === 'done' && !tasks && fileList != null
-  // How full the chat is (the context window), as a chip with a pixel weather icon.
+  const count = (v: unknown): number => Math.max(0, Math.round(num(v)))
+  const files = Math.max(count(mm.filesChanged), fileList ? fileList.length : 0)
+  const facts: Facts = { read: count(mm.facts?.read), changed: Math.max(count(mm.facts?.changed), files), ran: count(mm.facts?.ran), failed: count(mm.facts?.failed) }
+  const factAlt = factWords(facts).map(([t]) => t).join(', ')
   const pct = typeof mm.contextPct === 'number' && Number.isFinite(mm.contextPct) ? Math.round(clamp(mm.contextPct, 0, 100)) : null
-  const nearlyFull = pct != null && pct >= 85 && (phase === 'done' || (phase === 'idle' && !stopped))
-  const sid = sidOf(mm.session)
+  const nearlyFull = pct != null && pct >= 85 && (phase === 'done' || (idle && !stopped)) ? 'chat nearly full' : ''
 
-  // ---- words
-  let title = ''
+  // ---- what is going on, in words
+  const nowText = busy ? clean(mm.nowText, 200) || (phase === 'thinking' ? 'Reading your message' : STEP_WORDS[mm.step as Step] ?? 'Working on it') : ''
+  const stepError = busy ? clean(mm.errorText, 200) : ''
+  const quiet = busy ? count(mm.quietMin) : 0
+  const repeats = busy ? count(mm.repeats) : 0
+  const alarm = repeats >= 3 ? `Same step failed ${repeats} times` : quiet >= 3 ? `No news for ${quiet} min` : ''
+  const lowerNow = nowText.charAt(0).toLowerCase() + nowText.slice(1)
+
+  // ---- the wait
+  const waitingText = phase === 'waiting' ? clean(mm.waitingText, 200) : ''
+  const planReady = phase === 'waiting' && mm.planReady === true
+  const askShort = planReady ? 'plan is ready' : mm.waitingFor === 'permission' ? 'Yes or No?' : mm.waitingFor === 'question' ? 'pick an answer' : ''
+  const question = waitingText.replace(/^Claude asks:\s*/i, '') ||
+    (planReady ? 'Is this plan OK?' : mm.waitingFor === 'permission' ? 'Approve a step' : mm.waitingFor === 'question' ? 'Answer a question' : 'Take a look')
+  const askWhere = planReady ? 'say Yes, or ask for changes' : mm.waitingFor === 'permission' ? 'choose Yes or No in the chat' : mm.waitingFor === 'question' ? 'pick an answer in the chat' : ''
+  // The wait's own clock ticks for a minute, then holds still.
+  const waitStart = phase === 'waiting' && typeof mm.waitingSince === 'number' && Number.isFinite(mm.waitingSince) ? mm.waitingSince : start
+  const waitS = waitStart != null ? Math.max(0, (now - waitStart) / 1000) : 0
+  const waitLong = phase === 'waiting' && mm.waitingSince != null && waitS >= 60
+  const sinceText = clean(mm.waitingSinceText, 24)
+  const waitWords = waitLong ? (sinceText ? `Waiting since ${sinceText}` : 'Still waiting') : 'Waiting'
+
+  // ---- line 1: the state and its clock
+  let title = { idle: 'Ready', thinking: 'Thinking', working: 'Working', waiting: 'Needs you', done: 'Done', error: 'Something went wrong' }[phase]
   let detail = ''
-  let tails: string[] = [] // quiet extra words on the one-line strip, longest first; dropped when they do not fit
-  if (phase === 'idle') {
-    if (stopped) {
-      title = 'Stopped'; detail = 'as you asked'; tails = ['nothing is lost']
-    } else {
-      title = 'Ready'; detail = 'your turn'
-      if (receipt) {
-        const last = `last: ${fmtClock(lastTook ?? 0)}`
-        tails = files > 0 ? [`${last} · ${plural(files, 'file', 'files')} changed`, last] : [last]
-      }
-      // "chat nearly full" is the more useful word, so it outlasts "last: 2:14"
-      if (nearlyFull) tails = [...tails.map((t) => `${t} · chat nearly full`), 'chat nearly full']
-    }
-  }
-  if (phase === 'thinking') title = 'Thinking'
-  if (phase === 'working') title = 'Working'
-  if (phase === 'waiting') {
-    title = 'Needs you'
-    detail = waitingText || (mm.waitingFor === 'permission' ? 'approve a step' : mm.waitingFor === 'question' ? 'answer a question' : 'take a look')
-  }
-  if (phase === 'done') {
-    title = 'Done'
-    const parts: string[] = []
-    if (mm.lastTurnMs != null && Number.isFinite(mm.lastTurnMs)) parts.push(`took ${fmtClock(num(mm.lastTurnMs))}`)
-    if (files > 0) parts.push(`${plural(files, 'file', 'files')} changed`)
-    detail = parts.join(' · ')
-    if (nearlyFull) tails = ['chat nearly full']
-  }
-  if (phase === 'error') { title = 'Something went wrong'; detail = clean(mm.errorText, 200) }
-  const altDetail = detail
-  // the reason always has line 2 to itself, so it is found in the same place every time
-  const errorLine2 = phase === 'error' ? detail : ''
-  if (errorLine2) detail = ''
-  // Narrow and waiting with words: line 1 says how to answer, line 2 holds the question whole.
-  let twoLine = !!waitingText && W < 440
-  if (twoLine) detail = askShort
-  // A tool that failed mid-turn: shown on line 2 for its few seconds, calm (amber snag, grey words)
-  const stepError = phase === 'thinking' || phase === 'working' ? clean(mm.errorText, 200) : ''
-  const clockText = fmtClock(elapsed * 1000)
-  const inlineTimer = phase === 'thinking' || phase === 'working'
-  const helperChip = running > 0 ? plural(running, 'helper', 'helpers') : total > 0 && phase !== 'idle' ? `${plural(total, 'helper', 'helpers')} done` : ''
-  // off unless asked for: the sky already shows how full the chat is (owner, 11 Dec)
-  const chatChip = pct != null && mm.chatChip === true ? `Chat ${pct}% full` : ''
-
-  // ---- alt (full words, not cut)
-  const named = (): string => {
-    const list = fileList ?? []
-    if (!list.length) return files > 0 ? plural(files, 'file', 'files') : ''
-    return list.join(', ') + (files > list.length ? ` and ${files - list.length} more` : '')
-  }
-  let line2Alt = ''
-  if (phase !== 'idle') {
-    if (askLine) {
-      line2Alt = ''
-    } else if (narr) {
-      line2Alt = narr
-    } else if (tasks) {
-      const [a, b] = taskLine(tasks, phase)
-      line2Alt = b ? `${a}: ${b}` : a
-    } else if (filesLine) {
-      line2Alt = files > 0 ? `Changed ${named()}` : 'No files changed'
-    } else if (steps.length || step) {
-      line2Alt = `Steps: ${STEPS.filter((s) => steps.includes(s) || s === step).map((s) => STEP_LABEL[s]).join(', ')}`
-    }
-  }
-  // "Needs you · OK to edit a.js? Choose Yes or No in the chat, 2:14 so far."
-  const ask = askLine ? `${/[?.!:…]$/.test(altDetail) ? ' ' : '. '}${askLine}` : ''
-  const clockAlt = inlineTimer ? `${clockText} so far`
-    : phase === 'waiting' ? (waitStart == null ? `${clockText} so far` : waitLong ? waitWords : `waiting ${fmtClock(waitS * 1000)}`) : ''
-  const altParts = [`${title}${altDetail ? ` · ${altDetail}` : ''}${ask}${clockAlt ? `, ${clockAlt}` : ''}`]
-  if (stopped) altParts.splice(0, 1, 'Stopped, as you asked', 'Nothing is lost', 'Say what to do next')
-  if (receipt) altParts.push(`Last reply took ${fmtClock(lastTook ?? 0)}${files > 0 ? ` and changed ${named()}` : ''}`)
-  if (narr && stepError) altParts.push(narr)
-  if (stepError) altParts.push(stepError)
-  else if (line2Alt) altParts.push(line2Alt)
-  if (running > 0) altParts.push(`${plural(running, 'helper', 'helpers')} working`)
-  else if (total > 0 && !stopped) altParts.push(`${plural(total, 'helper', 'helpers')} finished`)
-  if (pct != null) altParts.push(`Chat ${pct}% full`)
-  if (bad) altParts.push('Things seem hard right now')
-  const alt = clean(`Claude status: ${altParts.join('. ')}.`, 400)
+  let clock: { at: number; down: boolean } | null = busy ? { at: elapsed, down: false } : null
+  if (phase === 'waiting') detail = askShort
+  if (phase === 'done' && lastTook != null) detail = fmtClock(lastTook)
+  if (idle) detail = stopped ? 'as you asked' : 'your turn'
+  if (stopped) title = 'Stopped'
+  if (loop && busy) title = `Round ${loop.round}`
+  if (loop && loopWaits && loop.nextAt == null) {
+    title = 'Loop on'
+    detail = W < 400 ? 'waiting' : 'waiting for the next round'
+  } else if (loop?.nextAt != null && loopWaits) {
+    const left = (loop.nextAt - now) / 1000
+    title = 'Next check'
+    detail = left <= 0 ? 'any moment now' : left >= 36000 ? `in about ${Math.round(left / 3600)} hours` : ''
+    if (!detail) clock = { at: left, down: true }
+  } else if (loop && idle && !stopped) detail = 'your turn, the loop is on'
 
   // ---- layout
-  const idle = phase === 'idle'
-  const H = idle ? (wide ? 56 : 50) : (wide ? 94 : 84)
-  const M = 5
-  const x0 = M + 14
-  const x1 = W - M - 14
-  const y1 = idle ? (wide ? 34 : 30) : (wide ? 33 : 29)
-  const barY = wide ? 50 : 43
-  const barH = wide ? 12 : 10
-  const y2 = wide ? 80 : 70
+  const z = sizesFor(W)
+  const [fs1, fs2, fs3] = z.fs
+  const recap = idle && !stopped && !loop && mm.recap ? mm.recap : null
+  const stackRecap = !!recap && W < 720
+  // cheering needs headroom, and a stacked recap needs a third line
+  const small = (idle || loopWaits) && pose !== 'cheer' && !stackRecap
+  const H = small ? z.idleH : z.busyH + (stackRecap && W < 400 ? 14 : 0)
+  const M = 4
+  const u = small ? z.uIdle : z.u
+  // One fixed spot: the crab's grid starts here in every state.
+  const crabX = M + z.pad + REACH.left * z.u
+  const originX = crabX + 6 * (z.u - u)
+  const above = small ? 4.6 : REACH.top
+  const originY = M + (H - 2 * M - (above + REACH.bottom) * u) / 2 + above * u
+  const x0 = Math.round(crabX + REACH.right * z.u) + 12
+  let x1 = W - M - 14
+  boxes.push({ kind: 'crab', x0: crabX - REACH.left * z.u, y0: originY - above * u, x1: crabX + REACH.right * z.u, y1: originY + REACH.bottom * u })
 
   let defs = glassDefs(col)
-  let css = glowCss(phase === 'waiting' ? 3.6 : 4, elapsed) + crabCss(1.2, elapsed)
-  // breathing while thinking, and through the first minute of a wait; a long wait is a still picture
-  const breathe = phase === 'thinking' || (phase === 'waiting' && !waitLong)
-  let body = glass(M, M, W - 2 * M, H - 2 * M, col, breathe ? 'breathe' : 'glow', idle ? 0.25 : 0.6, sid ? `cra-s-${sid}` : '')
-  if (phase === 'thinking' || phase === 'working') {
-    const light = borderLight(M, M, W - 2 * M, H - 2 * M, col, elapsed)
-    defs += light.defs
-    css += light.css
-    body += light.svg
-  }
+  // the crab moves only while something is going on, and once as a turn ends well
+  const doneAge = phase === 'done' && start != null && lastTook != null ? (now - start - lastTook) / 1000 : Infinity
+  const moves = busy || (phase === 'waiting' && !waitLong) || (pose === 'cheer' ? doneAge > -1 && doneAge < 1.65 : mm.reaction != null && phase === 'done')
+  let css = moves ? POSES[pose].move?.(pose === 'cheer' && phase === 'done' ? Math.max(0, doneAge) : elapsed) ?? '' : ''
+  let body = glass(M, M, W - 2 * M, H - 2 * M, col, small ? 0.25 : 0.6, sid ? `cra-s-${sid}` : '') + crab(pose, CRAB, originX, originY, u)
 
-  // chips on the right of line 1: the chat chip at the far right (it stays put),
-  // the helpers chip beside it. Narrow strips show one chip, and drop it when
-  // the words need the room.
-  const sep = ' · '
-  const sepW1 = textWidth(sep, fs1)
-  // room kept for the clock: the width it grows into within the hour, or its real width past one
-  const timerW = inlineTimer ? Math.max(4 * 0.539 * fs1 + 0.217 * fs1, timerWidth(elapsed, fs1)) : 0
-  // The crab's slot on line 1: its reach (grid, sign or dots) plus clear space
-  // on the words' side. The chip side keeps its own 10 px plus CLEAR below.
-  // The crab's pose is known up front, so its reach is too (2 px spare).
-  const idlePose: Pose = stopped ? 'stopped' : bad ? 'sad' : mm.dozing === true ? 'asleep' : 'listening'
-  const pose: Pose = phase === 'idle' ? idlePose : bad ? 'sad' : phase === 'thinking' ? 'thinking' : phase === 'working' ? 'working' : phase === 'waiting' ? 'waiting' : phase === 'done' ? 'done' : 'error'
-  const swaying = phase === 'working' && !bad
-  const reach = crabBox(pose, 0, 0, p, swaying).x1 + 2
-  const slot = reach + CLEAR
-  const needText = textWidth(title, fs1, true) + (detail ? sepW1 + textWidth(detail, fs1) : 0) + (inlineTimer ? sepW1 + timerW : 0)
-  const iconP = 1.5
-  const crabIcon = `<g shape-rendering="crispEdges">${pixels(ROWS.stand ?? [], 0, crabPalette(CRAB_ORANGE), iconP)}</g>`
-  type ChipSpec = { label: string; icon: string; iconW: number }
-  const helperSpec: ChipSpec | null = helperChip ? { label: helperChip, icon: crabIcon, iconW: 12 * iconP } : null
-  const chatSpec: ChipSpec | null = chatChip && pct != null ? { label: chatChip, icon: weatherIcon(pct), iconW: 12 } : null
-  const chipW = (c: ChipSpec): number => 10 + c.iconW + 6 + textWidth(c.label, 14) + 10
-  const rowW = (list: ChipSpec[]): number => list.reduce((a, c, i) => a + chipW(c) + (i ? 6 : 0), 0)
-  const fits = (list: ChipSpec[]): boolean => needText <= x1 - rowW(list) - 10 - slot - x0
-  // one chip on narrow strips: helpers while any run, else the chat from 70% full, else today's helpers chip
-  const single = running > 0 ? helperSpec : chatSpec && pct != null && pct >= 70 ? chatSpec : helperSpec
-  const both = [chatSpec, helperSpec].filter((c): c is ChipSpec => !!c)
-  let chips: ChipSpec[] = []
-  if (W >= 480) chips = both
-  else if (W >= 440 && both.length && fits(both)) chips = both
-  else if (single && fits([single])) chips = [single]
-  let chipSvg = ''
-  let right = x1
-  for (const c of chips) {
-    const made = chip(right, y1 - fs1 * 0.33, c.label, 14, c.icon, c.iconW)
-    chipSvg += made.svg
-    right -= made.w + 6
+  // ---- the other chats, at the right end
+  const wide = W >= 560
+  const { chats, more } = cleanChats(mm.others)
+  // a narrow busy strip has them beside line 1 only; else they take the whole height
+  const beside = !wide && !small
+  const row = chats.length ? chatRow(chats, more, wide ? x1 : x1 + 6, wide ? x1 - x0 - Math.min(300, (x1 - x0) * 0.6) : (x1 - x0) * 0.4, wide) : null
+  let x1Top = x1
+  if (row?.w) {
+    x1Top = wide ? x1 - row.w - 16 : x1 + 6 - row.w - 8
+    if (!beside) x1 = x1Top
+      }
+  const max = x1 - x0
+
+  // ---- the lines under line 1
+  const rows: Row[] = []
+  const words = (size: number, parts: Part[]): void => { if (parts.length) rows.push({ size, draw: (x, y, w) => runs(parts, x, y, size, w).svg }) }
+  const plain = (t: string, fill = INK2): Part => ({ t, fill })
+  const factsAt = (size: number, w = max): Part[] => factParts(factsThatFit(facts, size, w))
+  /** Words that must be read whole: a second line when one is not enough. True when it took two. */
+  const wrapped = (size: number, p: Part): boolean => {
+    if (partW(p, size) <= max) { words(size, [p]); return false }
+    const all = p.t.split(' ')
+    let k = 1
+    while (k < all.length && textWidth(all.slice(0, k + 1).join(' '), size, !!p.b) <= max) k++
+    words(size, [{ ...p, t: all.slice(0, k).join(' ') }])
+    words(size, [{ ...p, t: all.slice(k).join(' ') }])
+    return true
   }
-  if (chips.length) right = right + 6 - 10
-  const avail = right - slot - x0
-  // Wide, but the question would be cut on line 1: it takes line 2 whole as well.
-  if (!twoLine && waitingText && textWidth(title, fs1, true) + sepW1 + textWidth(waitingText, fs1) > avail) {
-    twoLine = true
-    detail = askShort
+  const loopLine = (size: number): void => { if (loop?.rounds.length) rows.push({ size, draw: (x, y, w) => loopRow(loop, x, y, size, w) }) }
+  let barTasks: Task[] | null = null
+  const pushTasks = (list: Task[]): void => {
+    const [a, b] = taskLine(list, phase)
+    words(fs3, joined([{ t: a, fill: INK, b: 's6' as const }, ...(b ? [plain(b)] : [])]))
+    barTasks = list
   }
-  const titleT = fit(title, fs1, true, avail)
-  let used = textWidth(titleT, fs1, true)
-  let detailT = ''
-  if (detail && titleT === title) {
-    detailT = fit(detail, fs1, false, avail - used - sepW1)
-  }
-  if (detailT) used += sepW1 + textWidth(detailT, fs1)
-  // the quiet tail ("· nothing is lost", "· last: 2:14 · 3 files changed"): whole, shorter, or not at all
-  const tailT = detailT === detail ? tails.find((t) => used + sepW1 + textWidth(t, fs1) <= avail) ?? '' : ''
-  let line1 = `<text x="${x0}" y="${y1}" font-size="${fs1}"><tspan class="b" fill="${INK}">${esc(titleT)}</tspan>`
-  if (detailT) line1 += `<tspan fill="${INK3}">${esc(sep)}</tspan><tspan fill="${INK2}">${esc(detailT)}</tspan>`
-  if (tailT) {
-    line1 += `<tspan fill="${INK3}">${esc(sep + tailT)}</tspan>`
-    used += sepW1 + textWidth(tailT, fs1)
-  }
-  if (inlineTimer && titleT === title) {
-    line1 += `<tspan fill="${INK3}">${esc(sep)}</tspan></text>`
-    const t = timer(x0 + used + sepW1, y1, fs1, elapsed, '#DADDE3')
-    line1 += t.svg
+  if (busy) {
+    const main: Part[] = repeats >= 3 ? [{ t: alarm, fill: WARM, b: 's6', mark: 'x' }, plain(SEP + nowText)]
+      : quiet >= 3 ? [{ t: alarm, fill: INK, b: 's6' }, plain(`${SEP}still ${lowerNow}`)]
+        : stepError ? [{ t: stepError, fill: INK2, mark: 'snag' }] : [plain(nowText, INK)]
+    const [lead, rest] = main
+    const split = !!lead && !!rest && partsWidth(main, fs2) > max
+    // with a task list or loop marks below, a wide strip has the facts after these words
+    const shared = tasks || loop?.rounds.length
+    const side = shared && wide ? factsAt(fs3, max - partsWidth(main, fs2) - 32) : []
+    if (side.length) rows.push({ size: fs2, draw: (x, y, w) => runs(main, x, y, fs2, w).svg + runs(side, x + partsWidth(main, fs2) + 28, y, fs3, w).svg })
+    else words(fs2, split && lead ? [lead] : main)
+    if (split && rest) words(fs3, [plain(rest.t.slice(SEP.length))])
+    else if (tasks) pushTasks(tasks)
+    else if (loop?.rounds.length) loopLine(fs3)
+    else words(fs3, factsAt(fs3))
+  } else if (phase === 'waiting') {
+    // a question that needs two lines takes the clock's place
+    if (!wrapped(fs2, { t: question, fill: INK, b: 'b' })) rows.push({
+      size: fs3,
+      draw: (x, y, w) => {
+        let used = runs([plain(waitWords, INK3)], x, y, fs3, w)
+        let svg = used.svg
+        if (!waitLong) {
+          const t = timer(x + used.w + textWidth(' ', fs3), y, fs3, waitS, INK3)
+          svg += t.svg
+          css += t.css
+          used = { svg, w: used.w + textWidth(' ', fs3) + t.width }
+        }
+        const where = [plain(SEP + askWhere, INK3)]
+        return svg + (askWhere && used.w + partsWidth(where, fs3) + 6 <= w ? runs(where, x + used.w, y, fs3, w - used.w).svg : '')
+      },
+    })
+  } else if (phase === 'error') {
+    if (!wrapped(fs2, plain(clean(mm.errorText, 200) || 'The turn ended early', lighten(STATE_COLOURS.error, 0.6)))) words(fs3, factsAt(fs3))
+  } else if (loop && !stopped && (idle || loopWaits)) {
+    if (loop.rounds.length) loopLine(fs2)
+    else words(fs2, [plain('No rounds yet', INK3)])
+  } else if (phase === 'done') {
+    const got = factsAt(fs2)
+    words(fs2, got.length ? got : fileList ? [plain('No files changed', INK3)] : [])
+    if (tasks) pushTasks(tasks)
+    else {
+      const names = fileList?.length ? nameLine(fileList, files, fs3, max - (nearlyFull ? textWidth(SEP + nearlyFull, fs3) : 0)) : ''
+      words(fs3, joined([names, nearlyFull].filter(Boolean).map((t) => plain(t, INK3))))
+    }
+  } else if (stopped) {
+    words(fs2, [plain('Nothing is lost', INK3)])
+  } else if (recap) {
+    const asked = clean(recap.asked, 200)
+    const next = clean(recap.next, 200)
+    const changed = count(recap.changed) ? `Changed ${plural(count(recap.changed), 'file', 'files')}` : ''
+    const arrow = plain(' → ', INK3)
+    const pair = (a: string, t: string): Part[] => [{ t: `${a} `, fill: INK3 }, { t, fill: INK }]
+    const tail = [...(changed ? [arrow, plain(changed, INK)] : []), ...(next ? [arrow, ...pair('Next:', next)] : [])]
+    const cut = (w: number): Part[] => pair('You asked:', fit(asked, fs2, false, w - textWidth('You asked: ', fs2)))
+    if (!stackRecap) words(fs2, [...cut(Math.max(max * 0.4, max - partsWidth(tail, fs2))), ...tail])
+    else {
+      words(fs2, cut(max))
+      const under = [{ t: '→ ', fill: INK3 }, ...tail.slice(1)]
+      if (partsWidth(under, fs2) <= max || !changed || !next) { if (tail.length) words(fs2, under) } else {
+        words(fs2, under.slice(0, 2))
+        words(fs2, [{ t: '→ ', fill: INK3 }, ...pair('Next:', next)])
+      }
+    }
+  } else if (lastTook != null) {
+    // narrow: "chat nearly full" outlasts the facts, and the facts outlast the time
+    const last = plain(`Last: ${fmtClock(lastTook)}`, INK3)
+    const full = nearlyFull ? [plain(nearlyFull)] : []
+    const room = max - partsWidth(joined([last, ...full]), fs2) - textWidth(SEP, fs2)
+    const got = factsThatFit(facts, fs2, room)
+    const alone = got.length || full.length ? [] : factsThatFit(facts, fs2, max)
+    words(fs2, alone.length ? factParts(alone) : [last, ...(got.length ? [plain(SEP, INK3), ...factParts(got)] : []), ...full.flatMap((p) => [plain(SEP, INK3), p])])
+  } else if (nearlyFull) words(fs2, [plain('Chat nearly full')])
+
+  // ---- line 1, its chips and the lines, as one block in the middle of the strip
+  const barH = 6
+  const gaps = rows.map((r) => r.size * 1.62)
+  const block = fs1 * 0.72 + gaps.reduce((a, g) => a + g, 0) + (barTasks ? barH + 9 : 0)
+  const y1 = Math.round((H - block) / 2 + fs1 * 0.72)
+  const titleT = fit(title, fs1, true, x1Top - x0)
+  const timerRoom = clock ? Math.max(timerWidth(clock.at, fs1), clock.down ? 0 : 4 * 0.539 * fs1 + 0.217 * fs1) : 0
+  const clockGap = clock ? textWidth(clock.down ? ' ' : SEP, fs1) : 0
+  const head: Part[] = [{ t: titleT, fill: INK, b: 'b' }]
+  // a second word that would be cut is left out: the state itself always reads whole
+  if (detail && partsWidth([...head, plain(SEP + detail)], fs1) <= x1Top - x0) head.push({ t: SEP, fill: INK3 }, plain(detail))
+  const line1 = runs(head, x0, y1, fs1, x1Top - x0)
+  body += line1.svg
+  let used = line1.w
+  if (clock) {
+    if (!clock.down) body += `<text x="${n2(x0 + used)}" y="${y1}" font-size="${fs1}" fill="${INK3}">${SEP}</text>`
+    const t = timer(x0 + used + clockGap, y1, fs1, clock.at, clock.down ? INK : INK2, clock.down)
+    body += t.svg
     css += t.css
-    used += sepW1 + timerW
-  } else {
-    line1 += '</text>'
+    used += clockGap + timerRoom
   }
-  const textEnd = x0 + used
-  if (used > 0) boxes.push({ kind: 'text', x0, y0: y1 - fs1 * 0.75, x1: textEnd, y1: y1 + fs1 * 0.25 })
-  if (chips.length) boxes.push({ kind: 'chip', x0: right + 10, y0: y1 - fs1 * 0.33 - 13, x1: x1, y1: y1 - fs1 * 0.33 + 13 })
+  boxes.push({ kind: 'text', x0, y0: y1 - fs1 * 0.75, x1: x0 + used, y1: y1 + fs1 * 0.25 })
 
-  // ---- idle: one quiet line, the crab awake at the right (asleep only when dozing)
-  if (idle) {
-    const cx = Math.max(textEnd + CLEAR, right - reach)
-    // the standing crab (stopped) sits a little lower so its sign clears the top edge
-    const cy = H - M - (stopped ? 4 : 6) - 8 * p
-    boxes.push(crabBox(pose, cx, cy, p, false))
-    body += line1 + chipSvg + `<g transform="translate(${n2(cx)},${n2(cy)})">${crab(pose, CRAB_ORANGE, p, null, false)}</g>`
-    return { svg: doc(W, H, defs, css, body), alt, height: H }
+  // a long clock beside the chats wins the room; the alt text still names them
+  if (row?.w && x0 + used + 2 < x1Top + 8) {
+    const mid = beside ? Math.max(M + 15.5, y1 - fs1 * 0.33) : H / 2
+    body += `<g class="chats" transform="translate(0,${n2(mid)})">${row.svg}</g>`
+    boxes.push({ kind: 'chats', x0: W - M - (wide ? 14 : 8) - row.w, y0: mid - row.h / 2, x1: W - M - 6, y1: mid + row.h / 2 })
   }
 
-  // ---- bar: one segment per task (or per step), or one bar with ticks past 12
-  const barW = x1 - x0
-  let segs: Seg[] = []
-  let continuous: { frac: number; act: [number, number] | null; n: number } | null = null
-  // No task list: the crab stands at the furthest step reached, so a Read after a Run does not send it back.
-  const reached = step ? [...steps, step] : steps
-  const far = reached.length ? STEPS[Math.max(...reached.map((s) => STEPS.indexOf(s)))] ?? null : null
-  // Done with no task list: one solid bar, the crab resting at its end (no empty, unlabelled piece).
-  const solidDone = phase === 'done' && !tasks
-  // Nothing to count yet (thinking or waiting with no task list, or an error
-  // before the first step): one quiet track with a soft tip at the furthest
-  // step. Five empty pieces looked like a loader that broke.
-  const quietTrack = !tasks && (phase === 'thinking' || phase === 'waiting' || (phase === 'error' && !reached.length))
-  if (quietTrack) {
-    // drawn below, in one piece
-  } else if (tasks && tasks.length > 12) {
-    const n = tasks.length
-    const done = tasks.filter((t) => t.status === 'completed').length
-    const ip = tasks.some((t) => t.status === 'in_progress')
-    continuous = { frac: done / n, act: ip && done < n && phase !== 'done' ? [done / n, (done + 1) / n] : null, n }
-  } else {
-    const states: Seg['s'][] = tasks
-      ? tasks.map((t) => (t.status === 'completed' ? 'done' : t.status === 'in_progress' && phase !== 'done' ? 'active' : 'todo'))
-      : STEPS.map((s) => {
-        if (phase === 'done') return steps.includes(s) || s === 'reply' || s === 'think' ? 'done' : 'todo'
-        if (s === far && phase !== 'error') return 'active'
-        return steps.includes(s) || s === step ? 'done' : 'todo'
-      })
-    const n = states.length
-    const gap = n > 8 ? 2 : 3
-    const w = (barW - gap * (n - 1)) / n
-    segs = states.map((s, i) => ({ x: x0 + i * (w + gap), w, s }))
-  }
-  defs += `<linearGradient id="gfill" gradientUnits="userSpaceOnUse" x1="${x0}" y1="0" x2="${x1}" y2="0"><stop offset="0" stop-color="${col}"/><stop offset="1" stop-color="${lighten(col, 0.38)}"/></linearGradient>` +
-    `<linearGradient id="shine" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ffffff" stop-opacity="0"/><stop offset=".5" stop-color="#ffffff" stop-opacity=".6"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>`
-  const rr = barH / 2
-  const mid = barY + barH / 2
-  const filled: [number, number][] = [] // the finished parts, for the gloss, the stars and the Done sweep
-  const halo = (x: number, r: number): string => `<circle cx="${n2(x)}" cy="${n2(mid)}" r="${n2(r)}" fill="url(#tipglow)"/>`
-  if (phase !== 'done') {
-    const g = lighten(col, 0.5)
-    defs += `<radialGradient id="tipglow"><stop offset="0" stop-color="${g}" stop-opacity=".85"/><stop offset=".45" stop-color="${g}" stop-opacity=".3"/><stop offset="1" stop-color="${g}" stop-opacity="0"/></radialGradient>`
-  }
-  let bar = ''
-  let lead = x0
-  let active: { x: number; w: number } | null = null
-  const flagAt: number[] = []
-  if (quietTrack) {
-    const w = (barW - 12) / 5
-    const tx = x0 + Math.max(0, far ? STEPS.indexOf(far) : 0) * (w + 3) + Math.max(barH, w * 0.55) - rr
-    defs += `<linearGradient id="gsoft" gradientUnits="userSpaceOnUse" x1="${x0}" y1="0" x2="${n2(tx + rr)}" y2="0"><stop offset="0" stop-color="${col}" stop-opacity=".12"/><stop offset="1" stop-color="${lighten(col, 0.2)}" stop-opacity=".9"/></linearGradient>`
-    bar += `<rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}" fill="#ffffff" fill-opacity="${EMPTY}"/>` +
-      `<rect x="${x0}" y="${barY}" width="${n2(tx + rr - x0)}" height="${barH}" rx="${rr}" fill="url(#gsoft)"/>` +
-      halo(tx, rr + 7) + `<circle cx="${n2(tx)}" cy="${n2(mid)}" r="${n2(rr - 1)}" fill="${lighten(col, 0.6)}"/>`
-    lead = tx
-  } else if (solidDone) {
-    filled.push([x0, x1])
-    bar += `<rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}" fill="url(#gfill)"/>`
-    lead = x1
-  } else if (continuous) {
-    const fw = barW * continuous.frac
-    bar += `<rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}" fill="#ffffff" fill-opacity="${EMPTY}"/>`
-    defs += `<clipPath id="barclip"><rect x="${x0}" y="${barY}" width="${n2(barW)}" height="${barH}" rx="${rr}"/></clipPath>`
-    let inner = fw > 0 ? `<rect x="${x0}" y="${barY}" width="${n2(fw)}" height="${barH}" fill="url(#gfill)"/>` : ''
-    if (continuous.act) {
-      active = { x: x0 + barW * continuous.act[0], w: barW * (continuous.act[1] - continuous.act[0]) }
-    }
-    for (let i = 1; i < continuous.n; i++) {
-      const tx = x0 + (barW * i) / continuous.n
-      inner += `<rect x="${n2(tx - 0.5)}" y="${barY}" width="1" height="${barH}" fill="${GLASS}" fill-opacity=".55"/>`
-    }
-    bar += `<g clip-path="url(#barclip)">${inner}</g>`
-    lead = x0 + fw
-    if (fw > 0) { flagAt.push(x0 + fw); filled.push([x0, x0 + fw]) }
-  } else {
-    for (const s of segs) {
-      const r = Math.min(rr, s.w / 2)
-      const box = `x="${n2(s.x)}" y="${barY}" width="${n2(s.w)}" height="${barH}" rx="${n2(r)}"`
-      if (s.s === 'done') {
-        bar += `<rect ${box} fill="url(#gfill)"/>`
-        flagAt.push(s.x + s.w)
-        filled.push([s.x, s.x + s.w])
-        lead = s.x + s.w
-      } else if (s.s === 'active') {
-        bar += `<rect ${box} fill="#ffffff" fill-opacity="${EMPTY}"/>`
-        if (!active) active = { x: s.x, w: s.w }
-      } else {
-        bar += `<rect ${box} fill="#ffffff" fill-opacity="${EMPTY}"/>`
-      }
-    }
-  }
-  // Depth on the finished parts: light along the top like a glass tube, and faint stars inside.
-  if (filled.length) {
-    defs += '<linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".34"/><stop offset=".5" stop-color="#ffffff" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity=".14"/></linearGradient>'
-    for (const [a, b] of filled) bar += `<rect x="${n2(a)}" y="${barY}" width="${n2(b - a)}" height="${barH}" rx="${n2(Math.min(rr, (b - a) / 2))}" fill="url(#gloss)"/>`
-    if (phase !== 'error') bar += barStars(filled, x0, barY, barH) // no decoration on bad news
-  }
-  if (active) {
-    // "You are here": a comet. A soft tail over the first 55% of the current
-    // task (not a measured amount: it only marks the place), ending in a
-    // bright head where the crab stands.
-    const fw = Math.max(barH, active.w * 0.55)
-    const tipX = active.x + fw - rr
-    defs += `<linearGradient id="gact" gradientUnits="userSpaceOnUse" x1="${n2(active.x)}" y1="0" x2="${n2(active.x + fw)}" y2="0"><stop offset="0" stop-color="${col}" stop-opacity=".3"/><stop offset=".6" stop-color="${lighten(col, 0.1)}"/><stop offset="1" stop-color="${lighten(col, 0.6)}"/></linearGradient>`
-    bar += `<rect x="${n2(active.x)}" y="${barY}" width="${n2(fw)}" height="${barH}" rx="${n2(Math.min(rr, fw / 2))}" fill="url(#gact)"/>`
-    if (phase === 'working') {
-      const sw = Math.max(18, fw * 0.6)
-      defs += `<clipPath id="actclip"><rect x="${n2(active.x)}" y="${barY}" width="${n2(fw)}" height="${barH}" rx="${n2(Math.min(rr, fw / 2))}"/></clipPath>`
-      css += `.shim{animation:shim 1.8s linear ${phaseAt(elapsed, 1.8)} infinite}@keyframes shim{0%{opacity:0;transform:translateX(${n2(-sw)}px)}60%{opacity:1}100%{opacity:1;transform:translateX(${n2(fw)}px)}}`
-      bar += `<g clip-path="url(#actclip)"><rect class="shim" x="${n2(active.x)}" y="${barY}" width="${n2(sw)}" height="${barH}" fill="url(#shine)" transform="translate(${n2((fw - sw) / 2)},0)"/></g>`
-    }
-    bar += halo(tipX, rr + 9)
-    if (phase === 'working') {
-      // three star sparks drift off the head, over the empty track only (never
-      // up to the words); same 1.8 s beat as the light in the tail
-      const run = Math.min(34, x1 - tipX - rr - 4)
-      if (run > 8) {
-        const star = lighten(col, 0.75)
-        const S3: [number, number, number][] = [[1, -0.3, 3.6], [0.72, 0.34, 2.8], [0.88, 0.02, 3.1]]
-        S3.forEach(([far3, up, r], i) => {
-          css += `.sp${i}{animation:sp${i} 1.8s ease-out ${phaseAt(elapsed, 1.8, i * 0.6)} infinite}` +
-            `@keyframes sp${i}{0%{opacity:0;transform:translate(0,0) scale(.5)}20%{opacity:1;transform:translate(${n2(run * far3 * 0.35)}px,${n2(barH * up * 0.5)}px) scale(1)}100%{opacity:0;transform:translate(${n2(run * far3)}px,${n2(barH * up)}px) scale(.3)}}`
-          bar += `<g transform="translate(${n2(tipX + rr)},${n2(mid)})"><path class="sp${i}" d="${sparkStar(r)}" fill="${star}" opacity="0"/></g>`
-        })
-      }
-    }
-    bar += `<circle cx="${n2(tipX)}" cy="${n2(mid)}" r="${n2(rr + 1)}" fill="${lighten(col, 0.6)}"/>` +
-      `<circle cx="${n2(tipX)}" cy="${n2(mid)}" r="${n2(rr * 0.55)}" fill="#ffffff"/>`
-    lead = tipX
+  // chips at the right of line 1, the most useful first; one that does not fit is left out
+  const limit = mm.limit && num(mm.limit.pct) >= 75 ? { pct: Math.round(clamp(num(mm.limit.pct), 0, 100)), resets: clean(mm.limit.resets, 24) } : null
+  const usage = limit ? `Usage ${limit.pct}%` : ''
+  const usageLong = limit?.resets ? `${usage} · resets ${limit.resets}` : usage
+  const helperChip = running > 0 ? plural(running, 'helper', 'helpers') : helpersTotal > 0 && !idle ? `${plural(helpersTotal, 'helper', 'helpers')} done` : ''
+  const crabIcon = crab('ready', CRAB, 0, 0, 1.5)
+  const chips: [string[], string, number][] = []
+  if (usage) chips.push([[usageLong, usage], '', 0])
+  if (helperChip) chips.push([[helperChip], crabIcon, 18])
+  // off unless asked for: the sky already shows how full the chat is
+  if (pct != null && mm.chatChip === true) chips.push([[`Chat ${pct}% full`], weatherIcon(pct), 12])
+  let right = x1Top
+  const chipY = Math.max(M + 13, y1 - fs1 * 0.33)
+  for (const [labels, icon, iconW] of chips) {
+    const label = labels.find((t) => chipWidth(t, iconW) <= right - x0 - used - 12)
+    if (!label) continue
+    const made = chip(right, chipY, label, 13.5, icon, iconW)
+    body += made
+    boxes.push({ kind: 'chip', x0: right - chipWidth(label, iconW), y0: chipY - 12, x1: right, y1: chipY + 12 })
+    right -= chipWidth(label, iconW) + 6
   }
 
-  // ---- crab on the leading edge, never over text
-  const crabW = 12 * p
-  // clear of the words on the left, of the chips (or the strip's edge) on the right
-  const lo = textEnd + CLEAR + (swaying ? 2 : 0) // the sway's 2 px stays outside the 12 px gap
-  const hi = right - reach
-  let cx = lead - crabW / 2
-  cx = clamp(cx, x0 - 2, x1 - crabW + 2)
-  cx = clamp(cx, lo, Math.max(lo, hi))
-  // feet on the bar's top edge: the crab stands on it, never over it
-  const cy = barY - 8 * p
-  const cb = crabBox(pose, cx, cy, p, swaying)
-  boxes.push(cb, { kind: 'bar', x0, y0: barY, x1, y1: barY + barH })
-  // a small flag planted at each finished segment's end (kept short, clear of
-  // line 1); none under the crab: where it stands already marks the place
-  let flags = ''
-  for (const fx of flagAt) {
-    if (fx + 3.8 > cb.x0 - 3 && fx - 1.6 < cb.x1 + 3) continue
-    flags += `<rect x="${n2(fx - 1.6)}" y="${n2(barY - 6.5)}" width="1.2" height="7" fill="${INK2}" fill-opacity=".85"/>` +
-      `<path d="M${n2(fx - 0.6)} ${n2(barY - 6.5)}l4.4 1.8l-4.4 1.8z" fill="${lighten(col, 0.35)}"/>`
-    boxes.push({ kind: 'flag', x0: fx - 1.6, y0: barY - 6.5, x1: fx + 3.8, y1: barY + 0.5 })
-  }
-  // The Done hop and confetti play once, as the turn ends. A later redraw
-  // (a helper finishing, say) draws the still, crowned crab instead.
-  const lastMs = mm.lastTurnMs
-  const doneAge = phase === 'done' && typeof start === 'number' && Number.isFinite(start) && lastMs != null && Number.isFinite(lastMs)
-    ? (num(mm.now) - (start + lastMs)) / 1000
-    : Infinity
-  const party = doneAge > -1 && doneAge < 1.6
-  const crabSvg = `<g transform="translate(${n2(cx)},${n2(cy)})">${crab(pose, CRAB_ORANGE, p, null, phase === 'working' || phase === 'thinking' || party)}</g>`
-  // Done: a gold star behind the crown. As the turn ends, one light sweeps the
-  // bar (0.6 s) and the star bursts at the top of the hop; the soft glow stays.
-  let crownStar = ''
-  if (phase === 'done') {
-    defs += '<radialGradient id="crownglow"><stop offset="0" stop-color="#F6CB4C" stop-opacity=".5"/><stop offset="1" stop-color="#F6CB4C" stop-opacity="0"/></radialGradient>'
-    let burst = ''
-    if (party) {
-      const age = Math.max(0, doneAge)
-      const sw = Math.max(56, barW * 0.2)
-      defs += `<clipPath id="doneclip">${filled.map(([a, b]) => `<rect x="${n2(a)}" y="${barY}" width="${n2(b - a)}" height="${barH}" rx="${n2(Math.min(rr, (b - a) / 2))}"/>`).join('')}</clipPath>`
-      css += `.sweep{animation:sweep .6s cubic-bezier(.4,0,.3,1) -${n2(age)}s 1 both}@keyframes sweep{0%{opacity:1;transform:translateX(${n2(-sw)}px)}100%{opacity:1;transform:translateX(${n2(barW)}px)}}` +
-        `.burst{animation:burst .9s cubic-bezier(.2,.7,.3,1) ${n2(0.25 - age)}s 1 both}@keyframes burst{0%{opacity:0;transform:scale(.3)}35%{opacity:1;transform:scale(1.08)}55%{opacity:1;transform:scale(1)}100%{opacity:0;transform:scale(1)}}`
-      bar += `<g clip-path="url(#doneclip)"><rect class="sweep" x="${x0}" y="${barY}" width="${n2(sw)}" height="${barH}" fill="url(#shine)" opacity="0"/></g>`
-      let rays = ''
-      for (let i = 0; i < 12; i++) {
-        const a = (Math.PI * i) / 6
-        const [r0, r1] = [3.2 * p, (i % 2 ? 3.8 : 4.4) * p]
-        rays += `M${n2(Math.cos(a) * r0)} ${n2(Math.sin(a) * r0)}L${n2(Math.cos(a) * r1)} ${n2(Math.sin(a) * r1)}`
-      }
-      burst = `<path class="burst" d="${rays}" stroke="#FFE08A" stroke-width="${n2(p * 0.45)}" stroke-linecap="round" fill="none" opacity="0"/>`
-    }
-    crownStar = `<g transform="translate(${n2(cx + 6 * p)},${n2(cy + p)})"><circle r="${n2(4.6 * p)}" fill="url(#crownglow)"/>${burst}</g>`
-  }
-  if (party) css += confettiCss(Math.max(0, doneAge)) + `.hop{animation-delay:-${n2(Math.max(0, doneAge))}s}`
-
-  // ---- line 2
-  let line2 = ''
-  let right2 = x1
-  let clock2 = ''
-  if (phase === 'waiting') {
-    // the clock on the right: the turn's time as before, or the wait's own
-    // ("waiting 0:45", ticking), still after a minute ("waiting since 14:02")
-    const lead2 = waitStart != null && !waitLong ? 'waiting ' : ''
-    const tw = waitLong ? textWidth(waitWords, fs2) : textWidth(lead2, fs2) + timerWidth(waitStart != null ? waitS : elapsed, fs2)
-    if (waitLong) {
-      clock2 = `<text x="${n2(x1)}" y="${y2}" font-size="${fs2}" text-anchor="end" fill="${INK3}">${esc(waitWords)}</text>`
-    } else {
-      const t2 = timer(x1 - tw + textWidth(lead2, fs2), y2, fs2, waitStart != null ? waitS : elapsed, INK3)
-      clock2 = (lead2 ? `<text x="${n2(x1 - tw)}" y="${y2}" font-size="${fs2}" fill="${INK3}">waiting</text>` : '') + t2.svg
-      css += t2.css
-    }
-    right2 = x1 - tw - 10
-    // the whole question comes first: when it does not fit beside the clock, the clock gives way (the alt keeps it)
-    if (twoLine && textWidth(question, fs2, true) > right2 - x0) {
-      clock2 = ''
-      right2 = x1
-    }
-    line2 += clock2
-  }
-  if (stepError) {
-    // calm: a small amber bent arrow and grey words (red is for a turn that ended badly)
-    const sp = 1.4
-    line2 += snagMark(x0, y2 - fs2 * 0.36 - 4 * sp, sp) +
-      `<text x="${n2(x0 + 10 * sp + 7)}" y="${y2}" font-size="${fs2}" fill="${INK2}">${esc(fit(stepError, fs2, false, right2 - x0 - 10 * sp - 7))}</text>`
-  } else if (errorLine2) {
-    line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" fill="${lighten(STATE_COLOURS.error, 0.55)}">${esc(fit(errorLine2, fs2, false, x1 - x0))}</text>`
-  } else if (twoLine) {
-    // the question itself, whole when it fits, bold
-    line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" class="b" fill="${INK}">${esc(fit(question, fs2, true, right2 - x0))}</text>`
-  } else if (askLine) {
-    // where to answer, beside the running timer
-    line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" class="s6" fill="${INK}">${esc(fit(askLine, fs2, true, right2 - x0))}</text>`
-  } else if (narr) {
-    line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" fill="${INK2}">${esc(fit(narr, fs2, false, right2 - x0))}</text>`
-  } else if (filesLine) {
-    line2 += receiptLine(fileList ?? [], files, x0, y2, fs2, x1 - x0, nearlyFull && !tailT ? 'chat nearly full' : '')
-  } else if (tasks) {
-    const [a, b] = taskLine(tasks, phase)
-    const aT = fit(a, fs2, true, right2 - x0)
-    // wide strips also say what comes next, on the right, when there is room
-    const ip = tasks.findIndex((t) => t.status === 'in_progress')
-    const nextTask = ip >= 0 ? tasks.slice(ip + 1).find((t) => t.status === 'pending') : undefined
-    let nextSvg = ''
-    if (wide && nextTask && phase !== 'done' && phase !== 'waiting') {
-      const want = `Next: ${nextTask.label}`
-      const lineW = textWidth(a, fs2, true) + (b ? textWidth(sep + b, fs2) : 0)
-      const room = right2 - x0 - lineW - 32
-      const nT = room > 120 ? fit(want, fs2, false, Math.min(room, 320)) : ''
-      if (nT) {
-        nextSvg = `<text x="${x1}" y="${y2}" font-size="${fs2}" text-anchor="end" fill="${INK4}">${esc(nT)}</text>`
-        right2 = x1 - textWidth(nT, fs2) - 24
-      }
-    }
-    let s = `<text x="${x0}" y="${y2}" font-size="${fs2}"><tspan class="s6" fill="${INK}">${esc(aT)}</tspan>`
-    if (b && aT === a) {
-      const room = right2 - x0 - textWidth(a, fs2, true) - textWidth(sep, fs2)
-      const bT = fit(b, fs2, false, room)
-      if (bT) s += `<tspan fill="${INK3}">${esc(sep)}</tspan><tspan fill="${INK2}">${esc(bT)}</tspan>`
-    }
-    line2 += s + '</text>' + nextSvg
-  } else if (phase !== 'working') {
-    // over, or waiting: a quiet recap of the steps it really took
-    const got = STEPS.filter((s) => reached.includes(s) || (phase === 'done' && (s === 'think' || s === 'reply'))).map((s) => STEP_LABEL[s])
-    if (got.length) line2 += `<text x="${x0}" y="${y2}" font-size="${fs2}" fill="${INK3}">${esc(got.join(' → '))}</text>`
-  } else {
-    const segW = segs[0]?.w ?? 0
-    const colourOf = (st: Step): [string, string] => {
-      const seg = segs[STEPS.indexOf(st)]
-      if (seg && seg.s === 'active') return [lighten(col, 0.35), 'b']
-      if (seg && seg.s === 'done') return [INK2, 's6']
-      return [INK4, '']
-    }
-    if (segW >= 62) {
-      // each label under its own segment, arrows in the gaps
-      segs.forEach((sg, i) => {
-        const st = STEPS[i] ?? 'think'
-        const [c, cls] = colourOf(st)
-        line2 += `<text x="${n2(sg.x + sg.w / 2)}" y="${y2}" font-size="${fs2}" text-anchor="middle" fill="${c}"${cls ? ` class="${cls}"` : ''}>${STEP_LABEL[st]}</text>`
-        if (i > 0) line2 += `<text x="${n2(sg.x - 1.5)}" y="${y2}" font-size="${fs2}" text-anchor="middle" fill="${INK4}">→</text>`
-      })
-    } else {
-      let s = `<text x="${x0}" y="${y2}" font-size="${fs2}">`
-      STEPS.forEach((st, i) => {
-        const [c, cls] = colourOf(st)
-        if (i > 0) s += `<tspan fill="${INK4}"> → </tspan>`
-        s += `<tspan fill="${c}"${cls ? ` class="${cls}"` : ''}>${STEP_LABEL[st]}</tspan>`
-      })
-      line2 += s + '</text>'
-    }
+  let y = y1
+  rows.forEach((r, i) => {
+    y += gaps[i] ?? 0
+    body += r.draw(x0, Math.round(y), max)
+    boxes.push({ kind: 'text', x0, y0: y - r.size * 0.75, x1, y1: y + r.size * 0.25 })
+  })
+  if (barTasks) {
+    body += taskBar(barTasks, phase, x0, Math.round(y) + 9, max, barH, col)
+    boxes.push({ kind: 'bar', x0, y0: Math.round(y) + 9, x1, y1: Math.round(y) + 9 + barH })
   }
 
-  body += line1 + chipSvg + bar + flags + crownStar + crabSvg + line2
+  // ---- alt (full words, not cut)
+  const clockAlt = !clock ? '' : clock.down ? ` in ${fmtClock(clock.at * 1000)}` : `, ${fmtClock(clock.at * 1000)} so far`
+  const alts: string[] = []
+  if (stopped) alts.push('Stopped, as you asked', 'Nothing is lost', 'Say what to do next')
+  else if (phase === 'waiting') {
+    const asks = waitingText || question
+    alts.push(`Needs you · ${planReady ? 'plan is ready. ' : ''}${asks}${/[?.!:…]$/.test(asks) ? '' : '.'}${askWhere ? ` ${askWhere.charAt(0).toUpperCase()}${askWhere.slice(1)},` : ''} ${(waitLong ? waitWords : `${waitWords} ${fmtClock(waitS * 1000)}`).toLowerCase()}`)
+  } else if (phase === 'done' && !loopWaits) alts.push(`Done${lastTook != null ? ` · took ${fmtClock(lastTook)}` : ''}`)
+  else if (phase === 'error') alts.push(`${title} · ${clean(mm.errorText, 200) || 'The turn ended early'}`)
+  else alts.push(`${title}${detail ? ` · ${detail}` : ''}${clockAlt}`)
+  if (busy) alts.push([alarm, stepError, alarm && quiet >= 3 && repeats < 3 ? `still ${lowerNow}` : nowText].filter(Boolean).join('. '))
+  if (idle && !stopped && lastTook != null && !loop && !recap) alts.push(`Last reply took ${fmtClock(lastTook)}`)
+  if (factAlt && !stopped) alts.push(factAlt)
+  if (phase === 'done' && fileList?.length) alts.push(`Changed ${fileList.join(', ')}${files > fileList.length ? ` and ${files - fileList.length} more` : ''}`)
+  if (tasks && !idle) { const [a, b] = taskLine(tasks, phase); alts.push(b ? `${a}: ${b}` : a) }
+  if (loop?.rounds.length) { const [a, b] = roundWords(loop); alts.push(`${a}: ${b}`) }
+  if (loop && loop.failedInRow >= 3) alts.push(`${loop.failedInRow} rounds failed in a row`)
+  if (recap) alts.push(`You asked: ${clean(recap.asked, 200)}`, ...(count(recap.changed) ? [`Changed ${plural(count(recap.changed), 'file', 'files')}`] : []), ...(recap.next ? [`Next: ${clean(recap.next, 200)}`] : []))
+  if (running > 0) alts.push(`${plural(running, 'helper', 'helpers')} working`)
+  else if (helperChip && !stopped) alts.push(`${plural(helpersTotal, 'helper', 'helpers')} finished`)
+  if (pct != null) alts.push(`Chat ${pct}% full`)
+  if (usage) alts.push(usageLong)
+  if (chats.length) alts.push(`Other chats: ${chats.map((c) => `${c.title}, ${POSES[c.pose].says}`).join('; ')}${more ? `; and ${more} more` : ''}`)
+  const alt = clean(`Claude status: ${alts.map((a) => a.replace(/\.$/, '')).join('. ')}.`, 700)
+
   return { svg: doc(W, H, defs, css, body), alt, height: H }
+}
+
+/** "Changed a.js, b.js +3" without the first word: as many names as fit. */
+function nameLine(names: string[], total: number, size: number, max: number): string {
+  const more = (k: number): string => (total > k ? ` +${total - k}` : '')
+  for (let k = names.length; k >= 1; k--) {
+    const s = names.slice(0, k).join(', ') + more(k)
+    if (textWidth(s, size) <= max) return s
+  }
+  return fit(names[0] ?? '', size, false, max - textWidth(more(1), size)) + more(1)
 }
 
 // ---------------------------------------------------------------- helper cards
@@ -1337,16 +1172,14 @@ function badge(cx: number, cy: number, st: HelperStatus, r = 7.5, draws = false)
   return `<circle cx="${n2(cx)}" cy="${n2(cy)}" r="${n2(r)}" fill="${fill}" stroke="${GLASS}" stroke-width="2"/>` + mark
 }
 
-/**
- * One helper's card. A running card is a still picture: the crab stands, the
- * bar is a short pill and a dotted rest ("not finished"), and the clock is
- * plain text that the pane's 2 s refresh moves. `moving: true` draws the
- * older moving card (bobbing crab, gliding pill, ticking clock), kept as an
- * alternative for the gallery.
- */
-export function helperCardSvg(x: Helper, o: { width: number; now: number; moving?: boolean }): Out {
+/** What a helper's crab does, by role; how it ended replaces that. */
+const ROLE_POSE: Record<Role, Pose> = { explorer: 'search', reviewer: 'read', tester: 'type', developer: 'hammer', designer: 'hammer', planner: 'think', general: 'think' }
+const END_POSE: Record<Exclude<HelperStatus, 'running'>, Pose> = { done: 'cheer', failed: 'slump', stopped: 'stopped' }
+
+/** One helper's card: a still picture. Its clock is plain text that the pane's refresh moves. */
+export function helperCardSvg(x: Helper, o: { width: number; now: number }): Out {
   const W = clampW(o?.width)
-  const H = 100
+  const H = 88
   const hx = (x ?? {}) as Partial<Helper>
   const role = roleOf(hx.role)
   const st = statusOf(hx.status)
@@ -1367,44 +1200,34 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
   const samples = Array.isArray(hx.samples) ? hx.samples.map((s) => num(s)) : []
   // what the helper found (done: "Found: ..."; failed or stopped: as given, "Stopped early")
   const found = st === 'running' ? '' : clean(hx.found, 300)
-  const moving = o?.moving === true && st === 'running' && !waiting
 
   // The tick draws itself once, as the helper finishes. A card drawn later is a still picture.
   const tickAge = st === 'done' && hx.endedAt != null ? (now - endAt) / 1000 : Infinity
   const ticking = tickAge >= 0 && tickAge < 0.7
 
   const M = 4
-  const p = 3
-  const ax = 18
-  const tx = ax + 12 * p + 18
+  const u = 2.8
+  const ax = 26
+  const tx = 96
   const xr = W - M - 14
   const y1 = 29
   const y2 = 52
   const y3 = 73
-  const barY = 84
   const fs = 16
   const fs2 = 14.5
-  const good = st === 'done' ? STATE_COLOURS.done : rc
 
-  let defs = glassDefs(stCol) +
+  const defs = glassDefs(stCol) +
     `<linearGradient id="spark" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${rc}" stop-opacity=".35"/><stop offset="1" stop-color="${rc}" stop-opacity="0"/></linearGradient>` +
-    `<radialGradient id="avatar"><stop offset="0" stop-color="${rc}" stop-opacity=".34"/><stop offset=".6" stop-color="${rc}" stop-opacity=".14"/><stop offset="1" stop-color="${rc}" stop-opacity="0"/></radialGradient>` +
-    // running: a comet's tail, faint at the back; done: solid from end to end
-    `<linearGradient id="hbar" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${darken(good, 0.1)}"${st === 'running' ? ' stop-opacity=".25"' : ''}/><stop offset="1" stop-color="${lighten(good, 0.25)}"/></linearGradient>` +
-    `<linearGradient id="shine" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ffffff" stop-opacity="0"/><stop offset=".5" stop-color="#ffffff" stop-opacity=".55"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>`
-  let css = crabCss(1.2, elapsed)
-  let body = glass(M, M, W - 2 * M, H - 2 * M, stCol, 'glow', st === 'running' ? 0.35 : 0.5)
+    `<radialGradient id="avatar"><stop offset="0" stop-color="${rc}" stop-opacity=".34"/><stop offset=".6" stop-color="${rc}" stop-opacity=".14"/><stop offset="1" stop-color="${rc}" stop-opacity="0"/></radialGradient>`
+  let css = ''
+  let body = glass(M, M, W - 2 * M, H - 2 * M, stCol, st === 'running' ? 0.35 : 0.5)
 
-  // avatar: soft halo, costume crab, status badge
-  const crabTop = 36
-  body += `<circle cx="${n2(ax + 6 * p)}" cy="${n2(crabTop + 2.5 * p)}" r="27" fill="url(#avatar)"/>`
-  const pose: Pose = st === 'running' ? 'working' : st === 'done' ? 'done' : st === 'failed' ? 'sad' : 'asleep'
-  // Card crabs do not walk (several cards at once would be a lot of motion):
-  // a running one stands and bobs slowly; a finished one is still.
-  const still = crab(pose, rc, p, role === 'general' ? null : role, false, false)
-  body += `<g transform="translate(${ax},${crabTop})">${moving ? `<g class="bob">${still}</g>` : still}</g>`
-  // the badge sits on the halo's lower right, off the crab and clear of the text
-  body += waiting ? needsBadge(ax + 12 * p + 6, crabTop + 8 * p - 2, 7) : badge(ax + 12 * p + 6, crabTop + 8 * p - 2, st, 7, ticking)
+  // avatar: soft halo, the crab in its role's colour, status badge
+  const crabTop = M + 6 + REACH.top * u + 12
+  body += `<circle cx="${n2(ax + 6 * u)}" cy="${n2(crabTop + 3 * u)}" r="30" fill="url(#avatar)"/>`
+  const pose: Pose = waiting ? 'wave' : st === 'running' ? ROLE_POSE[role] : END_POSE[st]
+  body += crab(pose, crabPalette(rc), ax, crabTop, u)
+  if (st !== 'running') body += badge(ax + 16 * u, crabTop + 8 * u - 2, st, 7, ticking)
   if (ticking) css += `.tick{animation:tick .4s cubic-bezier(.3,.7,.4,1) ${n2(0.2 - tickAge)}s 1 both}@keyframes tick{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}`
 
   // line 1: title
@@ -1467,17 +1290,10 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
     cx2 += bw + 10
   }
   if (st === 'running') {
-    if (moving) {
-      const t = timer(cx2, y2, fs2, elapsed, '#DADDE3')
-      body += t.svg
-      css += t.css
-      cx2 += t.width
-    } else {
-      // plain text: the pane redraws it (the one-second tick) while a helper runs
-      const c = fmtClock(elapsed * 1000)
-      body += `<text x="${n2(cx2)}" y="${y2}" font-size="${fs2}" fill="#DADDE3">${c}</text>`
-      cx2 += textWidth(c, fs2)
-    }
+    // plain text: the pane redraws it (the one-second tick) while a helper runs
+    const c = fmtClock(elapsed * 1000)
+    body += `<text x="${n2(cx2)}" y="${y2}" font-size="${fs2}" fill="#DADDE3">${c}</text>`
+    cx2 += textWidth(c, fs2)
     if (activity) {
       const a = fit(activity, fs2, false, xr - cx2 - textWidth(sep, fs2))
       if (a) body += `<text x="${n2(cx2)}" y="${y2}" font-size="${fs2}" fill="${INK3}">${esc(sep + a)}</text>`
@@ -1493,41 +1309,6 @@ export function helperCardSvg(x: Helper, o: { width: number; now: number; moving
   body += `<text x="${tx}" y="${y3}" font-size="${fs2}" fill="${INK3}">${esc(fit(tok, fs2, false, sx - 10 - tx))}</text>`
   // kept below line 2's descenders so a long activity never touches it
   body += sparkline(sx, y3 - 13, sw, 16, samples, rc)
-  }
-
-  // Bar, told apart by shape as well as colour: running = a short solid pill
-  // and a dotted rest in the crab's colour ("not finished yet", no made-up
-  // amount; the moving card lets the pill glide to and fro instead);
-  // done = full and solid green; failed = full but dashed red; stopped = a
-  // dotted grey line.
-  const bx = ax
-  const bw = xr - ax
-  const bh = 5
-  const mid = barY + bh / 2
-  if (waiting) {
-    // waiting: the same short pill and dotted rest, all in Needs-you amber, still
-    const pw = Math.round(bw * 0.28)
-    body += `<rect x="${bx}" y="${barY}" width="${pw}" height="${bh}" rx="2.5" fill="${NEEDS_YOU}"/>` +
-      `<path d="M${n2(bx + pw + 6)} ${n2(mid)}H${n2(bx + bw)}" stroke="${NEEDS_YOU}" stroke-opacity=".45" stroke-width="3" stroke-linecap="round" stroke-dasharray="0 5" fill="none"/>`
-  } else if (st === 'running' && !moving) {
-    const pw = Math.round(bw * 0.28)
-    defs += `<radialGradient id="hhead"><stop offset="0" stop-color="${lighten(rc, 0.4)}" stop-opacity=".8"/><stop offset="1" stop-color="${rc}" stop-opacity="0"/></radialGradient>`
-    body += `<rect x="${bx}" y="${barY}" width="${pw}" height="${bh}" rx="2.5" fill="url(#hbar)"/>` +
-      // the comet's head, in the crab's colour (still: the clock is what moves on a card)
-      `<circle cx="${n2(bx + pw - 2.5)}" cy="${n2(mid)}" r="9" fill="url(#hhead)"/><circle cx="${n2(bx + pw - 2.5)}" cy="${n2(mid)}" r="3.8" fill="${lighten(rc, 0.6)}"/>` +
-      `<path d="M${n2(bx + pw + 9)} ${n2(mid)}H${n2(bx + bw)}" stroke="${rc}" stroke-opacity=".55" stroke-width="3" stroke-linecap="round" stroke-dasharray="0 5" fill="none"/>`
-  } else if (st === 'running') {
-    const pw = Math.round(bw * 0.28)
-    body += `<rect x="${bx}" y="${barY}" width="${n2(bw)}" height="${bh}" rx="2.5" fill="#ffffff" fill-opacity=".08"/>`
-    css += `.hsh{animation:hsh 3.6s ease-in-out ${phaseAt(elapsed, 7.2)} infinite alternate}@keyframes hsh{from{transform:translateX(0)}to{transform:translateX(${n2(bw - pw)}px)}}`
-    body += `<rect class="hsh" x="${bx}" y="${barY}" width="${pw}" height="${bh}" rx="2.5" fill="url(#hbar)"/>`
-  } else if (st === 'done') {
-    body += `<rect x="${bx}" y="${barY}" width="${n2(bw)}" height="${bh}" rx="2.5" fill="url(#hbar)"/>`
-  } else if (st === 'failed') {
-    body += `<path d="M${bx} ${n2(mid)}H${n2(bx + bw)}" stroke="${STATE_COLOURS.error}" stroke-opacity=".6" stroke-width="${bh}" stroke-dasharray="6 2" fill="none"/>`
-  } else {
-    body += `<rect x="${bx}" y="${barY}" width="${n2(bw)}" height="${bh}" rx="2.5" fill="#ffffff" fill-opacity=".05"/>` +
-      `<path d="M${n2(bx + 1.5)} ${n2(mid)}H${n2(bx + bw)}" stroke="#8A8F98" stroke-opacity=".7" stroke-width="3" stroke-linecap="round" stroke-dasharray="0 6" fill="none"/>`
   }
 
   const costAlt = cost ? `, about ${cost.replace(/^[~<]/, '')} (an estimate)` : ''
@@ -1587,26 +1368,21 @@ export function helpersHeaderSvg(list: Helper[], o: { width: number }): Out {
   return { svg: doc(W, H, '', '', body), alt, height: H }
 }
 
-/** Every crab pose and costume on one sheet (for the preview gallery; not used by the mod). */
+/** Every pose with its meaning on one sheet (for the preview gallery; not used by the mod). */
 export function crabSheetSvg(o: { width: number }): Out {
   const W = clampW(o?.width)
-  const poses: Pose[] = ['asleep', 'listening', 'thinking', 'working', 'waiting', 'done', 'error', 'sad', 'stopped']
-  const roles: Role[] = ['explorer', 'reviewer', 'tester', 'developer', 'designer', 'planner', 'general']
-  const p = 4
-  const cell = 12 * p + 40
+  const u = 4
+  const cell = 27 * u + 24
+  const rowH = 15.4 * u + 40
   const perRow = Math.max(1, Math.floor((W - 16) / cell))
-  const items: { label: string; svg: string }[] = []
-  for (const pose of poses) items.push({ label: pose, svg: crab(pose, CRAB_ORANGE, p, null, false) })
-  for (const r of roles) items.push({ label: r, svg: crab('working', ROLE_COLOURS[r], p, r === 'general' ? null : r, false) })
-  const rowH = 3 * p + 8 * p + 46
-  const rows = Math.ceil(items.length / perRow)
-  const H = rows * rowH + 10
+  const all = Object.keys(POSES).filter(has)
   let body = ''
-  items.forEach((it, i) => {
-    const cx = 8 + (i % perRow) * cell + 20
-    const cy = 10 + Math.floor(i / perRow) * rowH + 3 * p + 14
-    body += `<g transform="translate(${cx},${cy})">${it.svg}</g>` +
-      `<text x="${cx + 6 * p}" y="${cy + 8 * p + 18}" font-size="13" fill="${INK2}" text-anchor="middle">${esc(it.label)}</text>`
+  all.forEach((pose, i) => {
+    const x = 8 + (i % perRow) * cell
+    const y = 10 + Math.floor(i / perRow) * rowH
+    body += crab(pose, CRAB, x + 10 + REACH.left * u, y + REACH.top * u, u) +
+      `<text x="${n2(x + 10 + (REACH.left + 6) * u)}" y="${n2(y + 15.4 * u + 18)}" font-size="13" fill="${INK2}" text-anchor="middle">${esc(POSES[pose].says)}</text>`
   })
-  return { svg: doc(W, H, '', '', body), alt: 'Crab poses and costumes', height: H }
+  const H = Math.ceil(all.length / perRow) * rowH + 10
+  return { svg: doc(W, Math.ceil(H), '', '', body), alt: 'Crab poses', height: Math.ceil(H) }
 }

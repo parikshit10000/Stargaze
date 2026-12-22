@@ -63,6 +63,57 @@ export interface Helper {
   waitingText?: string
 }
 
+/**
+ * What the crab's body says. One pose per meaning; `wave` belongs to "needs
+ * you" alone. Drawn from the POSES registry in art.ts; picked by poseOf().
+ */
+export type Pose =
+  | 'think' | 'read' | 'hammer' | 'type' | 'search' // working
+  | 'cheer' | 'slump' // a result
+  | 'wave' | 'plan' // the person's turn to act
+  | 'clock' | 'shrug' | 'dizzy' // loops: waiting for the next round, nothing new, going in circles
+  | 'ready' | 'asleep' | 'stopped' // rest
+
+/** What Claude really did this turn (main agent only), for "Read 4 files · changed 2 · 1 command failed". */
+export interface Facts {
+  /** Distinct files read, distinct files changed, commands run, steps that failed. */
+  read: number
+  changed: number
+  ran: number
+  failed: number
+}
+
+/** How one loop round ended. `checked`: a fixed-time loop, which does not say whether anything was new. */
+export type Round = 'quiet' | 'checked' | 'changed' | 'failed'
+
+/** A /loop in this chat, or absent when none runs. */
+export interface Loop {
+  /** `self-paced`: Claude picks each wait (ScheduleWakeup). `fixed`: a cron job. */
+  kind: 'self-paced' | 'fixed'
+  /** The round now running, or the last one that ran; 1 for the first. */
+  round: number
+  /** ms since epoch of the next round; null while a round runs or when unknown. */
+  nextAt: number | null
+  /** Finished rounds, oldest first, at most 24. */
+  rounds: Round[]
+  /** Failed rounds in a row, up to now. 3 or more draws the dizzy crab. */
+  failedInRow: number
+}
+
+/** "Where was I?": shown on Ready when the person comes back after 10 minutes. */
+export interface Recap {
+  asked: string
+  changed: number
+  next?: string
+}
+
+/** One other open chat, for the crab row. */
+export interface OtherChat {
+  session: string
+  title: string
+  pose: Pose
+}
+
 /** Everything the status strip draws. Pure data: art.ts must not read clocks. */
 export interface StripModel {
   phase: Phase
@@ -128,6 +179,24 @@ export interface StripModel {
   waitingSinceText?: string
   /** idle only: true after a long quiet spell; the crab sleeps. */
   dozing?: boolean
+  /** Counted this turn; absent before the first tool call. */
+  facts?: Facts
+  /** Whole minutes with no news while thinking/working, from 3 on. Never said while waiting on the person. */
+  quietMin?: number
+  /** The same step with the same input failed this many times in a row (3 or more). */
+  repeats?: number
+  /** Which working pose fits the tool now running (read, hammer, type, search). Absent: think. */
+  doing?: 'read' | 'hammer' | 'type' | 'search'
+  /** A reaction that holds for 2 s after a result: cheer (tests passed), slump (a step failed), shrug (a quiet round). */
+  reaction?: 'cheer' | 'slump' | 'shrug'
+  /** waiting only: a plan is ready and wants a yes or no. */
+  planReady?: boolean
+  loop?: Loop
+  recap?: Recap
+  /** Usage limit, only from 75% on: percent used and the reset time as the person reads it ("3:00 PM"). */
+  limit?: { pct: number; resets?: string }
+  /** Other open chats with something to show, at most 6; `more` counts the rest. */
+  others?: { chats: OtherChat[]; more: number }
 }
 
 /** Events the sky reacts to with a one-off "moment". */
@@ -167,4 +236,13 @@ export interface LivePayload {
   waitingText?: string
   /** Length of the last finished turn (ms), for the status-bar "Done · 2:14". */
   lastTurnMs?: number
+  /** The chat's title, for the other chats' crab row. Stays on 127.0.0.1. */
+  title?: string
+  /** What this chat's crab does now, for the other chats' crab row. */
+  pose?: Pose
+}
+
+/** Body of GET http://127.0.0.1:48777/sessions: every chat that posted lately, newest first. */
+export interface SessionsReply {
+  sessions: { session: string; title: string; pose: Pose; phase: Phase; at: number }[]
 }

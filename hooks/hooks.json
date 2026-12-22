@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/speak.py\" --hook-plan || python \"${CLAUDE_PLUGIN_ROOT}/scripts/speak.py\" --hook-plan",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/speak.py\" --hook-plan || python \"${CLAUDE_PLUGIN_ROOT}/scripts/speak.py\" --hook-plan || exit 0",
             "timeout": 15
           }
         ]

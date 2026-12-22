@@ -1,6 +1,6 @@
 {
   "name": "live-feedback",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Shows what Claude is doing in a calm status strip above the message box (thinking, working, needs you, done), with task progress and a Helpers pane for subagents.",
   "author": {
     "name": "parikshit10000"

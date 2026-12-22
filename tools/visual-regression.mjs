@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 // Visual regression test for the live strip and the helper cards.
 //
-// It draws every strip state (all MODELS in mods/live-feedback/tests/art.test.mjs
-// and all gallery STATES in mods/live-feedback/tools/preview.mjs) at 320, 480
-// and 800 px, plus each helper card state and the helpers header, in headless
-// Chromium. CSS animation is frozen (paused, fixed negative delay), so each
+// It draws every gallery STATE in mods/live-feedback/tools/preview.mjs at 320,
+// 480, 800 and 1555 px, plus each helper card state, the helpers header and
+// the sheet of all crab poses, in headless Chromium. CSS animation is frozen (paused, fixed negative delay), so each
 // picture is the same every run. Each picture is checked against
 // tests/visual/baseline/<name>.png.
 //
@@ -30,7 +29,8 @@ const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '..')
 const BASE = join(root, 'tests', 'visual', 'baseline')
 const DIFF = join(root, 'tests', 'visual', 'diff')
-const WIDTHS = [320, 480, 800]
+const WIDTHS = [320, 480, 800, 1555]
+const CARD_WIDTHS = [320, 480, 800]
 const PIXEL_TOL = Number(process.env.VISUAL_PIXEL_TOL || 40)
 const MAX_RATIO = Number(process.env.VISUAL_MAX_RATIO || 0.001)
 
@@ -40,7 +40,7 @@ const UPDATE = args.includes('--update')
 const ART = resolve(argVal('--art') || join(root, 'mods', 'live-feedback', 'hooks', 'art.ts'))
 const ONLY = argVal('--only')
 
-// ---- the states: read straight from the test and the gallery, so they stay in step
+// ---- the states: read straight from the gallery, so they stay in step
 async function sliceModule(file, from, to, names) {
   const src = readFileSync(file, 'utf8')
   const a = src.indexOf(from)
@@ -50,14 +50,12 @@ async function sliceModule(file, from, to, names) {
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)
 }
 const art = await import(pathToFileURL(ART).href)
-const { stripSvg, helperCardSvg, helpersHeaderSvg } = art
-const test = await sliceModule(join(root, 'mods', 'live-feedback', 'tests', 'art.test.mjs'), 'const NOW =', 'const NASTY', ['MODELS'])
+const { stripSvg, helperCardSvg, helpersHeaderSvg, crabSheetSvg } = art
 const gal = await sliceModule(join(root, 'mods', 'live-feedback', 'tools', 'preview.mjs'), 'const NOW =', 'const img =',
   ['NOW', 'STATES', 'HELPERS', 'FOUND', 'WAITING', 'RUNNING'])
 
 const shots = []
-for (const [k, m] of Object.entries(test.MODELS)) for (const w of WIDTHS) shots.push([`strip-${k}@${w}`, stripSvg(m, { width: w }), w])
-for (const [k, , m] of gal.STATES) for (const w of WIDTHS) shots.push([`gallery-${k}@${w}`, stripSvg(m, { width: w }), w])
+for (const [k, , m] of gal.STATES) for (const w of WIDTHS) shots.push([`strip-${k}@${w}`, stripSvg(m, { width: w }), w])
 const CARDS = [
   ['running', gal.RUNNING],
   ['done-found', gal.FOUND.find((h) => h.status === 'done')],
@@ -65,8 +63,9 @@ const CARDS = [
   ['stopped', gal.HELPERS.find((h) => h.status === 'stopped')],
   ['waiting', gal.WAITING[0]],
 ]
-for (const [k, h] of CARDS) for (const w of WIDTHS) shots.push([`card-${k}@${w}`, helperCardSvg(h, { width: w, now: gal.NOW }), w])
-for (const w of WIDTHS) shots.push([`helpers-header@${w}`, helpersHeaderSvg(gal.HELPERS, { width: w }), w])
+for (const [k, h] of CARDS) for (const w of CARD_WIDTHS) shots.push([`card-${k}@${w}`, helperCardSvg(h, { width: w, now: gal.NOW }), w])
+for (const w of CARD_WIDTHS) shots.push([`helpers-header@${w}`, helpersHeaderSvg(gal.HELPERS, { width: w }), w])
+shots.push(['crab-poses@800', crabSheetSvg({ width: 800 }), 800])
 const todo = ONLY ? shots.filter(([n]) => n.includes(ONLY)) : shots
 const fileOf = (name) => `${name.replace('@', '-')}.png`
 
@@ -153,10 +152,12 @@ ws.onmessage = (e) => { const m = JSON.parse(e.data); const p = waiting.get(m.id
 const cdp = (method, params = {}) => new Promise((r, j) => { const id = ++seq; waiting.set(id, [r, j]); ws.send(JSON.stringify({ id, method, params })) })
 
 await cdp('Page.enable')
-await cdp('Emulation.setDeviceMetricsOverride', { width: 900, height: 1000, deviceScaleFactor: 1, mobile: false })
+await cdp('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false })
 const frameId = (await cdp('Page.getFrameTree')).frameTree.frame.id
 // Freeze: every animation paused at the same moment; no transitions, no caret.
-const FREEZE = '*,*::before,*::after{animation-play-state:paused!important;animation-delay:-0.35s!important;transition:none!important;caret-color:transparent!important}'
+const FREEZE = '*,*::before,*::after{animation-play-state:paused!important;transition:none!important;caret-color:transparent!important}' +
+  // the clock keeps its own start, so the pictures show the real time
+  '*:not(.tso):not(.tst):not(.tmo):not(.tmt):not(.tsh){animation-delay:-0.35s!important}'
 async function shoot(svg, w, h) {
   const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#1f1f1f}#s{width:${w}px;height:${h}px;overflow:hidden}#s>svg{display:block}${FREEZE}</style></head><body><div id="s">${svg}</div></body></html>`
   await cdp('Page.setDocumentContent', { frameId, html })

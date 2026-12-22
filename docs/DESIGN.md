@@ -119,16 +119,16 @@ Known traps:
 | `turn.complete` | main agent (no `e.agentId`): first close helpers that never report (below); drop a held-back phrase and the wait's redraw; `dozing` set 10 min later (below). `reason` `answer` → phase `done` + `lastTurnMs` (posted too, as `LivePayload.lastTurnMs`), event `reply-done` (or `tasks-done` when all tasks are complete and there were ≥ 2), and one redraw 1.7 s later (the Done picture goes still). `aborted` (the person pressed Stop) → phase `idle`, `stopped: true`, no `lastTurnMs`, no changed files, no errorText and **no event** (no red wash, no status-bar cue); `stopped` clears on the next prompt or after 20 s. `refusal`/`error` → phase `error` + event `error`. With `e.agentId`: set the helper's model; add usage tokens only for a helper `$.agent.list()` never gave a `tokenCount` (one measure, not two) |
 | `session.measure` | `contextPct` from `e.context.percent` (or tokens/window × 100); at ≥ 85 % ask `$.command.list()` once per session whether `compact` is there (for "Make room") |
 | every 2 s while any helper runs | refresh helpers from `$.agent.list()` (tokens, cost, activity, status); post **only** when what is posted moved (a helper's status or tokens, or one ended); stop the timer when none run |
+| `session.measure`, rate limits | the most used window goes to `limit` from 75 % on, with its reset time |
+| `tool.call`, once it ran (main agent) | `seen`: distinct files read and changed, commands run, steps failed; a refused call counts nowhere. A failed step → slump; tests that passed → cheer |
+| `classic.Stop`, `classic.UserPromptSubmit` | observe only: what is still scheduled (`session_crons`), the chat's title |
 | 10 min after a turn ends | `dozing: true` (one redraw, like the Done fade), when the phase is idle and no new turn began. A new prompt, `turn.start` or `session.attach` clears it |
 
 Task item completion → event `task-done`. Done fades to idle after 20 s
 (strip shows "Done · took 2:14 · 3 files changed" until then; after that a
 quiet idle strip, one line, crab awake; it dozes off 10 min after the turn).
-Never invent a percentage: with no task list the bar shows the step trail
-Think → Read → Edit → Run → Reply. The crab and the bright tip sit at the
-**furthest** step reached (`stepsSeen` plus `step`), so a Read after a Run
-does not send it back; on Done (no task list) the bar is one solid gradient
-bar with the crab resting at its right end, with no empty, unlabelled piece.
+Never invent a percentage: a count of tasks shows only when Claude keeps a
+real task list.
 
 **A helper with no report is closed, not "running" forever.** A running
 helper that `$.agent.list()` stops naming is marked `stopped` after 5
@@ -153,6 +153,43 @@ port 48777, gets the current picture without waiting for the next change.
 At most 6 catch-ups in a row with no answer (about a minute), then the old
 rule alone (one try per change, at most every 10 s), so a machine with no
 companion is not asked forever; an answered post resets the count.
+
+### Facts, loops and the rest of the strip's state
+
+- **Facts** reset with the turn, as `files` does. They count what ran, so a
+  number moves when a step ends, not when it starts.
+- **`doing`** moves with `nowText`, in one hold of 1.5 s, so the words and
+  the pose never disagree.
+- **`reaction`** holds 2 s. Cheer is strict (`isTestRun`): the tests must be
+  the last thing the command ran, with no pipe, `;`, `||` or background run
+  that could hide a failure. A missed cheer is fine, a false one is not.
+- **`quietMin`** counts from the last event of any kind, main or helper, from
+  3 minutes on, one redraw a minute, only while thinking or working.
+- **`repeats`**: the same tool with the same input failed again with no other
+  step between.
+- **Loop** (`LoopState`, survives a reload). Any `ScheduleWakeup` or a
+  recurring `CronCreate` starts one; that turn is round 1. A prompt with origin
+  `scheduled-trigger` starts the next round. A typed prompt is not a round.
+  At the turn's end `noop: true` is `quiet`, `noop: false` is `changed`, an
+  error is `failed`; a fixed loop says `changed` if a file changed, else
+  `checked`. Next time: `scheduledFor`, or for a fixed loop `CronList`.
+- **A loop ends** on `stop: true`, `CronDelete` of its last job, `/clear`,
+  when nothing is scheduled at the end of a turn, or when a round is 5 minutes
+  late. After a Stop by the person `CronList` is asked: a self-paced loop stays
+  only if its wakeup is still listed.
+- The mod only **watches** a loop. It has no button to stop one and never calls
+  a tool that changes one: a loop cut off midway can break the person's work.
+- A quiet round posts no event. Three failed rounds in a row show one toast.
+- **Recap** comes from `memo` (last typed line, files changed, the reply's own
+  "Next:" line), 10 minutes after the turn ended and not while a loop is on.
+  `memo` is written with `lasts: 'transcript'`, so a resumed chat has it too.
+  The engine finds that only when it is spelled out at the call.
+- **Other chats**: `GET /sessions` every 5 s, only once the strip was drawn and
+  while a screen is attached; after a failure, again in 30 s. Chats that wait
+  on the person come first, then a steady order. `$.state` writes redraw even
+  when the value is the same, so a write happens only on a change.
+- `LivePayload.title` is the chat's title, else its first typed line;
+  `LivePayload.pose` is `poseOf(stripModel(…))`.
 
 ### Plain words (StripModel `nowText`, `waitingText`)
 
@@ -237,9 +274,13 @@ build/implement/fix/write/code → developer; else general.
     `compact` (asked once per session, at the first measure ≥ 85 %, and
     cached; a failed ask is asked again later). A press runs
     `$.command.run({ command: 'compact' })` with a quiet `.catch`; a second
-    press while it runs does nothing.
-  On the terminal draw a compact
-  `Text`/`Progress` version (no Svg there): line 1 adds `nowText`
+    press while it runs does nothing;
+  - `Button key="plan" label="Read the plan"` while a plan waits for a yes or
+    no and the companion answers: posts the plan's text to `/speak`;
+  - at most three `Open: <title>` buttons, only for chats that wait on the
+    person: posts `{session}` to `/open`.
+  On the terminal draw a compact `Text` version (no Svg, no bar, no buttons;
+  line 2 is `subline()`, the same facts in words): line 1 adds `nowText`
   ("Working · 0:05 · Reading speak.py") or `waitingText` ("Needs you · OK to
   edit extension.js?", plus "· since 14:02" a minute into the wait); after a
   Stop it reads "‖ Stopped · as you asked"; idle reads like the drawn strip,
@@ -505,6 +546,24 @@ Extras driven by `/live` posts:
 
 On start-up the companion asks for a reload only when the patcher really changed Claude Code's files (size and change time of `webview/index.js` and `extension.js`, before and after). If the patch already matches, it shows nothing.
 
+The other chats and the reader's settings (same access rules; a POST must be
+`application/json`):
+
+```
+GET  /sessions          → 200 SessionsReply (model.ts), newest first. Title: the
+                          post's, one line, ≤ 60 characters, else the folder
+                          name. Pose: the post's, else from the phase.
+POST /open {session}    → 204, opened with `claude-vscode.editor.open`.
+                          404 not a chat heard from, 409 it belongs to another
+                          folder's window, 400 bad id, 502 the command failed.
+GET  /reading-options   → 200 { speed, length: full|short, auto, easyRead }
+POST /reading-options   one or more of speed (0.5–2), length, easyRead
+                        → 200 the new values; 400 and nothing saved; 409 length
+                          while auto-read is off (it stays off); 503 no reader.
+```
+
+`easyRead` lives in the extension's globalState.
+
 ## Part 3: the patch (`vscode-extension/patch-composer-button.py`)
 
 - The injected script moves out of the Python string into files:
@@ -513,10 +572,10 @@ On start-up the companion asks for a reload only when the patcher really changed
   `vscode-extension/inject/sky.js` (new). The patcher builds
   `INJECTION = MARKER + buttons.js + "\n;" + sky.js`, each wrapped in its
   own IIFE with its own try/catch so one cannot break the other.
-- Marker is `/* claude-read-aloud composer v6 <hash> */`, where `<hash>`
+- Marker is `/* claude-read-aloud composer v7 <hash> */`, where `<hash>`
   is the first 12 hex characters of sha256(`buttons.js` + `sky.js`, raw
   bytes). `extension.js` computes the same hash from its own `inject/`
-  folder and looks for `claude-read-aloud composer v6 <hash>`, so a change
+  folder and looks for `claude-read-aloud composer v7 <hash>`, so a change
   to either script re-applies the patch once (`ensurePatched()`), and an
   unchanged one never rewrites the panel. A file with another hash (or the
   old unhashed v6) is restored from `.cra-orig` and patched once: never two
@@ -530,8 +589,8 @@ On start-up the companion asks for a reload only when the patcher really changed
   FOREIGN-patch refusal.
 - **Bytes only.** Both files are read and written as bytes: the webview is
   the original bytes, exactly, then `\n` only if it did not end in one,
-  then `;` and the injection; `extension.js` gets exactly the one CSP
-  insertion. Both are checked before anything is written. Line endings and
+  then `;` and the injection; `extension.js` gets only the CSP insertions and
+  the plan script. Both are checked before anything is written. Line endings and
   bytes that are not UTF-8 are never touched; `--revert` writes the backups
   back byte for byte. A file an older (text-mode) patcher rewrote with
   CRLF is put back to the original plus our additions on the next apply
@@ -561,6 +620,16 @@ On start-up the companion asks for a reload only when the patcher really changed
   with the other tool's patch is left alone, and it never throws.
 - The panel's CSP already allows `style-src 'unsafe-inline'` and
   `img-src data:`. No new CSP change.
+- **The plan tab** (webview `claudePlanPreview`) is a second page, a template
+  literal inside `extension.js`, with its own policy. It gets two insertions:
+  the same `connect-src`, and one `<script nonce="{{NONCE}}">` holding
+  `buttons.js` (escaped for the template) under its own marker
+  `/* claude-read-aloud plan v7 <hash> */`. `buttons.js` knows the page by
+  its Add Comment box and adds one speaker plus the word highlight on
+  `#content`. `node --check` must pass on the whole patched `extension.js`
+  before anything is written; if it fails, neither file changes. No plan page
+  found, or no node: only this part is skipped, and `--status` says so.
+  `extension.js` is rebuilt from the original each time, so nothing stacks.
 
 ## Part 4: the sky (`vscode-extension/inject/sky.js`)
 
@@ -615,6 +684,12 @@ dictation/mic is active: `fieldset[data-recording="true"]` or the panel's
 every running animation (`animation-play-state: paused`), drop pending
 moments, and show only the "his turn" floor light. Resume 1.5 s after the
 last keystroke.
+
+Still while it reads aloud: while a read-aloud button shows
+`data-state="playing"` (buttons.js keeps the one beside Send in step with any
+reading), every animation is paused, pending moments are dropped, no new
+streak or meteor starts, the picture is not redrawn and strip pictures do not
+cross-fade. Paused or stopped reading: it moves on and catches up.
 
 Meteors avoid text: a meteor is placed only where its path crosses no
 text (checked as the constellations are). In a chat full of text the

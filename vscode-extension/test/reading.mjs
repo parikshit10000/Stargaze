@@ -36,11 +36,25 @@ await shot('here.png'); await mouse(await box(`document.querySelector('.cra-here
 ok('reads from the SECOND of two same paragraphs',spoke[0]?.startsWith('Same words twice.')&&!spoke[0].includes('tide follows')&&spoke[0].includes('Boats'),spoke[0])
 ok('no button text in the speech',!/Copy/.test(spoke[0]||''),spoke[0])
 await sleep(1500); ok('dims the rest, keeps the read one bright',await ev(`(()=>{const all=[...document.querySelectorAll('p,li')],lit=all.filter(x=>getComputedStyle(x).opacity==='1');return lit.length===1&&lit[0].hasAttribute('data-cra-now')&&all.indexOf(lit[0])>=3&&all.filter(x=>getComputedStyle(x).opacity==='0.5').length===all.length-1})()`),await ev(`[...document.querySelectorAll('p')].map(x=>getComputedStyle(x).opacity).join()`))
-await shot('focus.png'); await mouse(await box(`document.querySelector('.cra-aa')`),true); ok('Aa opens the sheet',await ev(`document.querySelectorAll('.cra-sheet .cra-opt').length`)===10)
+await shot('focus.png'); // a short block whose words also turn up inside an earlier sentence
+await ev(`(()=>{const p=document.createElement('p');p.id='moon';p.textContent='The moon';document.querySelectorAll('p')[2].after(p)})()`); await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:5,y:5})
+const kept=spoke.length; await mouse(await box(`document.querySelector('#moon')`)); await mouse(await box(`document.querySelector('.cra-here')`),true)
+ok('words used earlier in a sentence do not move the start',spoke[kept]?.startsWith('The moon\n\nSame words'),spoke[kept]); await sleep(900)
+await mouse(await box(`document.querySelector('.cra-aa')`),true); ok('Aa opens the sheet',await ev(`document.querySelectorAll('.cra-sheet .cra-opt').length`)===10)
 await mouse(await box(`[...document.querySelectorAll('.cra-opt')].find(x=>x.textContent.startsWith('1.5'))`),true); await sleep(300)
-ok('speed is saved',opts.speed===1.5); ok('new speed restarts from the paragraph being read',spoke.length===2&&/^(Same words|Boats)/.test(spoke[1]),JSON.stringify(spoke))
+ok('speed is saved',opts.speed===1.5); ok('new speed restarts from the paragraph being read',spoke.length===3&&/^(The moon|Same words|Boats)/.test(spoke[2]),JSON.stringify(spoke))
 await mouse(await box(`[...document.querySelectorAll('.cra-opt')].find(x=>x.textContent==='Easy read')`),true); await sleep(300); ok('easy read is on',await ev(`document.body.hasAttribute('data-cra-easy')`)); await shot('easy.png')
 opts.auto=false; await ev(`document.querySelector('.cra-aa').click()`); await ev(`document.querySelector('.cra-aa').click()`); await sleep(400); ok('Short / All is off while auto-read is off',await ev(`[...document.querySelectorAll('.cra-opt')].filter(x=>x.disabled).length`)===2)
 await mouse([5,5],true); ok('a click outside closes the sheet',await ev(`!document.querySelector('.cra-sheet')`))
+// a highlighted part is never read past its end by a change of speed
+await ev(`(()=>{const p=document.querySelectorAll('p'),r=document.createRange();r.setStart(p[0].firstChild,0);r.setEnd(p[0].firstChild,p[0].textContent.length);const s=getSelection();s.removeAllRanges();s.addRange(r)})()`)
+state={state:'idle'}; await sleep(2200); await ev(`document.querySelector('.cra-composer').click()`); await sleep(1300); const said=spoke.length
+await ev(`document.querySelector('.cra-aa').click()`); await ev(`[...document.querySelectorAll('.cra-opt')].find(x=>x.textContent.startsWith('0.75')).click()`); await sleep(400)
+ok('highlighted text: a new speed does not read more',spoke[said-1]===P[0]&&spoke.length===said,JSON.stringify(spoke.slice(said-1)))
+// the voice moves on to another chat's reply: this one is no longer dimmed
+state={...state,head:'Something said in quite another chat, about bread and butter.'}; await sleep(1500)
+ok('dimming ends when the voice moves to another chat',await ev(`!document.querySelector('[data-cra-focus="on"]')`))
+await call('Emulation.setDeviceMetricsOverride',{width:320,height:600,deviceScaleFactor:1,mobile:false}); await ev(`document.querySelector('.cra-sheet')&&document.querySelector('.cra-aa').click()`); await ev(`document.querySelector('.cra-aa').click()`); await sleep(200)
+ok('the sheet fits a 320 px panel',await ev(`(()=>{const b=document.querySelector('.cra-sheet').getBoundingClientRect();return b.left>=0&&b.right<=320})()`)); await shot('narrow.png')
 state={state:'idle'}; await sleep(2200); ok('dimming is gone after the reading',await ev(`!document.querySelector('[data-cra-focus],[data-cra-now]')`)); ok('no page errors',!errs.length,errs.join())
 console.log(bad?bad+' failed':'all passed'); await call('Browser.close').catch(()=>{}); process.exit(bad?1:0)

@@ -58,7 +58,8 @@
       'font-size:14px;color:var(--app-primary-foreground,var(--vscode-foreground));' +
       'background:var(--vscode-editorWidget-background,#252526);' +
       'border:1px solid var(--vscode-widget-border,rgba(128,128,128,.4));box-shadow:0 6px 24px rgba(0,0,0,.4)}' +
-    '.cra-row{display:flex;align-items:center;gap:6px}' +
+    '.cra-sheet{max-width:calc(100vw - 16px);box-sizing:border-box}' +
+    '.cra-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px}' +
     '.cra-row>span{width:76px}' +
     '.cra-opt{cursor:pointer;min-width:44px;height:30px;padding:0 10px;border-radius:6px;font:inherit;color:inherit;' +
       'background:transparent;border:1px solid var(--vscode-widget-border,rgba(128,128,128,.4))}' +
@@ -308,6 +309,7 @@
 
   function follow(root, range, cold) {
     clearMarks();
+    clearFocus();
     hl = { root: root, range: range || null, cold: !!cold, tokens: tokensOf(root, range),
            ptr: 0, chunk: -1, aligned: {}, words: null, loadingChunk: -1,
            state: 'loading', t0: 0, pos: 0, shown: -1, rebuiltAt: 0 };
@@ -619,6 +621,7 @@
     paintAll('loading');                     // seconds of silence follow: show them
     syncControls();
     follow(root, range, false);
+    hl.toEnd = !range;                       // a highlighted part is read as it is, never more
     ask('/speak', text).then(watch).catch(function () { unreachable(b); });
   }
 
@@ -736,7 +739,7 @@
     }).then(function (j) {
       applyOptions(j);
       // A new speed is heard from the paragraph being read, not next time.
-      if (key === 'speed' && value !== was && active && active.dataset.state === 'playing' && focusBlock()) {
+      if (key === 'speed' && value !== was && active && active.dataset.state === 'playing' && hl && hl.toEnd && focusBlock()) {
         readFrom(hl.root, focusBlock(), active);
       }
     }).catch(function () { change[key] = was; applyOptions(change); });
@@ -793,7 +796,7 @@
     });
     document.body.appendChild(sheet);
     var at = b.getBoundingClientRect();
-    sheet.style.right = Math.max(8, window.innerWidth - at.right) + 'px';
+    sheet.style.left = Math.max(8, at.right - sheet.offsetWidth) + 'px';
     sheet.style.bottom = Math.max(8, window.innerHeight - at.top + 6) + 'px';
     paintSheet();
     loadOptions();
@@ -806,17 +809,17 @@
 
   // --------------------------------------------------------- read from here
 
-  // The reply's words from `block` to its end. The block is found by its own
-  // words; the same words said earlier in the reply are skipped by counting.
+  // The reply's words from `block` to its end: that block and the ones after it.
   function textFrom(root, block) {
-    var whole = textOf(root), own = (block.innerText || '').trim();
-    if (!own) return '';
-    var nth = 0, all = root.querySelectorAll(BLOCKS);
-    for (var i = 0; i < all.length && all[i] !== block; i++) {
-      if (!all[i].contains(block) && (all[i].innerText || '').trim() === own) nth++;
+    var said = [], last = null, all = root.querySelectorAll(BLOCKS), begun = false;
+    for (var i = 0; i < all.length; i++) {
+      if (all[i] === block) begun = true;
+      if (!begun || (last && last.contains(all[i])) || all[i].closest(FURNITURE)) continue;
+      last = all[i];
+      var t = (last.innerText || '').trim();
+      if (t) said.push(t);
     }
-    for (var at = whole.indexOf(own); at >= 0 && nth > 0; nth--) at = whole.indexOf(own, at + own.length);
-    return at < 0 ? '' : whole.slice(at);
+    return said.join('\n\n');
   }
 
   function readFrom(root, block, b) {
@@ -826,6 +829,7 @@
     range.setStartBefore(block);
     range.setEnd(root, root.childNodes.length);
     speak(b, text, root, range);
+    hl.toEnd = true;
   }
 
   var here = null, hereBlock = null, hereRoot = null;
