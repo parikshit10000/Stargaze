@@ -438,8 +438,9 @@ function quietCss(css: string, markup: string): string {
   }).join('')
 }
 
-function doc(W: number, H: number, defs: string, css: string, body: string): string {
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}">` +
+/** `isFixed`: the picture names a size of its own (twice its width, so it still fills the row). */
+function doc(W: number, H: number, defs: string, css: string, body: string, isFixed = false): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg"${isFixed ? ` width="${2 * W}" height="${2 * H}"` : ''} viewBox="0 0 ${W} ${H}">` +
     `<style>${BASE_CSS}${quietCss(css, defs + body)}${RM}</style><defs>${defs}</defs>${body}</svg>`
 }
 
@@ -796,6 +797,10 @@ function cleanChats(o: unknown): { chats: OtherChat[]; more: number } {
   return { chats, more: Math.max(0, Math.round(num(v.more))) }
 }
 
+/** The strip while Claude waits for the person, in a panel at least this wide: two lines, this high. */
+const LOW_FROM = 660
+const LOW_H = 68
+
 /** One line under the first: how to draw it, and at what size. */
 type Row = { size: number; draw: (x: number, y: number, max: number) => string }
 
@@ -881,9 +886,12 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   const stackRecap = !!recap && W < 720
   // cheering needs headroom, and a stacked recap needs a third line
   const small = (idle || loopWaits) && pose !== 'cheer' && !stackRecap
-  const H = small ? z.idleH : z.busyH + (stackRecap && W < 400 ? 14 : 0)
+  // While a card asks the person, the chat panel gives a wide picture little
+  // height and shrinks a taller one, words and all: a low strip stays big.
+  const low = phase === 'waiting' && W >= LOW_FROM
+  const H = low ? LOW_H : small ? z.idleH : z.busyH + (stackRecap && W < 400 ? 14 : 0)
   const M = 4
-  const u = small ? z.uIdle : z.u
+  const u = low ? Math.min(z.u, (H - 2 * M) / (REACH.top + REACH.bottom)) : small ? z.uIdle : z.u
   // One fixed spot: the crab's grid starts here in every state.
   const crabX = M + z.pad + REACH.left * z.u
   const originX = crabX + 6 * (z.u - u)
@@ -961,10 +969,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
       words(fs3, [...etaLow, ...(etaLow.length && got.length ? [plain(SEP, INK3)] : []), ...got])
     }
   } else if (phase === 'waiting') {
-    // a question that needs two lines takes the clock's place
-    if (!wrapped(fs2, { t: question, fill: INK, b: 'b' })) rows.push({
-      size: fs3,
-      draw: (x, y, w) => {
+    const drawWait = (x: number, y: number, w: number): string => {
         let used = runs([plain(waitWords, INK3)], x, y, fs3, w)
         let svg = used.svg
         if (!waitLong) {
@@ -974,9 +979,16 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
           used = { svg, w: used.w + textWidth(' ', fs3) + t.width }
         }
         const where = [plain(SEP + askWhere, INK3)]
-        return svg + (askWhere && used.w + partsWidth(where, fs3) + 6 <= w ? runs(where, x + used.w, y, fs3, w - used.w).svg : '')
-      },
-    })
+        return svg + (!low && askWhere && used.w + partsWidth(where, fs3) + 6 <= w ? runs(where, x + used.w, y, fs3, w - used.w).svg : '')
+    }
+    if (low) {
+      // one line for both: the card itself holds the whole question
+      const room = textWidth(`${waitWords} 00:00:00`, fs3) + 24
+      const said: Part[] = [{ t: fit(question, fs2, true, max - room), fill: INK, b: 'b' }]
+      rows.push({ size: fs2, draw: (x, y, w) => { const q = runs(said, x, y, fs2, w); return q.svg + drawWait(x + q.w + 18, y, w - q.w - 18) } })
+    }
+    // a question that needs two lines takes the clock's place
+    else if (!wrapped(fs2, { t: question, fill: INK, b: 'b' })) rows.push({ size: fs3, draw: drawWait })
   } else if (phase === 'error') {
     if (!wrapped(fs2, plain(clean(mm.errorText, 200) || 'The turn ended early', lighten(STATE_COLOURS.error, 0.6)))) words(fs3, factsAt(fs3))
   } else if (loop && !stopped && (idle || loopWaits)) {
@@ -1113,7 +1125,7 @@ export function stripSvg(m: StripModel, o: { width: number; boxes?: Box[] }): Ou
   if (chats.length) alts.push(`Other chats: ${chats.map((c) => `${c.title}, ${POSES[c.pose].says}`).join('; ')}${more ? `; and ${more} more` : ''}`)
   const alt = clean(`Claude status: ${alts.map((a) => a.replace(/\.$/, '')).join('. ')}.`, 700)
 
-  return { svg: doc(W, H, defs, css, body), alt, height: H }
+  return { svg: doc(W, H, defs, css, body, low), alt, height: H }
 }
 
 /** "Changed a.js, b.js +3" without the first word: as many names as fit. */

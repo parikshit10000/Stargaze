@@ -12,6 +12,9 @@ Newest first. One section per part.
 - "<5" is said as "less than 5", ">=" as "at least", "A > B" as "A, B", "C#" as "C sharp".
 
 **Strip**
+- Closing Claude's question shows a calm "Stopped", not a cheer and "1 step failed". Saying No is a choice, not a failure.
+- "Needs you" clears within a second after that; it used to stay for about 11 seconds.
+- While a question is open the strip is low and as wide as the chat, so its words stay big.
 - Two helpers that ask at once are both shown, one after the other, and the strip names the step that really asks.
 - Time limits: "around 1 hour" and "half an hour" are understood. A limit ends with its job, and a question that mentions minutes sets none.
 - A job you type between two loop rounds is not shown as a round.

@@ -159,7 +159,7 @@ const FREEZE = '*,*::before,*::after{animation-play-state:paused!important;trans
   // the clock keeps its own start, so the pictures show the real time
   '*:not(.tso):not(.tst):not(.tmo):not(.tmt):not(.tsh){animation-delay:-0.35s!important}'
 async function shoot(svg, w, h) {
-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#1f1f1f}#s{width:${w}px;height:${h}px;overflow:hidden}#s>svg{display:block}${FREEZE}</style></head><body><div id="s">${svg}</div></body></html>`
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#1f1f1f}#s{width:${w}px;height:${h}px;overflow:hidden}#s>svg{display:block;width:100%;height:auto}${FREEZE}</style></head><body><div id="s">${svg}</div></body></html>`
   await cdp('Page.setDocumentContent', { frameId, html })
   await cdp('Runtime.evaluate', { expression: 'document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))))', awaitPromise: true })
   const shot = await cdp('Page.captureScreenshot', { format: 'png', clip: { x: 0, y: 0, width: w, height: h, scale: 1 }, captureBeyondViewport: true })

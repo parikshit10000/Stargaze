@@ -103,9 +103,10 @@ for (const [name, r] of outputs) {
     assert.equal(typeof r.alt, 'string')
     assert.ok(r.alt.length > 0)
     assert.ok(Number.isFinite(r.height) && r.height > 0)
-    assert.match(r.svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 \d+ \d+">/)
+    assert.match(r.svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"(?: width="\d+" height="\d+")? viewBox="0 0 \d+ \d+">/)
     const head = r.svg.slice(0, r.svg.indexOf('>'))
-    assert.ok(!/\swidth=|\sheight=/.test(head), 'root has no width/height')
+    const low = /^strip /.test(name) && r.height === 68 // the wait in a wide panel names its size
+    assert.equal(/\swidth=|\sheight=/.test(head), low, 'only that one has a width and height')
     assert.ok(r.svg.includes('@media (prefers-reduced-motion: reduce){*:not(.tso):not(.tst):not(.tmo):not(.tmt):not(.tsh){animation:none !important}}'), 'reduced motion rule (the clock digits keep counting)')
     assert.ok(r.svg.length < 131072, 'under the Svg size limit')
     // the mod Svg scrub: no other character references, no backslash, no control chars, no CDATA, no external url()
@@ -667,6 +668,14 @@ check('needs you: the question whole, how to answer, and a clock that goes still
   assert.ok(words(stripSvg(MODELS.waitFresh, { width: 800 }).svg).startsWith('Needs you · Yes or No?|OK to edit extension.js?|Waiting'))
   assert.ok(stripSvg(MODELS.waitFresh, { width: 800 }).svg.includes('.tso{animation:ta 10s steps(10) -30.05s infinite}'), 'counts the wait, not the turn')
   assert.ok(words(stripSvg(S({ phase: 'waiting', planReady: true }), { width: 800 }).svg).startsWith('Needs you · plan is ready'))
+})
+check('needs you, wide panel: low enough that the panel does not shrink it', () => {
+  for (const [name, m] of Object.entries(MODELS)) if (m.phase === 'waiting') for (const w of [700, 1000, 1600]) {
+    const r = stripSvg(m, { width: w })
+    assert.ok(r.height <= 68, `${name} @${w}: ${r.height} px high`)
+    assert.ok(r.svg.includes(` width="${2 * w}" height="${2 * r.height}"`), `${name} @${w}: names its size, so it fills the row`)
+  }
+  assert.ok(!stripSvg(MODELS.waitQuestion, { width: 480 }).svg.includes(' width="960"'), 'a narrow panel never shrinks it')
 })
 check('rest: words', () => {
   for (const w of [280, 480, 800]) {

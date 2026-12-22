@@ -61,6 +61,8 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[]; turns?
     listCalls: number
     /** The next this many posts are refused outright (the companion is reloading). */
     rejectNext: number
+    /** What Claude reads when the person closes its question. */
+    refusal: string
     /** What $.command.list() names. */
     commands: string[]
     /** Commands run through $.command.run. */
@@ -85,6 +87,7 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[]; turns?
     gate: undefined,
     listCalls: 0,
     rejectNext: 0,
+    refusal: '',
     commands: ['compact', 'clear', 'helpers'],
     ran: [],
     sessionId: 'sess-1',
@@ -163,6 +166,7 @@ function world(on: On, opts: { fetchFails?: boolean; surfaces?: string[]; turns?
     if (String(e.tool) === 'Bash' && String((e as { command?: string }).command).includes('fail')) {
       return { isError: true, result: 'exit 1', text: 'exit 1' }
     }
+    if (String(e.tool) === 'AskUserQuestion' && state.refusal) return { isError: true, result: 'refused', text: state.refusal }
     if ((e as { old_string?: string }).old_string === 'fail') return { isError: true, result: 'no match', text: 'no match' }
     const loopTool = String(e.tool)
     if (['ScheduleWakeup', 'CronCreate', 'CronDelete', 'CronList'].includes(loopTool)) {
@@ -618,7 +622,7 @@ test('with no companion, posts back off to one try per 10 s and nothing is shown
   const w = world(on, { fetchFails: true })
   await begin($, w)
   await submit($, 'go')
-  await w.clock.advance(300)
+  await w.clock.advance(1000) // the first loss is tried again at once
   const tries = w.requests.length
   expect(tries).toBeGreaterThanOrEqual(1)
   for (let i = 0; i < 6; i++) {
@@ -1257,9 +1261,10 @@ test('a post the companion missed is sent again once, with the latest state', as
   await submit($, 'go')
   await w.clock.advance(300)
   const sent = w.posts.length
-  w.state.rejectNext = 1 // the companion is reloading
+  w.state.rejectNext = 2 // the companion is reloading: the quick second try is lost too
   await state($, 'waiting', 'permission prompt')
   await w.clock.settle()
+  await w.clock.advance(750)
   expect(w.posts.length).toBe(sent) // that one was lost
   await w.clock.advance(10_000)
   expect(w.posts.length).toBe(sent)
@@ -2233,4 +2238,50 @@ test('two helpers are over at idle: a third helper that asks is shown', async ($
   await asksFor($, 'agent-3', 'ls', 'Third thing')
   await w.clock.settle()
   expect(await says($)).toContain('Needs you')
+})
+
+const CLOSED = "The user doesn't want to proceed with this tool use. The tool use was rejected. STOP what you are doing and wait for the user to tell you how to proceed."
+const SAID_NO = "The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said: use tea"
+
+test('a question closed with no answer: a calm Stopped, no cheer, nothing failed', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'ask me')
+  w.state.refusal = CLOSED
+  await state($, 'waiting', 'input needed')
+  await $.tool.call({ tool: 'AskUserQuestion', questions: [] })
+  await finish($, 'answer', { answer: '' })
+  await state($, 'idle')
+  await w.clock.advance(300)
+  expect(last(w).phase).toBe('idle')
+  expect(poseNow(w)).toBe('stopped')
+  expect(await text($)).toMatch(/Stopped · as you asked/)
+  expect(await text($)).not.toMatch(/Done|failed/)
+  expect(w.events().filter(x => x !== 'needs-you')).toEqual([])
+})
+
+test('No with a word on what to do instead: Claude goes on, its answer is Done and nothing failed', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'ask me')
+  w.state.refusal = SAID_NO
+  await $.tool.call({ tool: 'AskUserQuestion', questions: [] })
+  await finish($, 'answer')
+  await w.clock.advance(300)
+  expect(last(w).phase).toBe('done')
+  expect(await text($)).not.toMatch(/failed/)
+})
+
+test('one lost post is sent again within a second; only a second loss waits', async ($, on) => {
+  const w = world(on)
+  await begin($, w)
+  await submit($, 'go')
+  await w.clock.advance(300)
+  await state($, 'waiting', 'input needed')
+  await w.clock.advance(300)
+  expect(last(w).phase).toBe('waiting')
+  w.state.rejectNext = 1
+  await finish($, 'aborted')
+  await w.clock.advance(1000)
+  expect(last(w).phase).toBe('idle')
 })

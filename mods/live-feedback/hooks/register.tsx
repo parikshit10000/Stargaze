@@ -20,6 +20,11 @@ const SERVER = 'http://127.0.0.1:48777'
 const LIVE_URL = `${SERVER}/live`
 const POST_GAP_MS = 250
 const RETRY_MS = 10_000
+const QUICK_RETRY_MS = 500 // after one lost post: the end of a turn cuts off a post under way
+/** What Claude reads when the person closes a question or says No: a choice, not a failure. */
+const REFUSED = /doesn't want to proceed with this tool use|^\[Request interrupted by user/
+/** The same, with nothing said about what to do instead: the turn stops there. */
+const REFUSED_STOP = /STOP what you are doing|^\[Request interrupted by user/
 const DONE_FADE_MS = 20_000
 const DONE_STILL_MS = 1_700
 const STOPPED_SHOW_MS = 20_000
@@ -624,6 +629,8 @@ let cwd = ''
 let seq = 0
 let lastPostAt = 0
 let downUntil = 0
+let lostPosts = 0 // in a row
+let isTurnRefused = false // the person closed Claude's question or said No, and nothing ran since
 let postTimer: Timer | undefined
 let fadeTimer: Timer | undefined
 let errorTimer: Timer | undefined
@@ -776,8 +783,9 @@ async function buildPayload($: E$, event?: LiveEvent): Promise<LivePayload> {
  */
 function owe($: E$): void {
   if (owedTimer || owedLeft <= 0) return
-  owedLeft -= 1
-  owedTimer = $.clock.after(RETRY_MS + OWED_EXTRA_MS, () => {
+  const isQuick = lostPosts === 1
+  if (!isQuick) owedLeft -= 1
+  owedTimer = $.clock.after((isQuick ? QUICK_RETRY_MS : RETRY_MS) + OWED_EXTRA_MS, () => {
     owedTimer = undefined
     void post($)
   })
@@ -801,14 +809,16 @@ async function sendNow($: E$, event?: LiveEvent): Promise<void> {
     })
     .then(r => {
       const isTaken = r.status >= 200 && r.status < 500
-      downUntil = isTaken ? 0 : at + RETRY_MS
+      lostPosts = isTaken ? 0 : lostPosts + 1
+      downUntil = isTaken ? 0 : at + (lostPosts === 1 ? QUICK_RETRY_MS : RETRY_MS)
       if (isTaken) owedLeft = OWED_MAX
       else owe($)
       void setUp($, isTaken)
     })
     .catch(() => {
       void setUp($, false)
-      downUntil = at + RETRY_MS
+      lostPosts += 1
+      downUntil = at + (lostPosts === 1 ? QUICK_RETRY_MS : RETRY_MS)
       try {
         owe($)
       } catch {
@@ -1617,6 +1627,7 @@ async function endHelperAsk($: E$, agentId?: string): Promise<boolean> {
 async function startTurn($: E$, text: string | undefined, fresh = text !== undefined): Promise<void> {
   const at = await now($)
   dropHelperAsk() // a new turn shows Claude's own work
+  isTurnRefused = false
   failedKey = planText = crons = commandWords = undefined
   for (const t of [fadeTimer, idleTimer, stillTimer, stopTimer, waitTimer, dozeTimer]) t?.cancel()
   fadeTimer = idleTimer = stillTimer = stopTimer = waitTimer = dozeTimer = undefined
@@ -2047,7 +2058,10 @@ export const register: Register = on => {
     let taskEvent: LiveEvent | undefined
     const input = e as unknown as Record<string, unknown>
     const mine = isMain ? { tool, input } : undefined
-    if (mine) pending = mine
+    if (mine) {
+      pending = mine
+      isTurnRefused = false
+    }
     try {
       if (!isMain) await endHelperAsk($, e.agentId) // the helper goes on: its prompt was answered
       await news($)
@@ -2135,7 +2149,10 @@ export const register: Register = on => {
       // Counted once the edit went through, a helper's too: a refused or failed one changed nothing.
       const edited = EDIT_TOOLS.has(tool) && ran.deny === undefined && ran.isError !== true ? pathOf(input) : undefined
       if (edited) await update($, live, (s): LiveState => (s.files.includes(edited) ? s : { ...s, files: [...s.files, edited] }))
-      if (isMain && ran.deny === undefined) {
+      const refusal = ran.deny === undefined && ran.isError === true ? String(ran.text ?? '') : ''
+      const isRefused = REFUSED.test(refusal)
+      if (isMain && REFUSED_STOP.test(refusal)) isTurnRefused = true
+      if (isMain && ran.deny === undefined && !isRefused) {
         const isFailed = ran.isError === true
         const { tool_use_id: _use, agentId: _agent, description: _said, ...asked } = input
         const key = JSON.stringify([tool, asked])
@@ -2160,7 +2177,7 @@ export const register: Register = on => {
         else if (RUN_TOOLS.has(tool) && isTestRun(input)) await react($, 'cheer')
         if (!isFailed && LOOP_TOOLS.has(tool)) await loopTool($, tool, input, (ran.result ?? {}) as Record<string, unknown>)
       }
-      if (ran.deny === undefined && ran.isError === true) {
+      if (ran.deny === undefined && ran.isError === true && !isRefused) {
         const text = snagText(tool, input) // plain words, never the tool's name
         await update($, live, (s): LiveState => ({ ...s, errorText: text }))
         showError($, text)
@@ -2317,6 +2334,9 @@ export const register: Register = on => {
         }
       } else {
         const at = await now($)
+        // Closing Claude's question ends the turn as an answer would, with nothing answered.
+        const reason = e.reason === 'answer' && (isTurnRefused || e.isAborted) ? 'aborted' : e.reason
+        isTurnRefused = false
         idleTimer?.cancel()
         idleTimer = undefined
         pending = promptFor = undefined
@@ -2326,14 +2346,14 @@ export const register: Register = on => {
         stopWaitTimer()
         await closeUnreported($).catch(() => {})
         const s = await read($, live)
-        const isQuiet = await endRound($, e.reason, s.files.length).catch(() => false)
-        await saveMemo($, (m): Memo => ({ ...m, endedAt: at, changed: s.files.length, next: e.reason === 'answer' ? nextFrom(e.answer ?? '') : undefined })).catch(() => {})
+        const isQuiet = await endRound($, reason, s.files.length).catch(() => false)
+        await saveMemo($, (m): Memo => ({ ...m, endedAt: at, changed: s.files.length, next: reason === 'answer' ? nextFrom(e.answer ?? '') : undefined })).catch(() => {})
         await update($, live, (x): LiveState => ({ ...x, eta: undefined, planReady: undefined, quietMin: undefined, repeats: undefined, doing: undefined, reaction: undefined }))
         quietTimer?.cancel()
         quietTimer = undefined
-        if (e.reason === 'answer') await endJob($, at).catch(() => {})
+        if (reason === 'answer') await endJob($, at).catch(() => {})
         dozeLater($, s.turn)
-        if (e.reason === 'answer') {
+        if (reason === 'answer') {
           const lastTurnMs = s.turnStartedAt !== null ? Math.max(0, at - s.turnStartedAt) : e.durationMs
           const isAllDone = allDone(s.tasks) && (s.tasks?.length ?? 0) >= 2
           await update($, live, (x): LiveState => ({
@@ -2358,7 +2378,7 @@ export const register: Register = on => {
           await post($, isQuiet ? undefined : isAllDone ? 'tasks-done' : 'reply-done')
           // A helper's prompt is still up: Needs you again, Done shows once it is answered.
           for (const ask of asking) await askFromHelper($, ask)
-        } else if (e.reason === 'aborted') {
+        } else if (reason === 'aborted') {
           // The person pressed Stop: that is their choice, not a failure.
           // A calm grey idle, no event (no red wash, no status-bar cue).
           await update($, live, (x): LiveState => ({
@@ -2383,7 +2403,7 @@ export const register: Register = on => {
           unstopLater($, s.turn)
           await post($)
         } else {
-          const errorText = e.reason === 'refusal' ? 'Claude could not help with that' : 'the request failed'
+          const errorText = reason === 'refusal' ? 'Claude could not help with that' : 'the request failed'
           await update($, live, (x): LiveState => ({
             ...x,
             phase: 'error',
