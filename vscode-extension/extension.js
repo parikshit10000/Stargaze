@@ -179,21 +179,27 @@ function readState() {
 // read speak.py's own settings file, at most once a second.
 const CONFIGFILE = path.join(process.platform === 'win32' ? process.env.APPDATA || os.homedir()
   : process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'claude-read-aloud', 'config.json');
-let always = { at: 0, on: false };
-function alwaysReads() {
-  if (Date.now() - always.at < 1000) return always.on;
-  try { always.on = !!JSON.parse(fs.readFileSync(CONFIGFILE, 'utf8')).auto_read; }
-  catch (e) { if (e.code === 'ENOENT') always.on = false; }    // mid-write: keep the last answer
-  always.at = Date.now();
-  return always.on;
+// A chat may be switched on or off by itself; the others go by the setting for all.
+let always = { at: 0, on: false, chats: {} };
+function alwaysReads(chat) {
+  if (Date.now() - always.at >= 1000) {
+    try {
+      const c = JSON.parse(fs.readFileSync(CONFIGFILE, 'utf8'));
+      always.on = !!c.auto_read;
+      always.chats = c.chats || {};
+    } catch (e) { if (e.code === 'ENOENT') { always.on = false; always.chats = {}; } }    // mid-write: keep the last answer
+    always.at = Date.now();
+  }
+  const own = chat ? always.chats[chat] : undefined;
+  return typeof own === 'boolean' ? own : always.on;
 }
 
 function paintAlways() {
   if (!alwaysItem) return;
   const on = alwaysReads();
-  alwaysItem.text = on ? '$(unmute) Always read: on' : '$(mute) Always read: off';
-  alwaysItem.tooltip = on ? 'Every reply is read aloud. Click to stop always reading aloud.'
-    : 'Replies are not read by themselves. Click to always read aloud.';
+  alwaysItem.text = on ? '$(unmute) Always read, all chats: on' : '$(mute) Always read, all chats: off';
+  alwaysItem.tooltip = on ? 'Replies are read aloud in every chat. Click to turn that off in all chats. The switch beside Aa is for one chat.'
+    : 'Replies are not read by themselves. Click to turn that on in all chats. The switch beside Aa is for one chat.';
 }
 
 async function toggleAlways() {
@@ -406,13 +412,13 @@ function ensureServer() {
   if (server) return;
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
   const s = http.createServer(createHandler({
-    status: () => {
+    status: chat => {
       const st = (isPlaying() && readState()) || {};
       return {
         playing: isPlaying(), phase: phase(), pid: st.pid, seq: st.seq,
         chunk: st.chunk, chunks: st.chunks, pos: st.pos, t0: st.t0,
         now: Date.now() / 1000,
-        auto: alwaysReads(),
+        auto: alwaysReads(chat),
         head: st.head,          // opening words: how a panel finds the message
       };
     },
@@ -825,14 +831,15 @@ async function openSession(id) {
 
 let memento = null;          // the extension's globalState, set at activation
 
-async function readingOptions() {
+async function readingOptions(chat) {
   try {
     const cfg = JSON.parse(await runCapture(['--get-config']));
-    const auto = cfg.auto_mode === 'short' || cfg.auto_mode === 'on';
+    const all = cfg.auto_mode === 'short' || cfg.auto_mode === 'on';
+    const own = chat && cfg.chats ? cfg.chats[chat] : undefined;
     return { code: 200, body: {
       speed: Number(cfg.speed) || 1,
-      length: cfg.auto_mode === 'short' ? 'short' : 'full',
-      auto,
+      length: (all ? cfg.auto_mode : cfg.auto_was) === 'short' ? 'short' : 'full',
+      auto: typeof own === 'boolean' ? own : all,
       easyRead: !!(memento && memento.get('cra.easyRead') === true),
       focus: !(memento && memento.get('cra.focus') === false),
     } };
@@ -840,30 +847,31 @@ async function readingOptions() {
 }
 
 // One or more of { speed, length, easyRead, focus, auto }. All are checked before any is
-// saved. `length` only shapes auto-read, so with auto-read off it is refused
+// saved. `chat` (a session id) makes `auto` that chat's own. `length` only shapes auto-read, so with auto-read off it is refused
 // (409) and auto-read stays off.
 async function setReadingOptions(change) {
-  const { speed, length, easyRead, focus, auto } = change;
+  const { speed, length, easyRead, focus, auto, chat } = change;
   if ([speed, length, easyRead, focus, auto].every(v => v === undefined) ||
       (speed !== undefined && !(typeof speed === 'number' && speed >= 0.5 && speed <= 2)) ||
       (length !== undefined && length !== 'full' && length !== 'short') ||
       (easyRead !== undefined && typeof easyRead !== 'boolean') ||
       (auto !== undefined && typeof auto !== 'boolean') ||
+      (chat !== undefined && !(typeof chat === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(chat))) ||
       (focus !== undefined && typeof focus !== 'boolean')) return { code: 400 };
   let refused = false;
   try {
     if (easyRead !== undefined && memento) await memento.update('cra.easyRead', easyRead);
     if (focus !== undefined && memento) await memento.update('cra.focus', focus);
     if (speed !== undefined) await runCapture(['--set-speed', String(speed)]);
-    if (auto !== undefined) { await runCapture(['--auto', auto ? 'last' : 'off']); always.at = 0; }
+    if (auto !== undefined) { await runCapture(['--auto', auto ? 'last' : 'off', ...(chat ? ['--chat', chat] : [])]); always.at = 0; }
     if (length !== undefined) {
-      const now = await readingOptions();
+      const now = await readingOptions(chat);
       if (now.code !== 200) return now;
-      if (now.body.auto) await runCapture(['--auto', length === 'short' ? 'short' : 'on']);
+      if (now.body.auto) await runCapture(['--length', length]);
       else refused = true;
     }
   } catch { return { code: 503 }; }
-  const after = await readingOptions();
+  const after = await readingOptions(chat);
   return refused && after.code === 200 ? { code: 409, body: after.body } : after;
 }
 

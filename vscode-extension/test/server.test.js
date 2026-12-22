@@ -1127,8 +1127,8 @@ function partUninstall() {
   ok(!/michaelpgifford/i.test(links) && /parikshit10000\/Stargaze/.test(pkg.repository.url) &&
      /issues$/.test(pkg.bugs.url) && pkg.homepage === 'https://github.com/parikshit10000/Stargaze',
     'repository, bugs and homepage point at parikshit10000/Stargaze: ' + links);
-  ok(pkg.version === '0.7.0' && pkg.name === 'claude-read-aloud-button' && pkg.publisher === 'MichaelGifford',
-    'version 0.7.0; name and publisher (the extension ID) unchanged');
+  ok(pkg.version === '0.8.0' && pkg.name === 'claude-read-aloud-button' && pkg.publisher === 'MichaelGifford',
+    'version 0.8.0; name and publisher (the extension ID) unchanged');
   const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cra-vsix-')), 'x.vsix');
   const py = process.platform === 'win32' ? 'python' : 'python3';
   const b = spawnSync(py, [path.join(__dirname, '..', 'tools', 'build_vsix.py'), '--out', out], { encoding: 'utf8' });
@@ -1148,7 +1148,7 @@ async function partChats() {
   const reader = path.join(tmp, 'reader.js');
   fs.writeFileSync(cfg, JSON.stringify({ speed: 1, auto_mode: 'off', calls: [] }));
   fs.writeFileSync(reader, `const fs=require('fs'),f=${JSON.stringify(cfg)},c=JSON.parse(fs.readFileSync(f));const [a,v]=process.argv.slice(2);
-if(a==='--get-config')console.log(JSON.stringify(c));else{c.calls.push(a+' '+v);if(a==='--set-speed')c.speed=+v;if(a==='--auto')c.auto_mode=v==='last'?'on':v;fs.writeFileSync(f,JSON.stringify(c));}`);
+if(a==='--get-config')console.log(JSON.stringify(c));else{c.calls.push(a+' '+v);if(a==='--set-speed')c.speed=+v;const id=process.argv[5];if(a==='--auto'&&id)(c.chats=c.chats||{})[id]=v!=='off';else if(a==='--auto')c.auto_mode=v==='last'?'on':v;if(a==='--length')c.auto_mode=v==='short'?'short':'on';fs.writeFileSync(f,JSON.stringify(c));}`);
   const saved = () => JSON.parse(fs.readFileSync(cfg, 'utf8'));
   const port = await freePort();
   process.env.CRA_TEST_PORT = String(port);
@@ -1208,8 +1208,13 @@ if(a==='--get-config')console.log(JSON.stringify(c));else{c.calls.push(a+' '+v);
   ok(r.code === 200 && r.json.auto === false && saved().auto_mode === 'off', 'always read: off');
   r = await post('/reading-options', { auto: true });
   ok(r.code === 200 && r.json.auto === true && saved().calls.at(-1) === '--auto last', 'always read: on again, the way it last was');
+  r = await post('/reading-options', { auto: false, chat: 'chat-1' });
+  ok(r.code === 200 && r.json.auto === false && saved().auto_mode === 'on' && saved().chats['chat-1'] === false && saved().calls.at(-1) === '--auto off', 'one chat off: only that chat');
+  r = await get('/reading-options?chat=chat-1');
+  const r2 = await get('/reading-options?chat=chat-2');
+  ok(r.json.auto === false && r2.json.auto === true, 'each chat hears its own');
   const calls = saved().calls.length;
-  for (const bad of [{ speed: 3 }, { speed: '1' }, { length: 'off' }, { easyRead: 1 }, { focus: 'no' }, { auto: 'on' }, {}, { speed: 1, length: 'x' }]) {
+  for (const bad of [{ auto: true, chat: '../x' }, { auto: true, chat: 5 }, { chat: 'chat-1' }, { speed: 3 }, { speed: '1' }, { length: 'off' }, { easyRead: 1 }, { focus: 'no' }, { auto: 'on' }, {}, { speed: 1, length: 'x' }]) {
     r = await post('/reading-options', bad);
     ok(r.code === 400, 'refused: ' + JSON.stringify(bad));
   }

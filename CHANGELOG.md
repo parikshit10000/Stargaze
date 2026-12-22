@@ -6,6 +6,8 @@ Newest first. One section per part.
 
 - **Time left on the strip**, after the clock. A time limit you gave ("you have 20 minutes") is counted down. A to-do list goes by its own pace. Otherwise "likely under 10 min more", learned from your past jobs; it needs 20 of them first.
 - **Why "likely under" and not one number:** tried on 872 past jobs, a single guess was off by 3.5 times, whatever it was based on. "Likely under" held 79% of the time.
+- **Old replies are never read on.** The voice now watches the chat itself: send a message and it drops what that chat said before, within half a second. This works in every open chat, also one from before an update.
+- **"Always read aloud" is per chat.** The switch beside "Aa" and the terminal button turn one chat on or off. The item in the bottom bar is for all chats.
 - **Questions and permissions are read aloud** when "Always read aloud" is on. They go before waiting replies. A command is never read out, only what it is for.
 
 ## The voice keeps up with you (2026-12-22)

@@ -7,14 +7,15 @@ const js=fs.readFileSync(new URL('../inject/buttons.js',import.meta.url),'utf8')
 const P=['The moon goes around the Earth once a month.','Same words twice.','The tide follows the moon and rises twice a day.','Same words twice.','Boats wait for the high tide.']
 const html=`<!doctype html><meta charset=utf-8><style>body{background:#1e1e1e;color:#ddd;font:14px/1.5 "Segoe UI";margin:0;padding:24px 60px;--vscode-foreground:#ddd}form{position:fixed;bottom:20px;left:60px;right:60px;background:#2a2a2a;padding:12px;display:flex;justify-content:flex-end}</style>
 <div data-testid="assistant-message">${P.map(x=>`<p>${x}</p>`).join('')}<ul><li>First thing to do</li><li>Second thing to do</li></ul><div class="assistantActions_x"><button class="copyResponseButton_x">Copy</button></div></div>
-<form><div role="textbox" aria-label="Message input" contenteditable></div><button type="submit" class="sendButton_x">Send</button></form><script>${js}</script>`
+<div id="pane"><form><div role="textbox" aria-label="Message input" contenteditable></div><button type="submit" class="sendButton_x">Send</button></form></div><script>window.sid={value:undefined};document.querySelector('form').__reactFiber$x={memoizedProps:{},return:{memoizedProps:{session:{sessionId:sid}}}}</script><script>${js}</script>`
 let opts={speed:1,length:'full',easyRead:false,focus:true,auto:true}, spoke=[], posts=[], state={state:'idle'}, words=[]
+const own={}, auto=u=>own[u.split('chat=')[1]]??opts.auto
 const srv=http.createServer((q,r)=>{let b='';q.on('data',c=>b+=c);q.on('end',()=>{r.setHeader('access-control-allow-origin','*')
  const u=q.url; if(u==='/'){r.setHeader('content-type','text/html');return r.end(html)}
- if(u==='/reading-options'){if(q.method==='OPTIONS'){r.setHeader('access-control-allow-headers','content-type');return r.end()}if(q.method==='POST'){if(!/json/.test(q.headers['content-type']||'')){r.statusCode=403;return r.end()}posts.push(b);opts={...opts,...JSON.parse(b)}}return r.end(JSON.stringify(opts))}
+ if(u.split('?')[0]==='/reading-options'){if(q.method==='OPTIONS'){r.setHeader('access-control-allow-headers','content-type');return r.end()}if(q.method==='POST'){if(!/json/.test(q.headers['content-type']||'')){r.statusCode=403;return r.end()}posts.push(b);const c=JSON.parse(b);if(c.chat&&'auto' in c){own[c.chat]=c.auto;delete c.auto}opts={...opts,...c};return r.end(JSON.stringify({...opts,auto:own[c.chat]??opts.auto}))}return r.end(JSON.stringify({...opts,auto:auto(u)||false}))}
  if(u==='/speak'){spoke.push(b);words=b.split(/\s+/).map((w,i)=>[w,i*.4,i*.4+.4]);state={playing:true,phase:'playing',chunk:0,chunks:1,t0:Date.now()/1000,pos:0,head:b.slice(0,300)};return r.end('ok')}
  if(u==='/stop'){state={state:'idle'};return r.end('ok')}
- if(u==='/status')return r.end(JSON.stringify({...state,auto:opts.auto}))
+ if(u.split('?')[0]==='/status')return r.end(JSON.stringify({...state,auto:auto(u)}))
  if(u.startsWith('/words'))return r.end(JSON.stringify({words}))
  r.end('{}')})}).listen(9771)
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'rd-'))
@@ -48,8 +49,10 @@ opts.auto=false; await ev(`document.querySelector('.cra-aa').click()`); await ev
 await mouse([5,5],true); ok('a click outside closes the sheet',await ev(`!document.querySelector('.cra-sheet')`))
 opts.auto=true; await sleep(3500)
 {const sw=`document.querySelector('.cra-always')`,on=`${sw}.getAttribute('aria-checked')`; ok('always read shows on',await ev(on)==='true'); await shot('always-on.png')
-await mouse(await box(sw),true); await sleep(300); ok('one click stops always reading',opts.auto===false&&await ev(on)==='false'); await shot('always-off.png')
-await mouse(await box(sw),true); await sleep(300); ok('and one click brings it back',opts.auto===true&&await ev(on)==='true')}
+await mouse(await box(sw),true); await sleep(200); ok('a new chat waits for its id',!('a' in own)&&await ev(on)==='false'); await ev(`sid.value='a'`); await sleep(2500)
+ok('one click stops reading this chat, not the others',own.a===false&&opts.auto===true&&await ev(on)==='false'); await shot('always-off.png')
+await mouse(await box(sw),true); await sleep(300); ok('and one click brings it back',own.a===true&&await ev(on)==='true')
+own.b=false; await ev(`sid.value='b'`); await sleep(4500); ok('another chat in the same tab shows its own',await ev(on)==='false'); await ev(`sid.value='a'`); await sleep(2500); ok('and back',await ev(on)==='true')}
 // a highlighted part is never read past its end by a change of speed
 await ev(`(()=>{const p=document.querySelectorAll('p'),r=document.createRange();r.setStart(p[0].firstChild,0);r.setEnd(p[0].firstChild,p[0].textContent.length);const s=getSelection();s.removeAllRanges();s.addRange(r)})()`)
 state={state:'idle'}; await sleep(2200); await ev(`document.querySelector('.cra-composer').click()`); await sleep(1300); const said=spoke.length

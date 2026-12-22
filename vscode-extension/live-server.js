@@ -172,6 +172,10 @@ function livePostAllowed(req) {
 //   sessions()          -> the list for GET /sessions
 //   openSession(id)     -> Promise of a status code
 //   readingOptions(), setReadingOptions(change) -> Promise of { code, body? }
+// ?chat=<session id>: whose own on/off is meant; '' for all chats.
+const CHAT = /^[A-Za-z0-9-]{1,64}$/;
+const chatOf = url => { const m = url.match(/[?&]chat=([^&#]*)/); return m && CHAT.test(m[1]) ? m[1] : ''; };
+
 function createHandler(d) {
   return function handle(req, res) {
     const cors = liveCors(req);
@@ -209,7 +213,7 @@ function createHandler(d) {
       }
       if (route === '/status') {
         res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(d.status()));
+        res.end(JSON.stringify(d.status(chatOf(url))));
         return;
       }
       if (route === '/words') {
@@ -250,7 +254,7 @@ function createHandler(d) {
       if (req.method === 'GET') {
         if (route === '/sessions') { reply(res, cors, 200, { sessions: d.sessions() }); return; }
         if (route === '/reading-options') {
-          const r = await d.readingOptions();
+          const r = await d.readingOptions(chatOf(req.url || ''));
           reply(res, cors, r.code, r.body);
           return;
         }
@@ -261,7 +265,7 @@ function createHandler(d) {
       try { p = JSON.parse(text); } catch { p = null; }
       if (!p || typeof p !== 'object' || Array.isArray(p)) { reply(res, cors, 400); return; }
       if (route === '/open') {
-        if (typeof p.session !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(p.session)) { reply(res, cors, 400); return; }
+        if (typeof p.session !== 'string' || !CHAT.test(p.session)) { reply(res, cors, 400); return; }
         reply(res, cors, await d.openSession(p.session));
         return;
       }

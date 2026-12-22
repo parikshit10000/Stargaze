@@ -11,7 +11,7 @@ import { joinPath, speakCandidates } from './paths'
 const IDLE: Reader = { phase: 'idle', chunk: 0, chunks: 0 }
 const reader = atom({ plugin: 'read-aloud-controls', key: 'reader' } as const, IDLE)
 const isHidden = atom({ plugin: 'read-aloud-controls', key: 'isHidden' } as const, false)
-// Is every reply read by itself? speak.py's settings file says.
+// Are this chat's replies read by themselves? speak.py's settings file says.
 const isAlways = atom({ plugin: 'read-aloud-controls', key: 'isAlways' } as const, false)
 
 // %TEMP% paths the reader publishes its state to and reads commands from.
@@ -119,15 +119,16 @@ async function poll($: EngineInterface, showStatus: boolean): Promise<void> {
 
 async function pollAlways($: EngineInterface): Promise<void> {
   if (!files.config) return
-  const cfg = (await readJson($, files.config)) as { auto_read?: unknown } | undefined
+  const cfg = (await readJson($, files.config)) as { auto_read?: unknown; chats?: Record<string, unknown> } | undefined
   if (!cfg) return // none yet, or being written: keep what is shown
-  const next = Boolean(cfg.auto_read)
+  const own = cfg.chats?.[await $.session.id()] // this chat's own switch, else the one for all
+  const next = typeof own === 'boolean' ? own : Boolean(cfg.auto_read)
   if ((await read($, isAlways)) !== next) await update($, isAlways, () => next)
 }
 
 async function toggleAlways($: EngineInterface): Promise<void> {
   await pollAlways($)
-  await speak($, ['--auto', (await read($, isAlways)) ? 'off' : 'last'])
+  await speak($, ['--auto', (await read($, isAlways)) ? 'off' : 'last', '--chat', await $.session.id()])
   await pollAlways($)
 }
 
@@ -232,7 +233,7 @@ export const register: Register = on => {
     const always = (
       <Button
         key="always"
-        label={(await read($, isAlways)) ? 'Stop always reading aloud' : 'Always read aloud'}
+        label={(await read($, isAlways)) ? 'Stop reading this chat aloud' : 'Always read this chat aloud'}
         hotkey="a"
         onPress={() => toggleAlways($)}
       />

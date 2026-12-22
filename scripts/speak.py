@@ -87,6 +87,7 @@ LASTCHATFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.lastchat
 # Which plan each chat was last read, so an unchanged one is not read again.
 PLANSEENFILE = pathlib.Path(tempfile.gettempdir()) / "claude-read-aloud.plans.json"
 PLAN_BUDGET = 550           # characters of main points: about half a minute aloud
+CHATS_MAX = 300             # chats whose own on/off is remembered
 TURN_TAIL = 4 * 1024 * 1024  # bytes read back to find the prompt a turn answers
 STDIN_MAX = 40000           # a button press asked for all of it: a whole plan fits
 QUEUE_MAX = 5
@@ -140,6 +141,25 @@ def load_config() -> dict:
     except (OSError, json.JSONDecodeError):
         pass
     return cfg
+
+
+def reads_chat(cfg: dict, chat: str | None):
+    """How this chat's replies are read by themselves: False, True or "short".
+    A chat switched on or off by itself keeps that; the others go by auto_read."""
+    own = (cfg.get("chats") or {}).get(chat or "")
+    if own is None:
+        return cfg.get("auto_read") or False
+    if not own:
+        return False
+    return cfg.get("auto_read") or ("short" if cfg.get("auto_was") == "short" else True)
+
+
+def set_chat(cfg: dict, chat: str, on: bool) -> None:
+    chats = dict(cfg.get("chats") or {})
+    chats.pop(chat, None)
+    if on != bool(cfg.get("auto_read")):
+        chats[chat] = on
+    cfg["chats"] = dict(list(chats.items())[-CHATS_MAX:])
 
 
 def save_config(cfg: dict) -> None:
@@ -1408,15 +1428,18 @@ def write_queue(items: list) -> None:
 
 
 def enqueue(text: str, session_id: str, label: str, asked: float = 0,
-            ask: str = "") -> None:
+            path: str = "", ask: str = "") -> None:
     """Add a reply to the queue. The newest is never the one left out: a full
     queue lets go of its oldest, and what this chat said before `asked` (the
-    person's last message there) goes too. `ask` (a transcript) marks a question
-    that holds Claude up: it goes first, and is dropped once answered."""
+    person's last message there) goes too. `path` is the chat's transcript, by
+    which the reading itself notices that the person has moved on. `ask` marks
+    a question that holds Claude up (the id of its tool call, or "?"): it goes
+    first, and ends once answered."""
     with queue_lock():
         items = [i for i in read_queue()
                  if i.get("session_id") != session_id or i["ts"] >= asked]
-        item = {"text": text, "session_id": session_id, "label": label, "ts": time.time()}
+        item = {"text": text, "session_id": session_id, "label": label,
+                "ts": time.time(), "path": path}
         if ask:
             items = [{**item, "ask": ask}] + items[-(QUEUE_MAX - 1):]
         else:
@@ -1433,18 +1456,16 @@ def reading_now() -> dict:
         return {}
 
 
-def make_way(session_id: str, asked: float, playing: bool) -> None:
+def make_way(session_id: str, asked: float) -> None:
     """Clear old news out of the way of what comes next.
 
-    An automatic reading of something this chat said before `asked` ends: at
-    once if it is paused, and if it is playing only when `playing` says so. Any
-    other reading that dictation paused carries on. One the person started or
-    paused by hand is theirs.
+    An automatic reading of something this chat said before `asked` ends. Any
+    other reading that dictation paused carries on. One the person started is
+    theirs, and so is another chat's that they paused by hand.
     """
     st = reading_now()
     if st.get("session") == session_id and st.get("ts", 0) < asked:
-        if playing or st.get("state") == "paused":
-            stop()
+        stop()
     elif st.get("state") == "paused" and st.get("auto"):
         send_command("carry-on")
 
@@ -1545,12 +1566,41 @@ def drain_alive() -> bool:
 
 def play_queued(text: str, item: dict) -> int:
     """Read one queued item in a child process and wait for it to end."""
-    env = {**os.environ, "CRA_SESSION": str(item.get("session_id", "")),
-           "CRA_TS": str(item["ts"])}
-    return subprocess.run(
+    env = {**os.environ, "CRA_ITEM": json.dumps(
+        {k: item.get(k, "") for k in ("session_id", "ts", "path", "ask")})}
+    p = subprocess.Popen(
         [sys.executable, os.path.abspath(__file__), "--queued"], env=env,
-        input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, **quiet_win()).returncode
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, **quiet_win())
+    p.communicate(text.encode("utf-8"))
+    _drop_parts(p.pid)                           # one that ended itself had its audio still open
+    return p.returncode
+
+
+def moved_on(item: dict) -> bool:
+    """Is this old news: has the person written in its chat since, or answered?"""
+    if not item.get("path"):
+        return False
+    path = pathlib.Path(item["path"])
+    if item.get("ask"):
+        return answered(path, item["ts"], item["ask"])
+    return last_asked(path) > item["ts"] + QUEUED_BEFORE
+
+
+def follow_chat(item: dict) -> None:
+    """End this reading when its chat moves on. The transcript says so in every
+    chat, also one that opened before the hooks did."""
+    seen = -1
+    while True:
+        try:
+            size = os.path.getsize(item["path"])
+        except OSError:
+            size = seen
+        if size != seen:
+            seen = size
+            if moved_on(item):
+                _on_term()
+        time.sleep(FOLLOW_POLL)
 
 
 def drain() -> int:
@@ -1583,7 +1633,7 @@ def drain() -> int:
                 return 0
             item = items.pop(0)
             write_queue(items)
-        if item.get("ask") and answered(pathlib.Path(item["ask"]), item["ts"]):
+        if moved_on(item):
             continue
         chat = item.get("session_id") or item.get("label", "")
         try:
@@ -1661,57 +1711,82 @@ def _typed(entry: dict) -> bool:
     return kind == "human" or (kind is None and entry.get("isMeta") is not True)
 
 
+def typed_at(line: str) -> float:
+    """When the person sent the message this transcript line holds; 0 if none.
+
+    A message sent while Claude works is there at once as a queue entry, and
+    later as an attachment or a prompt.
+    """
+    if '"timestamp"' not in line or not any(
+            k in line for k in ('"user"', '"enqueue"', '"queued_command"')):
+        return 0
+    try:
+        e = json.loads(line)
+        if not isinstance(e, dict) or e.get("isSidechain"):
+            return 0
+        kind, said = e.get("type"), None
+        if kind == "queue-operation" and e.get("operation") == "enqueue":
+            said = e.get("content") or "<"           # some editors leave the words out
+            if said.lstrip().startswith(("<", "/loop")):
+                return 0
+        elif kind == "attachment":
+            a = e.get("attachment") or {}
+            if a.get("type") != "queued_command" or (a.get("origin") or {}).get("kind") != "human":
+                return 0
+        elif kind == "user" and _typed(e) and not e.get("turnCompanion") and not e.get("isCompactSummary"):
+            said = (e.get("message") or {}).get("content")
+            if isinstance(said, list):
+                if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in said):
+                    return 0
+            elif str(said).startswith(("<bash-", "<local-command")):
+                return 0
+        else:
+            return 0
+        return datetime.datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")).timestamp()
+    except (ValueError, KeyError, AttributeError, TypeError):
+        return 0
+
+
+def tail_lines(path: pathlib.Path) -> list[str]:
+    with path.open("rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(max(0, size - TURN_TAIL))
+        return f.read().decode("utf-8", errors="replace").splitlines()
+
+
 def last_asked(path: pathlib.Path) -> float:
     """When the person last wrote in this chat; 0 when that is not in reach."""
     try:
-        with path.open("rb") as f:
-            size = f.seek(0, os.SEEK_END)
-            f.seek(max(0, size - TURN_TAIL))
-            lines = f.read().decode("utf-8", errors="replace").splitlines()
-        for line in reversed(lines):
-            if '"user"' not in line or '"timestamp"' not in line:
-                continue
-            try:
-                e = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if (not isinstance(e, dict) or e.get("type") != "user" or e.get("isSidechain")
-                    or e.get("turnCompanion") or not _typed(e)):
-                continue
-            content = (e.get("message") or {}).get("content")
-            if isinstance(content, list) and any(
-                    isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-                continue
-            when = datetime.datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00"))
-            return when.timestamp()
-    except Exception:                             # noqa: BLE001 — deliberate
-        pass
-    return 0
+        return next((t for t in map(typed_at, reversed(tail_lines(path))) if t), 0)
+    except OSError:
+        return 0
 
 
+QUEUED_BEFORE = 2           # a message this soon after a reply was sent before it was heard
+FOLLOW_POLL = 0.4
 ASK_FRESH = 3               # seconds in which a question cannot be old news
 
 
-def answered(path: pathlib.Path, ts: float) -> bool:
-    """Has this chat moved on since it asked? Its answer, or the result of the
-    step that was allowed, is written down as a user entry."""
+def answered(path: pathlib.Path, ts: float, call: str = "") -> bool:
+    """Is this question settled? By the result of its tool call when that call
+    is known, else by any user entry written since it was asked."""
     if time.time() - ts < ASK_FRESH:
         return False
     try:
-        with path.open("rb") as f:
-            size = f.seek(0, os.SEEK_END)
-            f.seek(max(0, size - TURN_TAIL))
-            lines = f.read().decode("utf-8", errors="replace").splitlines()
-        for line in reversed(lines):
+        for line in reversed(tail_lines(path)):
             if '"user"' not in line or '"timestamp"' not in line:
                 continue
             try:
                 e = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(e, dict) and e.get("type") == "user" and not e.get("isSidechain"):
-                when = datetime.datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00"))
-                return when.timestamp() > ts
+            if not isinstance(e, dict) or e.get("type") != "user" or e.get("isSidechain"):
+                continue
+            when = datetime.datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00"))
+            if when.timestamp() <= ts:
+                return False
+            if call in ("", "?") or f'"{call}"' in line or typed_at(line):
+                return True
     except Exception:                             # noqa: BLE001 — deliberate
         pass
     return False
@@ -1750,14 +1825,15 @@ def hook_ask_mode() -> int:
         if (event.get("tool_name") == "AskUserQuestion"
                 and event.get("hook_event_name") == "PermissionRequest"):
             return 0
-        text = ask_words(event) if load_config().get("auto_read") else ""
+        text = ask_words(event) if reads_chat(load_config(), event.get("session_id")) else ""
         if not text:
             return 0
         path = event.get("transcript_path", "")
         session = str(event.get("session_id") or path)
         asked = last_asked(pathlib.Path(path)) if path else 0
-        enqueue(text, session, chat_label(event.get("cwd", ""), session, path), asked, ask=path or "?")
-        make_way(session, asked, playing=True)
+        enqueue(text, session, chat_label(event.get("cwd", ""), session, path), asked, path,
+                ask=event.get("tool_use_id") or "?")
+        make_way(session, asked)
         if not drain_alive():
             detach(["--drain"])
     except Exception as e:                        # noqa: BLE001 — deliberate
@@ -1808,7 +1884,7 @@ def hook_mode() -> int:
     try:
         event = json.loads(_stdin_text() or "{}")
         cfg = load_config()
-        mode = cfg.get("auto_read")
+        mode = reads_chat(cfg, event.get("session_id"))
         if not mode:
             return 0
         # Captured now: a reading that waits its turn must not pick up whatever
@@ -1826,8 +1902,8 @@ def hook_mode() -> int:
             return 0
         session = str(event.get("session_id") or path)
         asked = last_asked(pathlib.Path(path)) if path else 0
-        enqueue(text, session, chat_label(event.get("cwd", ""), session, path), asked)
-        make_way(session, asked, playing=True)
+        enqueue(text, session, chat_label(event.get("cwd", ""), session, path), asked, path)
+        make_way(session, asked)
         if not drain_alive():                    # a spare one bows out by itself
             detach(["--drain"])
     except Exception as e:                        # noqa: BLE001 — deliberate
@@ -1845,11 +1921,11 @@ def hook_prompt_mode() -> int:
         # Not a loop waking up or a notice. An older Claude Code names no source.
         if event.get("source", "user") != "user" or prompt.startswith(("<", "/loop")) or not session:
             return 0
-        now = time.time()
+        asked = time.time() - QUEUED_BEFORE
         if QUEUEFILE.exists():
             with queue_lock():
-                write_queue([i for i in read_queue() if i.get("session_id") != session])
-        make_way(session, now, playing=False)
+                write_queue([i for i in read_queue() if i.get("session_id") != session or i["ts"] >= asked])
+        make_way(session, asked)
     except Exception as e:                        # noqa: BLE001 — deliberate
         print(f"read-aloud prompt hook: {e}", file=sys.stderr)
     return 0
@@ -1868,7 +1944,7 @@ def hook_plan_mode() -> int:
     (that would be read as a decision about the tool) and always exit 0."""
     try:
         event = json.loads(_stdin_text() or "{}")
-        if not load_config().get("auto_read"):
+        if not reads_chat(load_config(), event.get("session_id")):
             return 0
         given = event.get("tool_input") or {}
         md = given.get("plan") or ""
@@ -1883,8 +1959,8 @@ def hook_plan_mode() -> int:
         if _plans_seen().get(session) == digest:
             return 0
         asked = last_asked(pathlib.Path(path)) if path else 0
-        enqueue(text, session, chat_label(event.get("cwd", ""), session, path), asked)
-        make_way(session, asked, playing=True)
+        enqueue(text, session, chat_label(event.get("cwd", ""), session, path), asked, path)
+        make_way(session, asked)
         with queue_lock():
             seen = _plans_seen()
             seen.pop(session, None)
@@ -2068,6 +2144,9 @@ def main() -> int:
     ap.add_argument("--set-speed", dest="set_speed", type=float)
     ap.add_argument("--get-config", action="store_true", dest="get_config",
                     help="print effective config as JSON (for UI panels)")
+    ap.add_argument("--chat", metavar="ID", help="with --auto: for this chat only")
+    ap.add_argument("--length", choices=["full", "short"],
+                    help="read whole replies or their first lines, on or off as it was")
     ap.add_argument("--auto", choices=["on", "off", "short", "last"],
                     help="read every reply: whole (on), first lines (short), never (off), "
                          "or on again the way it last was (last)")
@@ -2106,14 +2185,21 @@ def main() -> int:
 
     cfg = load_config()
     if args.queued:                                  # one item, for drain()
-        _FROM.update(session=os.environ.get("CRA_SESSION", ""),
-                     ts=float(os.environ.get("CRA_TS") or 0))
-        return EXIT_BUSY if reader_busy() else read_out(_stdin_text(), cfg)
+        item = json.loads(os.environ.get("CRA_ITEM") or "{}")
+        _FROM.update(session=item.get("session_id", ""), ts=float(item.get("ts") or 0))
+        if reader_busy():
+            return EXIT_BUSY
+        text = _stdin_text()
+        if item.get("path"):
+            threading.Thread(target=follow_chat, args=(item,), daemon=True).start()
+        return read_out(text, cfg)
     if args.get_config:
         vp, model, vb, runner = kokoro_paths()
         print(json.dumps({
             "provider": cfg["provider"], "voice": cfg["voice"],
             "speed": cfg["speed"], "auto_read": bool(cfg["auto_read"]),
+            "auto_was": cfg.get("auto_was", ""),
+            "chats": cfg.get("chats") or {},
             "auto_mode": ("short" if cfg["auto_read"] == "short"
                           else "on" if cfg["auto_read"] else "off"),
             "pause_on_dictation": bool(cfg.get("pause_on_dictation", True)),
@@ -2150,7 +2236,25 @@ def main() -> int:
     if args.status:
         show_status(cfg)
         return 0
+    if args.length:                                  # how much, not whether
+        cfg["auto_read" if cfg["auto_read"] else "auto_was"] = (
+            "short" if args.length == "short" else True if cfg["auto_read"] else "on")
+        save_config(cfg)
+        print(f"reads {'the first lines' if args.length == 'short' else 'the whole reply'}")
+        return 0
+    if args.auto and args.chat:
+        on = args.auto != "off"
+        set_chat(cfg, args.chat, on)
+        save_config(cfg)
+        if not on:                                   # quiet now: what waits, and what is being read
+            with queue_lock():
+                write_queue([i for i in read_queue() if i.get("session_id") != args.chat])
+            if reading_now().get("session") == args.chat:
+                stop()
+        print(f"auto-read {'on' if on else 'off'} for this chat")
+        return 0
     if args.auto:
+        cfg.pop("chats", None)                       # for every chat
         if args.auto == "last":
             args.auto = "short" if "short" in (cfg["auto_read"], cfg.get("auto_was")) else "on"
         elif args.auto == "off" and cfg["auto_read"]:

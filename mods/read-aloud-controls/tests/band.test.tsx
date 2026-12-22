@@ -198,12 +198,12 @@ test('a second press while the reader is still being looked for does not say "no
   await ui.unmount()
 })
 
-test('one button turns always reading on and off', async ($, on) => {
+test('one button turns always reading on and off, for this chat', async ($, on) => {
   const runs: string[][] = []
-  let saved = { auto_read: true as boolean | string }
+  let saved: Record<string, unknown> = { auto_read: true, chats: { other: false } }
   on('process.run', (_, e) => {
     runs.push([...e.argv])
-    saved = { auto_read: e.argv.includes('off') ? false : 'short' }
+    saved = { auto_read: true, chats: { other: false, me: !e.argv.includes('off') } }
     return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
   })
   const clock = mock.clock(on, { now: 1_000_000 })
@@ -214,14 +214,15 @@ test('one button turns always reading on and off', async ($, on) => {
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/a' : undefined }))
   on('fs.exists', (_, e) => ({ value: /speak\.py$|config\.json$/.test(e.path) }))
   on('fs.read', () => ({ value: JSON.stringify(saved) }))
+  on('session.id', () => ({ value: 'me' }) as never)
   await startAndPoll($, clock)
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal', props: PROPS })
   const label = async () => ((await ui.find({ key: 'always' })) as { props?: { label?: string } } | undefined)?.props?.label
-  expect(await label()).toBe('Stop always reading aloud')
+  expect(await label()).toBe('Stop reading this chat aloud')
   await ui.press({ key: 'always' })
-  expect(await label()).toBe('Always read aloud')
+  expect(await label()).toBe('Always read this chat aloud')
   await ui.press({ key: 'always' })
-  expect(await label()).toBe('Stop always reading aloud')
-  expect(runs.map(r => r.slice(2))).toEqual([['--auto', 'off'], ['--auto', 'last']])
+  expect(await label()).toBe('Stop reading this chat aloud')
+  expect(runs.map(r => r.slice(2))).toEqual([['--auto', 'off', '--chat', 'me'], ['--auto', 'last', '--chat', 'me']])
   await ui.unmount()
 })

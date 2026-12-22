@@ -316,15 +316,120 @@ class QueueTest(unittest.TestCase):
     def test_a_new_message_drops_what_that_chat_had_waiting(self):
         self.hook("me", "Old.")
         self.hook("you", "Keep.", folder="beta")
+        speak.write_queue([{**i, "ts": i["ts"] - 30} for i in speak.read_queue()])
         child = self.auto_reading("me", "paused", auto=True)
         self.prompt_hook("me", source="user")
         child.wait(5)
         self.assertEqual(self.texts(), ["Keep."])
 
-    def test_a_new_message_lets_a_playing_reply_finish(self):
+    def test_a_new_message_ends_the_old_reply(self):
         child = self.auto_reading("me")
         self.prompt_hook("me")
-        self.assertIsNone(child.poll())
+        child.wait(5)
+
+    def line(self, ago=0.0, **entry):
+        when = datetime.datetime.fromtimestamp(time.time() - ago, datetime.timezone.utc)
+        return json.dumps({"timestamp": when.isoformat().replace("+00:00", "Z"), **entry}) + "\n"
+
+    def test_what_counts_as_the_person_writing(self):
+        human, notice = {"kind": "human"}, {"kind": "task-notification"}
+        yes = [
+            {"type": "user", "origin": human, "message": {"content": "Next"}},
+            {"type": "queue-operation", "operation": "enqueue", "content": "Sent while it works"},
+            {"type": "attachment", "attachment": {"type": "queued_command", "origin": human, "prompt": "x"}}]
+        no = [
+            {"type": "user", "origin": notice, "message": {"content": "<task-notification>"}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+            {"type": "user", "isMeta": True, "message": {"content": "Caveat"}},
+            {"type": "user", "isCompactSummary": True, "message": {"content": "Summary"}},
+            {"type": "user", "isSidechain": True, "origin": human, "message": {"content": "helper"}},
+            {"type": "queue-operation", "operation": "enqueue", "content": "<task-notification>"},
+            {"type": "queue-operation", "operation": "enqueue"},
+            {"type": "queue-operation", "operation": "remove", "content": "Next"},
+            {"type": "attachment", "attachment": {"type": "queued_command", "origin": notice, "prompt": "x"}},
+            {"type": "assistant", "message": {"content": "the \"user\" said"}}]
+        for e in yes:
+            self.assertGreater(speak.typed_at(self.line(**e)), 0, e)
+        for e in no:
+            self.assertEqual(speak.typed_at(self.line(**e)), 0, e)
+        for junk in ("", "{", '"user" "timestamp"', '["user","timestamp"]'):
+            self.assertEqual(speak.typed_at(junk), 0)
+
+    def test_a_reading_ends_by_itself_when_its_chat_moves_on(self):
+        # No hook has a part in this: a chat older than the hooks has none.
+        path = self.dir / "chat.jsonl"
+        path.write_text(self.line(60, type="user", message={"content": "First"}), encoding="utf-8")
+        ended = threading.Event()
+
+        def end():
+            ended.set()
+            raise SystemExit
+        item = {"path": str(path), "ts": time.time() - 30}
+        with mock.patch.object(speak, "_on_term", end), mock.patch.object(speak, "FOLLOW_POLL", 0.01):
+            threading.Thread(target=speak.follow_chat, args=(item,), daemon=True).start()
+            with path.open("a", encoding="utf-8") as f:
+                f.write(self.line(type="assistant", message={"content": "Working"}))
+            self.assertFalse(ended.wait(0.3))
+            with path.open("a", encoding="utf-8") as f:
+                f.write(self.line(type="queue-operation", operation="enqueue", content="New"))
+            self.assertTrue(ended.wait(3))
+
+    def test_a_message_sent_before_the_reply_was_heard_leaves_it(self):
+        path = self.dir / "chat.jsonl"
+        for after, old in ((0.5, False), (5, True)):
+            path.write_text(self.line(30 - after, type="user", message={"content": "Queued"}), encoding="utf-8")
+            self.assertEqual(speak.moved_on({"path": str(path), "ts": time.time() - 30}), old)
+
+    def test_old_news_is_never_started(self):
+        path = self.asked_turn("me", 5)
+        speak.write_queue([
+            {"text": "Old.", "session_id": "me", "label": "me", "ts": time.time() - 30, "path": path},
+            {"text": "New.", "session_id": "me", "label": "me", "ts": time.time(), "path": path}])
+        speak.drain()
+        self.assertEqual(self.played, ["New."])
+
+    def test_a_question_ends_with_its_own_answer_only(self):
+        path = self.dir / "chat.jsonl"
+        result = lambda call: self.line(5, type="user", message={
+            "content": [{"type": "tool_result", "tool_use_id": call}]})
+        item = {"path": str(path), "ts": time.time() - 30, "ask": "toolu_1"}
+        path.write_text(result("toolu_2"), encoding="utf-8")
+        self.assertFalse(speak.moved_on(item))
+        path.write_text(result("toolu_1") + result("toolu_2"), encoding="utf-8")
+        self.assertTrue(speak.moved_on(item))
+
+    def switch(self, *argv):
+        with mock.patch.object(sys, "argv", ["speak.py", *argv]), \
+                mock.patch.object(speak, "save_config", lambda c: self.cfg.update(c) or [
+                    self.cfg.pop(k) for k in list(self.cfg) if k not in c]), \
+                mock.patch.object(sys, "stdout", io.StringIO()):
+            self.assertEqual(speak.main(), 0)
+
+    def test_one_chat_is_switched_off_and_the_others_read_on(self):
+        self.hook("me", "Mine.")
+        self.hook("you", "Yours.")
+        child = self.auto_reading("me")
+        self.switch("--auto", "off", "--chat", "me")
+        child.wait(5)                                   # quiet at once
+        self.assertEqual(self.texts(), ["Yours."])
+        self.hook("me", "More of mine.")
+        self.ask_hook("Edit", {}, session="me")
+        self.hook("you", "More.")
+        self.assertEqual(self.texts(), ["Yours.", "More."])
+        self.switch("--auto", "last", "--chat", "me")
+        self.hook("me", "Back.")
+        self.assertEqual(self.texts()[-1], "Back.")
+        self.assertEqual(self.cfg["chats"], {})         # as all the others again
+
+    def test_one_chat_reads_while_the_others_do_not(self):
+        self.cfg["auto_read"] = "short"
+        self.switch("--auto", "off")
+        self.switch("--auto", "last", "--chat", "me")
+        self.assertEqual([speak.reads_chat(self.cfg, c) for c in ("me", "you", None)], ["short", False, False])
+        self.switch("--length", "full")
+        self.assertEqual([speak.reads_chat(self.cfg, c) for c in ("me", "you")], [True, False])
+        self.switch("--auto", "off")                    # for every chat
+        self.assertFalse(speak.reads_chat(self.cfg, "me"))
 
     def ask_hook(self, tool, given, event="PermissionRequest", session="me", path=""):
         e = {"session_id": session, "cwd": "C:\\work\\alpha", "tool_name": tool, "tool_input": given,
@@ -362,7 +467,7 @@ class QueueTest(unittest.TestCase):
             self.played.clear()
             path = self.asked_turn("me", ago)       # an entry before or after the question
             speak.write_queue([{"text": "Claude needs your OK to change a file.", "session_id": "me",
-                                "label": "me", "ts": time.time() - 30, "ask": path}])
+                                "label": "me", "ts": time.time() - 30, "path": path, "ask": "?"}])
             speak.drain()
             self.assertEqual(self.played, played)
 

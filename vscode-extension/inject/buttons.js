@@ -187,12 +187,39 @@
     return fetch(SERVER + route, opts);
   }
 
+  // Which chat this page shows: its id, from the panel's own state. '' in a new
+  // chat with no message yet, or where the panel is built another way.
+  var chatId = '', chatAt = 0;
+  function chat() {
+    if (Date.now() - chatAt < 1000) return chatId;
+    chatAt = Date.now();
+    var id = '';
+    try {
+      var el = document.querySelector('form') || document.querySelector('[role="textbox"]');
+      var key = el && Object.keys(el).find(function (k) { return k.indexOf('__reactFiber$') === 0; });
+      for (var f = key && el[key], n = 0; f && !id && n < 200; f = f.return, n++) {
+        var s = f.memoizedProps && f.memoizedProps.session;
+        var v = s && s.sessionId;
+        if (v && typeof v === 'object') v = v.value;
+        if (typeof v === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(v)) id = v;
+      }
+    } catch (e) { /* not that kind of page */ }
+    if (id !== chatId) {
+      chatId = id;
+      if (id && early !== null) { var on = early; early = null; setOption('auto', on); }
+      else if (id) { alwaysAt = 0; setTimeout(loadOptions, 0); }     // another chat, its own switch
+    }
+    return chatId;
+  }
+  var early = null;                          // switched before the chat had an id
+  function forChat(route) { var c = chat(); return c ? route + '?chat=' + c : route; }
+
   function status() {
-    return ask('/status').then(function (r) { return r.json(); }).then(function (j) {
+    return ask(forChat('/status')).then(function (r) { return r.json(); }).then(function (j) {
       j.state = !j.playing ? 'idle'
         : (j.phase === 'playing' || j.phase === 'paused') ? j.phase : 'loading';
       // Switched somewhere else: another tab, the status bar, the terminal.
-      if (typeof j.auto === 'boolean' && j.auto !== options.auto && Date.now() - alwaysAt > 3000) applyOptions({ auto: j.auto });
+      if (typeof j.auto === 'boolean' && early === null && j.auto !== options.auto && Date.now() - alwaysAt > 3000) applyOptions({ auto: j.auto });
       return j;
     });
   }
@@ -727,8 +754,8 @@
 
   function paintAlways() {
     document.querySelectorAll('.cra-always').forEach(function (b) {
-      var name = options.auto ? 'Always read aloud is on. Click to stop always reading aloud'
-        : 'Always read aloud is off. Click to always read aloud';
+      var name = options.auto ? 'Always read aloud is on in this chat. Click to turn it off here'
+        : 'Always read aloud is off in this chat. Click to turn it on here';
       if (b.title === name) return;
       b.title = name;
       b.setAttribute('aria-label', 'Always read aloud');
@@ -749,7 +776,7 @@
   }
 
   function loadOptions() {
-    return ask('/reading-options').then(function (r) { return r.ok ? r.json() : null; })
+    return ask(forChat('/reading-options')).then(function (r) { return r.ok ? r.json() : null; })
       .then(applyOptions).catch(function () {});
   }
 
@@ -757,6 +784,8 @@
     var was = options[key], change = {};
     change[key] = value;
     applyOptions(change);                    // show it at once
+    if (chat()) change.chat = chatId;
+    else if (key === 'auto') { early = value; return; }
     ask('/reading-options', JSON.stringify(change), 'application/json').then(function (r) {
       if (!r.ok) throw new Error('refused');
       return r.json();

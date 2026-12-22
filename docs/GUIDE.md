@@ -75,7 +75,8 @@ computer.
   all of it. The plan tab has its own speaker.
 - Point at a paragraph and press the speaker beside it to read from there.
 - The **switch with a speaker** beside the message box turns "Always read aloud"
-  on or off. The status bar and the terminal row have the same control.
+  on or off for **this chat**. The item in the bottom bar does it for all chats.
+- **Send a message and the old reply stops.** You only hear what is new.
 - **Aa** beside the message box: speed, short or full, easy read, and focus.
 
 ### Helper cards
